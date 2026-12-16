@@ -10,7 +10,7 @@ sudo outbound-proxy enable
 sudo outbound-proxy status
 ```
 
-Point clients at `http://127.0.0.1:18888`. Preserve application-specific bypass settings. The status output includes the effective service state and the latest check. Inspect, edit or remove named entries with the following commands. Select a replacement before deleting the selected entry.
+Point clients at `http://127.0.0.1:18888`. Preserve application-specific bypass settings. The status output includes the effective service state. The CLI check command verifies the named candidate and reports failure with a nonzero exit code. Inspect, edit or remove named entries with the following commands. Select a replacement before deleting the selected entry.
 
 ```bash
 sudo outbound-proxy list
@@ -29,6 +29,24 @@ To pair a new browser profile, replace an expired code, or pair after an unatten
 ```bash
 sudo outbound-proxy ui pair
 ```
+
+## Read upstream availability
+
+The management service checks each configured proxy on startup, after a catalog addition or edit, and every hour. Checks continue with the browser closed and forwarding disabled. The service keeps results in memory until it restarts.
+
+In **Upstreams**, click **Check** to the left of **Add upstream** to measure all proxies now. The next hourly check stays scheduled. The open panel reads the latest results automatically. Click **Check** in a row to refresh only that proxy. Read its results in the same row.
+
+The **Availability** column shows three measurements in milliseconds.
+
+| Measurement | Meaning |
+| --- | --- |
+| CONNECT | Time from sending an authenticated HTTP CONNECT request through the verified TLS connection to receiving the response headers for `example.com:443`. |
+| ICMP | Echo round-trip time to the proxy host. |
+| TCP | Time to establish the connection to the proxy port, excluding DNS resolution and TLS negotiation. |
+
+A successful CONNECT response marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
+
+On Linux hosts, install `iputils-ping` for ICMP measurements. The container uses unprivileged ping sockets where the kernel permits them. Monitoring leaves the selected proxy, forwarding and automatic failover unchanged. The service no longer stores a shared last check or includes it in CLI output.
 
 ## Port, failover, containers and boot
 

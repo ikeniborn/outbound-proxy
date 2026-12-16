@@ -51,15 +51,17 @@ def configured(tmp_path):
 def test_manual_check_and_disabled_selection(tmp_path):
     manager, host = configured(tmp_path)
     view = manager.run("check", "two")
-    assert view["last_check"]["name"] == "two"
-    assert view["last_check"]["outcome"] == "passed"
-    assert view["last_check"]["time"]
+    assert "last_check" not in view
+    assert not (tmp_path / "last-check").exists()
     assert view["selected"] == "one"
     host.rejected_uris.add(SECOND)
     with pytest.raises(RuntimeError) as error:
         manager.run("use", "two")
     assert "secret" not in str(error.value)
-    assert manager.run("status")["last_check"]["outcome"] == "failed"
+    with pytest.raises(RuntimeError, match="verification failed"):
+        manager.run("check", "two")
+    assert "last_check" not in manager.run("status")
+    assert not (tmp_path / "last-check").exists()
     assert not manager.run("status")["running"]
 
 
