@@ -213,21 +213,3 @@ class Store:
                 private(path.lstat(), directory=True)
                 shutil.rmtree(path)
         sync_dir(self.root)
-
-    def observation(self):
-        try:
-            observation = read_json(self.root / "last-check")
-        except FileNotFoundError:
-            return None
-        if (not isinstance(observation, dict) or set(observation) != {"name", "time", "outcome"}
-                or not isinstance(observation["name"], str) or not NAME.fullmatch(observation["name"])
-                or not isinstance(observation["time"], str)
-                or not re.fullmatch(r"[0-9T.:+Z-]+", observation["time"])
-                or observation["outcome"] not in ("passed", "failed")):
-            raise OperationError("Invalid proxy observation")
-        return observation
-
-    def record_check(self, name, timestamp, passed):
-        write_json(self.root / "last-check", {
-            "name": name, "time": timestamp, "outcome": "passed" if passed else "failed",
-        })

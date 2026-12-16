@@ -4,7 +4,7 @@ workflow:
   route: chain
   continuation: execute
 review:
-  intent_hash: '1c2c42e18a4e06da'
+  intent_hash: '145c743378df8e74'
   last_run: '2026-12-16'
   phases:
     structure:
@@ -21,7 +21,7 @@ review:
 result_check:
   verdict: OK
   source: intent
-  intent_hash: '1c2c42e18a4e06da'
+  intent_hash: '145c743378df8e74'
   last_run: '2026-12-16'
   reviewed: true
   docs_checked: true
@@ -43,6 +43,8 @@ Let operators compare proxy availability and latency in Upstreams without runnin
 - The column distinguishes pending results, missing measurements and timeouts from measured values. Blocked ICMP leaves a successful proxy available.
 - While the management service runs, measurements refresh every hour even with the browser closed. An open panel shows updated results without a manual reload.
 - The Check button immediately left of Add upstream requests an extra measurement for every configured upstream. The hourly schedule continues independently.
+- Forwarding and CLI output omit Last check. Stop recording the shared result. Preserve the CLI check command.
+- A row Check measures only that proxy and updates its Availability cell. Other rows and the hourly schedule remain unchanged.
 
 ## Health Metrics
 

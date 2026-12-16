@@ -2,7 +2,6 @@
 
 import contextlib
 from copy import deepcopy
-from datetime import datetime, timezone
 import socket
 import threading
 
@@ -100,30 +99,28 @@ class Operations:
             public["upstreams"].append({"name": item["name"], "host": host, "port": port})
         public.update(running=health["running"], boot_enabled=health["boot_enabled"],
                       docker_supported=self.native.docker_supported,
-                      recovery_pending=self.store.pending() is not None,
-                      last_check=self.store.observation())
+                      recovery_pending=self.store.pending() is not None)
         return public
 
-    def _check(self, name, probe, argument):
+    @staticmethod
+    def _check(probe, argument):
         try:
-            passed = probe(argument) is not False
+            return probe(argument) is not False
         except Exception:
-            passed = False
-        self.store.record_check(name, datetime.now(timezone.utc).isoformat(), passed)
-        return passed
+            return False
 
     def _verify(self, item):
-        if not self._check(item["name"], self.native.check, item["uri"]):
+        if not self._check(self.native.check, item["uri"]):
             raise OperationError("Proxy candidate verification failed")
 
     def _tick(self, state):
         if not state["enabled"] or not state["failover"]:
             return False
         def active_ok():
-            return self._check(state["selected"], self.native.probe, state["port"])
+            return self._check(self.native.probe, state["port"])
 
         def try_alternate(item):
-            return self._check(item["name"], self.native.check, item["uri"])
+            return self._check(self.native.check, item["uri"])
 
         try:
             alternate = select_failover(state["upstreams"], entry(state, state["selected"]),

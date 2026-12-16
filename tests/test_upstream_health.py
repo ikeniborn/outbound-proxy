@@ -70,7 +70,7 @@ def test_hourly_monitor_preserves_state_and_invalidates_changed_credentials(tmp_
     clock[0] += 3599
     monitor.check_due()
     assert calls == [URI]
-    monitor.check_due(force=True)
+    monitor.check_due({"first"})
     assert calls == [URI, URI]
     clock[0] += 1
     monitor.check_due()

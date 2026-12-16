@@ -98,7 +98,8 @@ class Monitor:
     def __init__(self, ops):
         self.ops = ops
         self.stop = threading.Event()
-        self.manual = threading.Event()
+        self.wake = threading.Event()
+        self.requested = set()
         self.lock = threading.Lock()
         self.results = {}
 
@@ -106,17 +107,28 @@ class Monitor:
         with self.ops.exclusive():
             return self.ops.get_state()["upstreams"]
 
+    def request(self, name):
+        names = {item["name"] for item in self.catalog()}
+        if name is not None:
+            if name not in names:
+                raise OperationError("Unknown upstream name")
+            names = {name}
+        with self.lock:
+            self.requested.update(names)
+            self.wake.set()
+
     def snapshot(self):
         rows = []
         for item in self.catalog():
             host, port, _, _ = parse_uri(item["uri"])
             with self.lock:
                 result = self.results.get((item["name"], item["uri"]))
+                checking = item["name"] in self.requested
             rows.append({"name": item["name"], "host": host, "port": port,
-                         "health": result[1] if result else None})
+                         "checking": checking, "health": result[1] if result else None})
         return rows
 
-    def check_due(self, force=False):
+    def check_due(self, requested=None):
         entries = [(item["name"], item["uri"]) for item in self.catalog()]
         with self.lock:
             self.results = {key: self.results[key] for key in entries if key in self.results}
@@ -125,7 +137,10 @@ class Monitor:
                 return
             now = monotonic()
             due = self.results[key][0] if key in self.results else now
-            if now < due and not force:
+            if requested:
+                if key[0] not in requested:
+                    continue
+            elif now < due:
                 continue
             result = measure(key[1], self.ops.native.host.ca)
             with self.lock:
@@ -133,13 +148,15 @@ class Monitor:
 
     def run(self):
         while not self.stop.is_set():
-            forced = self.manual.is_set()
+            with self.lock:
+                self.wake.clear()
+                requested = self.requested.copy()
             try:
-                self.check_due(force=forced)
+                self.check_due(requested)
             except (OperationError, OSError, ValueError):
                 # The catalog can be unavailable during recovery.
                 pass
             finally:
-                if forced:
-                    self.manual.clear()
-            self.manual.wait(10)
+                with self.lock:
+                    self.requested.difference_update(requested)
+            self.wake.wait(10)

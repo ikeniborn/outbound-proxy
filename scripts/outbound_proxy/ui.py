@@ -66,7 +66,7 @@ class ManagementServer(ThreadingHTTPServer):
 
     def server_close(self):
         self.monitor.stop.set()
-        self.monitor.manual.set()
+        self.monitor.wake.set()
         super().server_close()
 
     def prune_expired(self):
@@ -163,11 +163,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(403)
             if self.path == "/api/health":
                 try:
-                    checking = self.server.monitor.manual.is_set()
                     rows = self.server.monitor.snapshot()
                 except Exception:
                     return self.reply(503, {"error": "Upstream measurements unavailable."})
-                return self.reply(200, {"checking": checking, "rows": rows})
+                return self.reply(200, {"rows": rows})
             return self.run_operation({"action": "status"})
         if self.path not in ASSETS:
             return self.send_error(404)
@@ -224,8 +223,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, reply, cookie=cookie)
         if not self.authenticated():
             return self.send_error(403)
-        if data == {"action": "check-all"}:
-            server.monitor.manual.set()
+        if data == {"action": "check-all"} or (data.get("action") == "check" and valid_action(data)):
+            try:
+                server.monitor.request(data.get("name"))
+            except OperationError as error:
+                return self.reply(409, {"error": str(error)})
+            except Exception:
+                return self.reply(503, {"error": "Upstream measurements unavailable."})
             return self.reply(202, {"checking": True})
         if not valid_action(data):
             return self.send_error(400)

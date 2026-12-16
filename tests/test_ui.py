@@ -219,10 +219,12 @@ def test_cli_and_browser_share_catalog_service_state_and_redacted_errors(tmp_pat
         assert status == 200
         assert cli.run("list")["upstreams"] == [{"name": "edge", "host": "new.example", "port": 443}]
         for action in ({"action": "update", "name": "edge"},
-                       {"action": "check", "name": "edge"},
                        {"action": "failover", "value": True}):
             assert request(server, "/api/action", action, **auth)[0] == 200
         assert cli.run("status")["failover"]
+        assert request(server, "/api/action", {"action": "check", "name": "missing"}, **auth)[0] == 409
+        assert request(server, "/api/action", {"action": "check", "name": "edge"}, **auth)[0] == 202
+        assert "last_check" not in initial
         status, headers, body = request(server, "/api/action", {
             "action": "update", "name": "edge", "uri": FIXTURE_SECRET
         }, **auth)
@@ -376,9 +378,11 @@ def test_hourly_health_in_open_browser(tmp_path, monkeypatch):
     ops.run("add", "edge", f"https://operator:{FIXTURE_SECRET}@proxy.example")
     ops.run("add", "spare", "https://operator:private@other.example")
     measured = threading.Event()
+    calls = []
     result = {"connect": 22, "tcp": 7, "icmp": None}
 
     def measure(uri, ca):
+        calls.append(uri.split("@")[-1])
         measured.set()
         return result.copy()
 
@@ -403,6 +407,15 @@ def test_hourly_health_in_open_browser(tmp_path, monkeypatch):
             assert FIXTURE_SECRET not in page.content()
             check = page.get_by_role("button", name="Check all upstreams")
             assert check.bounding_box()["x"] < page.locator("#add").bounding_box()["x"]
+            assert page.get_by_text("Last check", exact=True).count() == 0
+            calls.clear()
+            result.update(connect=19, icmp=8)
+            page.get_by_role("button", name="Check edge").click()
+            page.wait_for_function("() => !document.getElementById('panel').disabled")
+            page.clock.fast_forward(2000)
+            cell.get_by_text("CONNECT 19 ms · ICMP 8 ms · TCP 7 ms").wait_for(timeout=5000)
+            assert calls == ["proxy.example"]
+            assert "CONNECT 22 ms" in page.locator("#upstreams .health").last.inner_text()
             result.update(connect=14, icmp=3)
             check.click()
             page.wait_for_function("() => !document.getElementById('panel').disabled")

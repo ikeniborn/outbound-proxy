@@ -55,9 +55,9 @@ function showHealth(cell, health) {
   cell.replaceChildren(status, timings);
 }
 
-function checking(active) {
+function checking(active, all = false) {
   el("check-all").disabled = active || !healthRows.length;
-  el("check-all").textContent = active ? "Checking…" : "Check";
+  el("check-all").textContent = active && all ? "Checking…" : "Check";
 }
 
 async function refreshHealth() {
@@ -71,12 +71,14 @@ async function refreshHealth() {
   try {
     const state = await request("/api/health");
     if (rows !== healthRows) return;
-    checking(state.checking);
+    checking(state.rows.some(item => item.checking), state.rows.every(item => item.checking));
     const results = new Map(state.rows.map(item => [item.name, item]));
-    for (const {entry, cell} of rows) {
+    for (const {entry, cell, button} of rows) {
       const current = results.get(entry.name);
       const matches = current && current.host === entry.host && current.port === entry.port;
-      showHealth(cell, matches ? current.health : null);
+      button.disabled = Boolean(matches && current.checking);
+      if (button.disabled) cell.textContent = "Checking…";
+      else showHealth(cell, matches ? current.health : null);
     }
   } catch (error) {
     if (rows !== healthRows) return;
@@ -86,9 +88,21 @@ async function refreshHealth() {
       return;
     }
     checking(false);
-    for (const {cell} of rows) cell.textContent = "No data";
+    for (const {cell, button} of rows) {
+      button.disabled = false;
+      cell.textContent = "No data";
+    }
   }
   if (rows === healthRows) healthTimer = setTimeout(refreshHealth, el("check-all").disabled ? 1000 : 15000);
+}
+
+function checkHealth(action) {
+  return perform(async () => {
+    await request("/api/action", action);
+    // Discard any outstanding read of the previous measurements.
+    healthRows = healthRows.slice();
+    await refreshHealth();
+  });
 }
 
 function rowFor(entry, selected) {
@@ -107,8 +121,9 @@ function rowFor(entry, selected) {
     button.setAttribute("aria-label", label + " " + entry.name);
     button.addEventListener("click", click);
     actions.append(button);
+    return button;
   }
-  addButton("Check", () => mutate({action: "check", name: entry.name}));
+  const button = addButton("Check", () => checkHealth({action: "check", name: entry.name}));
   if (!selected) addButton("Select", () => mutate({action: "use", name: entry.name}));
   addButton("Edit", () => openEditor(entry.name));
   if (!selected) addButton("Remove", () => {
@@ -119,7 +134,7 @@ function rowFor(entry, selected) {
   const cell = document.createElement("td");
   cell.className = "health";
   showHealth(cell, null);
-  healthRows.push({entry, cell});
+  healthRows.push({entry, cell, button});
   row.append(name, endpoint, cell, actions);
   return row;
 }
@@ -158,8 +173,6 @@ function draw(state) {
   el("enabled").textContent = state.enabled ? "Enabled" : "Disabled";
   el("boot").textContent = state.boot_enabled === null ? "Unknown" : state.boot_enabled ? "Enabled" : "Disabled";
   el("selected").textContent = state.selected || "None";
-  const check = state.last_check;
-  el("check").textContent = check ? [check.name, check.outcome, check.time].join(" · ") : "No check recorded";
   el("pending").hidden = !state.recovery_pending;
   el("enable").disabled = !state.selected || (state.running && state.enabled && state.boot_enabled);
   el("disable").disabled = state.running === false && !state.enabled && state.boot_enabled === false;
@@ -319,12 +332,7 @@ el("port-form").addEventListener("submit", event => {
   event.preventDefault();
   mutate({action: "port", value: el("port").valueAsNumber});
 });
-el("check-all").addEventListener("click", () => perform(async () => {
-  await request("/api/action", {action: "check-all"});
-  healthRows = healthRows.slice();
-  checking(true);
-  await refreshHealth();
-}));
+el("check-all").addEventListener("click", () => checkHealth({action: "check-all"}));
 el("add").addEventListener("click", () => openEditor(null));
 el("cancel").addEventListener("click", () => el("editor").close());
 el("editor").addEventListener("close", () => {
