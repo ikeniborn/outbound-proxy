@@ -5,6 +5,8 @@ const localSession = document.body.dataset.localSession === "true";
 let csrf = "";
 let editing = null;
 let busy = false;
+let healthTimer;
+let healthRows = [];
 
 function notice(text, failed = false) {
   el("notice").textContent = text;
@@ -37,6 +39,72 @@ async function request(path, data) {
   return result;
 }
 
+function showHealth(cell, health) {
+  if (!health) {
+    cell.textContent = "Pending";
+    return;
+  }
+  const status = document.createElement("strong");
+  const available = typeof health.connect === "number";
+  status.textContent = available ? "Available" : "Unavailable";
+  status.className = available ? "available" : "unavailable";
+  const timings = document.createElement("small");
+  const format = value => typeof value === "number" ? value + " ms" : value || "—";
+  timings.textContent = "CONNECT " + format(health.connect) + " · ICMP " + format(health.icmp)
+    + " · TCP " + format(health.tcp);
+  cell.replaceChildren(status, timings);
+}
+
+function checking(active, all = false) {
+  el("check-all").disabled = active || !healthRows.length;
+  el("check-all").textContent = active && all ? "Checking…" : "Check";
+}
+
+async function refreshHealth() {
+  const rows = healthRows;
+  clearTimeout(healthTimer);
+  if (!csrf || !rows.length) return;
+  if (document.hidden || el("editor").open) {
+    healthTimer = setTimeout(refreshHealth, 15000);
+    return;
+  }
+  try {
+    const state = await request("/api/health");
+    if (rows !== healthRows) return;
+    checking(state.rows.some(item => item.checking), state.rows.every(item => item.checking));
+    const results = new Map(state.rows.map(item => [item.name, item]));
+    for (const {entry, cell, button} of rows) {
+      const current = results.get(entry.name);
+      const matches = current && current.host === entry.host && current.port === entry.port;
+      button.disabled = Boolean(matches && current.checking);
+      if (button.disabled) cell.textContent = "Checking…";
+      else showHealth(cell, matches ? current.health : null);
+    }
+  } catch (error) {
+    if (rows !== healthRows) return;
+    if (!csrf) {
+      // Sessions expire before the next hourly measurement. Repeat the normal sign-in.
+      await reopen();
+      return;
+    }
+    checking(false);
+    for (const {cell, button} of rows) {
+      button.disabled = false;
+      cell.textContent = "No data";
+    }
+  }
+  if (rows === healthRows) healthTimer = setTimeout(refreshHealth, el("check-all").disabled ? 1000 : 15000);
+}
+
+function checkHealth(action) {
+  return perform(async () => {
+    await request("/api/action", action);
+    // Discard any outstanding read of the previous measurements.
+    healthRows = healthRows.slice();
+    await refreshHealth();
+  });
+}
+
 function rowFor(entry, selected) {
   const row = document.createElement("tr");
   const name = document.createElement("th");
@@ -53,8 +121,9 @@ function rowFor(entry, selected) {
     button.setAttribute("aria-label", label + " " + entry.name);
     button.addEventListener("click", click);
     actions.append(button);
+    return button;
   }
-  addButton("Check", () => mutate({action: "check", name: entry.name}));
+  const button = addButton("Check", () => checkHealth({action: "check", name: entry.name}));
   if (!selected) addButton("Select", () => mutate({action: "use", name: entry.name}));
   addButton("Edit", () => openEditor(entry.name));
   if (!selected) addButton("Remove", () => {
@@ -62,7 +131,11 @@ function rowFor(entry, selected) {
       mutate({action: "remove", name: entry.name});
     }
   });
-  row.append(name, endpoint, actions);
+  const cell = document.createElement("td");
+  cell.className = "health";
+  showHealth(cell, null);
+  healthRows.push({entry, cell, button});
+  row.append(name, endpoint, cell, actions);
   return row;
 }
 
@@ -100,8 +173,6 @@ function draw(state) {
   el("enabled").textContent = state.enabled ? "Enabled" : "Disabled";
   el("boot").textContent = state.boot_enabled === null ? "Unknown" : state.boot_enabled ? "Enabled" : "Disabled";
   el("selected").textContent = state.selected || "None";
-  const check = state.last_check;
-  el("check").textContent = check ? [check.name, check.outcome, check.time].join(" · ") : "No check recorded";
   el("pending").hidden = !state.recovery_pending;
   el("enable").disabled = !state.selected || (state.running && state.enabled && state.boot_enabled);
   el("disable").disabled = state.running === false && !state.enabled && state.boot_enabled === false;
@@ -119,7 +190,10 @@ function draw(state) {
   drawBridge(state.bridge);
   el("empty").hidden = state.upstreams.length !== 0;
   el("catalog").hidden = state.upstreams.length === 0;
+  healthRows = [];
   el("upstreams").replaceChildren(...state.upstreams.map(e => rowFor(e, e.name === state.selected)));
+  checking(false);
+  refreshHealth();
 }
 
 async function refresh() {
@@ -258,6 +332,7 @@ el("port-form").addEventListener("submit", event => {
   event.preventDefault();
   mutate({action: "port", value: el("port").valueAsNumber});
 });
+el("check-all").addEventListener("click", () => checkHealth({action: "check-all"}));
 el("add").addEventListener("click", () => openEditor(null));
 el("cancel").addEventListener("click", () => el("editor").close());
 el("editor").addEventListener("close", () => {

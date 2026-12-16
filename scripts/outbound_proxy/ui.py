@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import monotonic
 
-from . import pairing
+from . import health, pairing
 from .store import PANEL_PORT, OperationError
 
 WEB = Path(__file__).with_name("web")
@@ -51,6 +51,7 @@ class ManagementServer(ThreadingHTTPServer):
     local_session = False
 
     def __init__(self, ops, address="127.0.0.1"):
+        self.monitor = health.Monitor(ops)
         super().__init__((address, PANEL_PORT), Handler)
         self.ops = ops
         self.authority = f"127.0.0.1:{self.server_port}"
@@ -59,6 +60,14 @@ class ManagementServer(ThreadingHTTPServer):
         self.challenges = {}
         self.sessions = {}
         self.auth_lock = threading.Lock()
+
+    def start_monitor(self):
+        threading.Thread(target=self.monitor.run, daemon=True, name="upstream-health").start()
+
+    def server_close(self):
+        self.monitor.stop.set()
+        self.monitor.wake.set()
+        super().server_close()
 
     def prune_expired(self):
         for cache in (self.challenges, self.sessions):
@@ -149,9 +158,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.host_ok():
             return self.send_error(403)
-        if self.path == "/api/state":
+        if self.path in ("/api/state", "/api/health"):
             if not self.authenticated():
                 return self.send_error(403)
+            if self.path == "/api/health":
+                try:
+                    rows = self.server.monitor.snapshot()
+                except Exception:
+                    return self.reply(503, {"error": "Upstream measurements unavailable."})
+                return self.reply(200, {"rows": rows})
             return self.run_operation({"action": "status"})
         if self.path not in ASSETS:
             return self.send_error(404)
@@ -208,6 +223,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, reply, cookie=cookie)
         if not self.authenticated():
             return self.send_error(403)
+        if data == {"action": "check-all"} or (data.get("action") == "check" and valid_action(data)):
+            try:
+                server.monitor.request(data.get("name"))
+            except OperationError as error:
+                return self.reply(409, {"error": str(error)})
+            except Exception:
+                return self.reply(503, {"error": "Upstream measurements unavailable."})
+            return self.reply(202, {"checking": True})
         if not valid_action(data):
             return self.send_error(400)
         self.run_operation(data)
@@ -227,4 +250,5 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(ops):
     with ManagementServer(ops) as server:
+        server.start_monitor()
         server.serve_forever()

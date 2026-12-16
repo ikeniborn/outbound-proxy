@@ -41,7 +41,7 @@ def test_initial_catalog_and_preferences_are_private(tmp_path):
     view = manager.run("status")
     assert view["port"] == 18888
     assert view["interval"] == 60
-    assert view["selected"] is view["last_check"] is None
+    assert view["selected"] is None and "last_check" not in view
     for key in ("enabled", "docker", "failover", "running", "boot_enabled", "recovery_pending"):
         assert view[key] is False
     manager.run("add", "first", URI)

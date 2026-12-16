@@ -52,6 +52,10 @@ dd { margin: .2rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
 table { border-collapse: collapse; width: 100%; margin-top: 1rem; text-align: left; font-size: .93rem; }
 th, td { padding: .65rem .55rem; border-top: 1px solid #dce4e5; }
 thead th { background: #f4f7f7; color: var(--muted); font-size: .82rem; }
+.health { min-width: 13rem; font-variant-numeric: tabular-nums; }
+.health strong { display: block; }
+.health .available { color: var(--accent); }
+.health .unavailable { color: #a33324; }
 td button { margin: .15rem; }
 #empty { margin-top: .75rem; color: var(--muted); }
 #notice:not(:empty), .warning { margin-bottom: .85rem; padding: .65rem .85rem; background: #dceee8; border-radius: .4rem; }
