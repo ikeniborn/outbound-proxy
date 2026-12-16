@@ -13,6 +13,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -362,3 +363,61 @@ def test_expiry_is_rechecked_after_blocking_verification_and_body_read(tmp_path,
         monkeypatch.setattr(ui.Handler, "read_object", slow_read)
         assert request(server, "/api/action", {"action": "failover", "value": True}, **auth)[0] == 403
         assert not ops.run("status")["failover"]
+
+
+def test_hourly_health_in_open_browser(tmp_path, monkeypatch):
+    api = pytest.importorskip("playwright.sync_api")
+    from outbound_proxy import health
+    from outbound_proxy.pairing import issue_code
+
+    root = tmp_path / "catalog"
+    ops = operations(root)
+    ops.native.host = SimpleNamespace(ca=None)
+    ops.run("add", "edge", f"https://operator:{FIXTURE_SECRET}@proxy.example")
+    ops.run("add", "spare", "https://operator:private@other.example")
+    measured = threading.Event()
+    result = {"connect": 22, "tcp": 7, "icmp": None}
+
+    def measure(uri, ca):
+        measured.set()
+        return result.copy()
+
+    monkeypatch.setattr(health, "measure", measure)
+    with api.sync_playwright() as playwright, listening(ops) as server:
+        browser = shutil.which("google-chrome") or shutil.which("chromium") or playwright.chromium.executable_path
+        if not Path(browser).is_file():
+            pytest.skip("Chromium is required for the browser integration test")
+        assert request(server, "/api/health")[0] == 403
+        assert request(server, "/api/action", {"action": "check-all"})[0] == 403
+        server.start_monitor()
+        assert measured.wait(3)
+        with playwright.chromium.launch(executable_path=browser) as chrome:
+            page = chrome.new_page()
+            page.clock.install()
+            page.goto(server.origin)
+            page.get_by_label("Pairing code").fill(issue_code(root))
+            page.get_by_role("button", name="Pair browser").click()
+            cell = page.locator("#upstreams .health").first
+            cell.get_by_text("Available", exact=True).wait_for(timeout=5000)
+            assert "CONNECT 22 ms · ICMP — · TCP 7 ms" in cell.inner_text()
+            assert FIXTURE_SECRET not in page.content()
+            check = page.get_by_role("button", name="Check all upstreams")
+            assert check.bounding_box()["x"] < page.locator("#add").bounding_box()["x"]
+            result.update(connect=14, icmp=3)
+            check.click()
+            page.wait_for_function("() => !document.getElementById('panel').disabled")
+            page.clock.fast_forward(2000)
+            api.expect(page.get_by_text("CONNECT 14 ms · ICMP 3 ms · TCP 7 ms")).to_have_count(2)
+            result.update(connect="failed", icmp=9)
+            monkeypatch.setattr(health, "monotonic", lambda: 10 ** 12)
+            server.monitor.check_due()
+            page.clock.fast_forward(15001)
+            cell.get_by_text("Unavailable", exact=True).wait_for(timeout=5000)
+            assert "CONNECT failed · ICMP 9 ms · TCP 7 ms" in cell.inner_text()
+            result.update(connect="timeout")
+            with server.auth_lock:
+                server.sessions.clear()
+            monkeypatch.setattr(health, "monotonic", lambda: 10 ** 12 + 3600)
+            server.monitor.check_due()
+            page.clock.fast_forward(15001)
+            cell.get_by_text("CONNECT timeout · ICMP 9 ms · TCP 7 ms").wait_for(timeout=5000)

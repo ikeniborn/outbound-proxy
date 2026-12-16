@@ -30,6 +30,24 @@ To pair a new browser profile, replace an expired code, or pair after an unatten
 sudo outbound-proxy ui pair
 ```
 
+## Read upstream availability
+
+The management service checks each configured proxy on startup, after a catalog addition or edit, and every hour. Checks continue with the browser closed and forwarding disabled. The service keeps results in memory until it restarts.
+
+In **Upstreams**, click **Check** to the left of **Add upstream** to measure all proxies now. The next hourly check stays scheduled. The open panel reads the latest results automatically. The **Check** button in a row still runs the existing candidate verification.
+
+The **Availability** column shows three measurements in milliseconds.
+
+| Measurement | Meaning |
+| --- | --- |
+| CONNECT | Time from sending an authenticated HTTP CONNECT request through the verified TLS connection to receiving the response headers for `example.com:443`. |
+| ICMP | Echo round-trip time to the proxy host. |
+| TCP | Time to establish the connection to the proxy port, excluding DNS resolution and TLS negotiation. |
+
+A successful CONNECT response marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
+
+On Linux hosts, install `iputils-ping` for ICMP measurements. The container uses unprivileged ping sockets where the kernel permits them. Monitoring leaves the selected proxy, forwarding, automatic failover and the **Last check** record unchanged.
+
 ## Port, failover, containers and boot
 
 Set the forwarding port to an available port between 1024 and 65535. Ports 18889 and 18890 are reserved for the tunnel and browser panel respectively. If an older installation uses 18890 for forwarding, select another forwarding port with the existing CLI before upgrading. After a successful change, update client proxy settings to the displayed port.

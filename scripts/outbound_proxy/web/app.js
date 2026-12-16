@@ -5,6 +5,8 @@ const localSession = document.body.dataset.localSession === "true";
 let csrf = "";
 let editing = null;
 let busy = false;
+let healthTimer;
+let healthRows = [];
 
 function notice(text, failed = false) {
   el("notice").textContent = text;
@@ -37,6 +39,58 @@ async function request(path, data) {
   return result;
 }
 
+function showHealth(cell, health) {
+  if (!health) {
+    cell.textContent = "Pending";
+    return;
+  }
+  const status = document.createElement("strong");
+  const available = typeof health.connect === "number";
+  status.textContent = available ? "Available" : "Unavailable";
+  status.className = available ? "available" : "unavailable";
+  const timings = document.createElement("small");
+  const format = value => typeof value === "number" ? value + " ms" : value || "—";
+  timings.textContent = "CONNECT " + format(health.connect) + " · ICMP " + format(health.icmp)
+    + " · TCP " + format(health.tcp);
+  cell.replaceChildren(status, timings);
+}
+
+function checking(active) {
+  el("check-all").disabled = active || !healthRows.length;
+  el("check-all").textContent = active ? "Checking…" : "Check";
+}
+
+async function refreshHealth() {
+  const rows = healthRows;
+  clearTimeout(healthTimer);
+  if (!csrf || !rows.length) return;
+  if (document.hidden || el("editor").open) {
+    healthTimer = setTimeout(refreshHealth, 15000);
+    return;
+  }
+  try {
+    const state = await request("/api/health");
+    if (rows !== healthRows) return;
+    checking(state.checking);
+    const results = new Map(state.rows.map(item => [item.name, item]));
+    for (const {entry, cell} of rows) {
+      const current = results.get(entry.name);
+      const matches = current && current.host === entry.host && current.port === entry.port;
+      showHealth(cell, matches ? current.health : null);
+    }
+  } catch (error) {
+    if (rows !== healthRows) return;
+    if (!csrf) {
+      // Sessions expire before the next hourly measurement. Repeat the normal sign-in.
+      await reopen();
+      return;
+    }
+    checking(false);
+    for (const {cell} of rows) cell.textContent = "No data";
+  }
+  if (rows === healthRows) healthTimer = setTimeout(refreshHealth, el("check-all").disabled ? 1000 : 15000);
+}
+
 function rowFor(entry, selected) {
   const row = document.createElement("tr");
   const name = document.createElement("th");
@@ -62,7 +116,11 @@ function rowFor(entry, selected) {
       mutate({action: "remove", name: entry.name});
     }
   });
-  row.append(name, endpoint, actions);
+  const cell = document.createElement("td");
+  cell.className = "health";
+  showHealth(cell, null);
+  healthRows.push({entry, cell});
+  row.append(name, endpoint, cell, actions);
   return row;
 }
 
@@ -119,7 +177,10 @@ function draw(state) {
   drawBridge(state.bridge);
   el("empty").hidden = state.upstreams.length !== 0;
   el("catalog").hidden = state.upstreams.length === 0;
+  healthRows = [];
   el("upstreams").replaceChildren(...state.upstreams.map(e => rowFor(e, e.name === state.selected)));
+  checking(false);
+  refreshHealth();
 }
 
 async function refresh() {
@@ -258,6 +319,12 @@ el("port-form").addEventListener("submit", event => {
   event.preventDefault();
   mutate({action: "port", value: el("port").valueAsNumber});
 });
+el("check-all").addEventListener("click", () => perform(async () => {
+  await request("/api/action", {action: "check-all"});
+  healthRows = healthRows.slice();
+  checking(true);
+  await refreshHealth();
+}));
 el("add").addEventListener("click", () => openEditor(null));
 el("cancel").addEventListener("click", () => el("editor").close());
 el("editor").addEventListener("close", () => {

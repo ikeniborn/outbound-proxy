@@ -4,7 +4,7 @@ workflow:
   route: chain
   continuation: execute
 review:
-  intent_hash: '7ef9fbc475781b9a'
+  intent_hash: '1c2c42e18a4e06da'
   last_run: '2026-12-16'
   phases:
     structure:
@@ -18,6 +18,13 @@ review:
     alignment:
       status: passed
   findings: []
+result_check:
+  verdict: OK
+  source: intent
+  intent_hash: '1c2c42e18a4e06da'
+  last_run: '2026-12-16'
+  reviewed: true
+  docs_checked: true
 ---
 # Intent: Hourly upstream proxy health
 
@@ -35,6 +42,7 @@ Let operators compare proxy availability and latency in Upstreams without runnin
 - The CONNECT timing covers the request through the tunnel response. ICMP measures round-trip time to the proxy host. TCP measures connection time to the proxy port.
 - The column distinguishes pending results, missing measurements and timeouts from measured values. Blocked ICMP leaves a successful proxy available.
 - While the management service runs, measurements refresh every hour even with the browser closed. An open panel shows updated results without a manual reload.
+- The Check button immediately left of Add upstream requests an extra measurement for every configured upstream. The hourly schedule continues independently.
 
 ## Health Metrics
 
@@ -71,3 +79,4 @@ Let operators compare proxy availability and latency in Upstreams without runnin
 - Escalate if a measurement requires broader privileges.
 - Done when: an operator sees separate timings and correct availability for working and failed proxies, including blocked ICMP, across an hourly refresh.
 - Done when: checks confirm unchanged selection, forwarding and failover settings and no credential disclosure.
+- Done when: one click on Check refreshes all upstream results before the next scheduled check.

@@ -69,10 +69,15 @@
         </div>
       </section>
       <section class="card">
-        <div class="section-head"><h2>Upstreams</h2><button type="button" id="add">Add upstream</button></div>
+        <div class="section-head"><h2>Upstreams</h2>
+          <div>
+            <button type="button" id="check-all" aria-label="Check all upstreams" disabled>Check</button>
+            <button type="button" id="add">Add upstream</button>
+          </div>
+        </div>
         <p id="empty">No upstreams configured.</p>
         <div class="table-scroll" id="catalog" hidden><table aria-label="Configured upstreams">
-          <thead><tr><th scope="col">Name</th><th scope="col">Endpoint</th><th scope="col">Actions</th></tr></thead>
+          <thead><tr><th scope="col">Name</th><th scope="col">Endpoint</th><th scope="col">Availability <small>· hourly</small></th><th scope="col">Actions</th></tr></thead>
           <tbody id="upstreams"></tbody>
         </table></div>
       </section>

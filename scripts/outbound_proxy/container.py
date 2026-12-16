@@ -147,7 +147,9 @@ def main():
         command = ControlServer(str(CONTROL), Command)
         command.ops = ops
         start_server(stack, command)
-        start_server(stack, LocalPanel(ops, network))
+        panel = LocalPanel(ops, network)
+        start_server(stack, panel)
+        panel.start_monitor()
         supervise(ops, stop)
 
 
