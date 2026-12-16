@@ -12,12 +12,14 @@ permissions:
   contents: read
 
 env:
+  AWS_LC_SYS_USE_SYSTEM: '0'
+  AWS_LC_SYS_CMAKE_BUILDER: '0'
   REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     outputs:
       build: ${{ steps.scope.outputs.build }}
     steps:
@@ -47,70 +49,158 @@ jobs:
             fi
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
-      - name: Run service, browser and TLS tests
+      - name: Check Rust workspace and dependencies
         if: steps.scope.outputs.build == 'true'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$REVISION"
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends tinyproxy-bin stunnel4
-          python3 -m venv "$RUNNER_TEMP/test-venv"
-          source "$RUNNER_TEMP/test-venv/bin/activate"
-          pip install pytest playwright
-          if ! command -v google-chrome; then python -m playwright install --with-deps chromium; fi
-          python -m pytest -q tests
+          command -v pwsh zip unzip
+          cargo fetch --locked
+          cargo fmt --all -- --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo run --locked -p xtask -- check-retirement
+          tools=$(mktemp -d)
+          curl -fsSL --retry 3 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz -o "$tools/audit.tgz"
+          curl -fsSL --retry 3 https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz -o "$tools/deny.tgz"
+          (
+            cd "$tools"
+            echo '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  audit.tgz' | sha256sum --check
+            echo 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  deny.tgz' | sha256sum --check
+            tar -xzf audit.tgz --strip-components=1 --wildcards '*/cargo-audit'
+            tar -xzf deny.tgz --strip-components=1 --wildcards '*/cargo-deny'
+          )
+          export PATH="$tools:$PATH"
+          cargo audit -D warnings
+          cargo deny --locked check
 
   windows:
     name: Windows installer
     needs: tests
     if: needs.tests.outputs.build == 'true'
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ env.REVISION }}
           persist-credentials: false
-      - name: Run installer checks under Windows PowerShell 5.1
-        shell: powershell
-        run: .\tests\windows-deploy.ps1
+      - name: Exercise Windows policy and the Windows PowerShell 5.1 wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          cargo test --locked -p installer --lib --test policy
+          cargo test --locked -p xtask --test bootstrap
+
+  macos:
+    name: macOS installer
+    needs: tests
+    if: needs.tests.outputs.build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - name: Exercise Desktop policy and the Darwin wrapper
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          cargo test --locked -p installer --lib --test policy
+          cargo test --locked -p xtask --test bootstrap
 
   verify:
-    needs: [tests, windows]
+    needs: [tests, windows, macos]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ env.REVISION }}
           persist-credentials: false
-      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
-        with:
-          platforms: arm64
-          cache-image: false
-      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
-        with:
-          cache-binary: false
-      - name: Build both platforms and verify the OCI index
+      - name: Prepare the disposable AMD64 host and locked inputs
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/image.oci.tar"
-          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
-            --label "org.opencontainers.image.revision=$REVISION" \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --output "type=oci,dest=$archive" .
-          digest=$(python3 -I .github/workflows/verify_oci.py "$archive" "$RUNNER_TEMP/layout" "$REVISION")
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test -z "$(git status --porcelain)"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends bubblewrap build-essential llvm-18 xz-utils nftables skopeo
+          driver=$(command -v chromedriver)
+          if ! PATH=/usr/local/bin:/usr/bin command -v chromedriver; then
+            sudo -n install -m 0755 "$driver" /usr/local/bin/chromedriver
+          fi
+          chrome=$(PATH=/usr/local/bin:/usr/bin google-chrome --version | awk '{print $NF}' | cut -d. -f1-3)
+          driver_build=$(PATH=/usr/local/bin:/usr/bin chromedriver --version | awk '{print $2}' | cut -d. -f1-3)
+          [[ -n $chrome && $driver_build == "$chrome" ]]
+          sudo -n useradd --create-home --shell /bin/bash lab
+          printf '%s\n' outbound-proxy-disposable-vm | sudo -n install -o root -g root -m 0600 /dev/stdin /etc/outbound-proxy-disposable
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnu
+          inputs="$RUNNER_TEMP/inputs"
+          mkdir -m 700 "$inputs"
+          while read -r hash file url; do
+            [[ $hash =~ ^[0-9a-f]{64}$ && $file =~ ^[a-zA-Z0-9_./+-]+$ && $file != /* && $file != *..* ]]
+            mkdir -p "$inputs/$(dirname "$file")"
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$url" -o "$inputs/$file"
+            printf '%s  %s\n' "$hash" "$inputs/$file" | sha256sum --check
+          done < crates/xtask/build-inputs.txt
+      - name: Reproduce all five installer pins and verify both Linux images offline
+        id: image
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test -z "$(git status --porcelain)"
+          compiler=$(rustc --print sysroot)
+          source_root="$RUNNER_TEMP/source"
+          mkdir "$source_root"
+          git archive "$REVISION" | tar -xf - -C "$source_root"
+          mkdir "$source_root"/{target,dist}
+          builder() {
+            local work=$1
+            shift
+            bwrap --unshare-all --die-with-parent --new-session --clearenv \
+              --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+              --symlink /usr/bin/mawk /etc/alternatives/awk --symlink /usr/bin/gcc /etc/alternatives/cc \
+              --symlink /usr/bin/g++ /etc/alternatives/c++ \
+              --proc /proc --dev /dev --tmpfs /tmp --ro-bind "$compiler" /rust \
+              --ro-bind "$RUNNER_TEMP/inputs" /inputs --ro-bind "$source_root" /src \
+              --bind "$work/home" /home/build --bind "$work/target" /src/target --bind "$work/dist" /src/dist \
+              --chdir /src /usr/bin/env PATH=/rust/bin:/usr/bin \
+              HOME=/home/build CARGO_HOME=/home/build CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4 \
+              AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_SYS_CMAKE_BUILDER=0 OP_BUILD_INPUTS=/inputs \
+              LANG=C LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1672531200 OP_REVISION="$REVISION" "$@"
+          }
+          first="$RUNNER_TEMP/first"
+          second="$RUNNER_TEMP/second"
+          for work in "$first" "$second"; do
+            mkdir -p "$work"/{home,target,dist}
+            CARGO_HOME="$work/home" cargo fetch --locked
+            builder "$work" cargo run --offline --locked -p xtask -- installers
+            (cd "$work/dist/installers" && sha256sum --strict --check "$source_root/scripts/installer.sha256")
+          done
+          diff -qr "$first/dist/installers" "$second/dist/installers"
+          builder "$first" cargo run --offline --locked -p xtask -- image
+          digest=$(builder "$first" target/debug/xtask verify-oci dist/image.oci.tar dist/layout "$REVISION")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           printf 'Tested revision **%s**\n\nOCI index **%s** (linux/amd64 and linux/arm64)\n' "$REVISION" "$digest" >> "$GITHUB_STEP_SUMMARY"
-      - name: Smoke test the verified AMD64 image through the POSIX installer
+      - name: Smoke test the verified AMD64 layout with the installer and Chromium
+        env:
+          OP_INDEX_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nftables skopeo
-          python3 -m venv "$RUNNER_TEMP/smoke-venv"
-          source "$RUNNER_TEMP/smoke-venv/bin/activate"
-          pip install playwright
-          if ! command -v google-chrome && ! command -v chromium; then python -m playwright install --with-deps chromium; fi
-          python -I .github/workflows/smoke-oci.py "$RUNNER_TEMP/layout"
+          first="$RUNNER_TEMP/first"
+          cd "$RUNNER_TEMP/source"
+          sudo -n env OP_REVISION="$REVISION" OP_INDEX_DIGEST="$OP_INDEX_DIGEST" \
+            "$first/target/debug/xtask" smoke "$first/dist/layout"
+          cd "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test -z "$(git status --porcelain)"
+          cp "$first/dist/image.oci.tar" "$RUNNER_TEMP/image.oci.tar"
+          uploaded=$("$first/target/debug/xtask" verify-oci "$RUNNER_TEMP/image.oci.tar" "$RUNNER_TEMP/upload-layout" "$REVISION")
+          test "$uploaded" = "$OP_INDEX_DIGEST"
       - name: Upload immutable build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

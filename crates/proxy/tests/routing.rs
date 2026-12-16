@@ -1,0 +1,810 @@
+#[allow(dead_code)]
+mod support;
+
+use proxy::{
+    catalog::{Entry, State},
+    failover::due,
+    operations::{Action, Owner, View},
+    runtime::Network,
+    store::Store,
+    Error,
+};
+use serde_json::json;
+use std::{collections::HashMap, sync::Arc};
+use support::{authenticated, head, listener, within, Ca};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, TcpStream},
+    time::{timeout, Duration},
+};
+use tokio_rustls::server::TlsStream;
+
+fn settings() -> HashMap<String, String> {
+    [
+        ("OP_MANAGEMENT_IP", "127.0.0.2"),
+        ("OP_MANAGEMENT_SOURCES", "127.0.0.1/32"),
+        ("OP_FORWARD_IP", "127.0.0.2"),
+        ("OP_FORWARD_SOURCES", "127.0.0.1/32"),
+        ("OP_HOST_PORT", "23456"),
+        ("OP_IMAGE", "example/proxy:test"),
+        ("OP_INVENTORY_NETWORK", "site-clients"),
+        ("OP_LAN_IP", "192.0.2.3"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect()
+}
+
+#[test]
+fn due_only_at_or_after_the_interval_on_opted_in_running_routes() {
+    assert!(!due(false, true, 61, 60));
+    assert!(!due(true, false, 61, 60));
+    assert!(!due(true, true, 59, 60));
+    assert!(due(true, true, 60, 60));
+    assert!(due(true, true, 61, 60));
+}
+
+#[test]
+fn reject_ambiguous_destinations_and_broad_management_sources() {
+    let mut env = settings();
+    Network::configured(&env).unwrap();
+    env.insert("OP_CLIENT_IP".into(), "127.0.1.2".into());
+    assert!(Network::configured(&env).is_err());
+    env.insert("OP_CLIENT_SUBNET".into(), "127.0.1.0/28".into());
+    Network::configured(&env).unwrap();
+    for (field, invalid) in [
+        ("OP_CLIENT_SUBNET", "127.0.0.0/8"),
+        ("OP_CLIENT_SUBNET", "127.0.1.2/28"),
+        ("OP_CLIENT_SUBNET", "127.0.2.0/28"),
+        ("OP_CLIENT_IP", "127.0.0.2"),
+        ("OP_MANAGEMENT_IP", "0.0.0.0"),
+        ("OP_MANAGEMENT_SOURCES", "127.0.0.1/32,127.0.0.0/24"),
+        ("OP_MANAGEMENT_SOURCES", "127.0.1.9/32"),
+        ("OP_FORWARD_SOURCES", "127.0.1.0/24"),
+        ("OP_FORWARD_SOURCES", ""),
+        ("OP_FORWARD_IP", "224.1.2.3"),
+        ("OP_FORWARD_IP", "127.0.1.9"),
+        ("OP_LAN_IP", "0.0.0.0"),
+        ("OP_HOST_PORT", "18890"),
+        ("OP_HOST_PORT", "18889"),
+        ("OP_HOST_PORT", "0"),
+    ] {
+        let mut bad = env.clone();
+        bad.insert(field.into(), invalid.into());
+        assert!(Network::configured(&bad).is_err(), "{field}={invalid}");
+    }
+}
+
+#[tokio::test]
+async fn management_requires_the_configured_interface_destination_and_source() {
+    let net = Network::configured(&settings())
+        .unwrap()
+        .loopback_only(23456, 0)
+        .unwrap();
+    let panel = net.bind_management().unwrap();
+    let address = panel.local_addr().unwrap();
+    assert_eq!(address.ip().to_string(), "127.0.0.2");
+    let other = TcpSocket::new_v4().unwrap();
+    other.bind("127.0.0.5:0".parse().unwrap()).unwrap();
+    let mut denied = other.connect(address).await.unwrap();
+    let client = TcpStream::connect(address).await.unwrap();
+    let allowed = timeout(Duration::from_secs(3), panel.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(allowed.peer_addr().unwrap(), client.local_addr().unwrap());
+    assert_eq!(
+        socket2::SockRef::from(&allowed).device().unwrap().unwrap(),
+        b"lo"
+    );
+    assert_eq!(denied.read(&mut [0]).await.unwrap(), 0);
+    let mut invalid = settings();
+    invalid.insert("OP_FORWARD_IP".into(), "192.0.2.2".into());
+    assert!(Network::configured(&invalid)
+        .unwrap()
+        .loopback_only(23456, 0)
+        .is_err());
+}
+
+struct Lab {
+    dir: TempDir,
+    owner: Owner,
+    ca: Ca,
+    port: u16,
+}
+
+fn entry(name: &str, server: &TcpListener) -> Entry {
+    Entry {
+        name: name.into(),
+        uri: format!(
+            "https://fixture:fixture-pass@{}",
+            server.local_addr().unwrap()
+        ),
+    }
+}
+
+impl Lab {
+    async fn new(clients: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = settings();
+        if clients {
+            env.insert("OP_CLIENT_IP".into(), "127.0.1.2".into());
+            env.insert("OP_CLIENT_SUBNET".into(), "127.0.1.0/28".into());
+        }
+        let port = listener().await.local_addr().unwrap().port();
+        let network = Network::configured(&env)
+            .unwrap()
+            .loopback_only(port, 0)
+            .unwrap();
+        let ca = Ca::new();
+        let owner = Owner::new(dir.path().join("catalog"), network, ca.transport());
+        Self {
+            dir,
+            owner,
+            ca,
+            port,
+        }
+    }
+
+    fn store(&self) -> Store {
+        Store::open(self.dir.path().join("catalog")).unwrap()
+    }
+
+    fn seed(&self, entries: Vec<Entry>, selected: &str, docker: bool) {
+        let store = self.store();
+        let state = State {
+            upstreams: entries,
+            selected: Some(selected.into()),
+            enabled: true,
+            failover: true,
+            docker,
+            port: 23456,
+            ..State::default()
+        };
+        store.commit(&store.stage(&state).unwrap()).unwrap();
+    }
+
+    async fn receive(&self, server: &TcpListener) -> TlsStream<TcpStream> {
+        let (socket, _) = server.accept().await.unwrap();
+        let mut tls = self.ca.server("127.0.0.1").accept(socket).await.unwrap();
+        let headers = head(&mut tls).await;
+        assert!(headers.starts_with("CONNECT example.com:443 HTTP/1.1"));
+        assert!(authenticated(&headers));
+        tls
+    }
+
+    async fn reply(&self, mut tls: TlsStream<TcpStream>, status: u16) {
+        tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut origin = self.ca.server("example.com").accept(tls).await.unwrap();
+        assert!(head(&mut origin).await.starts_with("GET / HTTP/1.1"));
+        origin
+            .write_all(format!("HTTP/1.1 {status} status\r\nContent-Length: 0\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        origin.flush().await.unwrap();
+    }
+
+    async fn probe(
+        &self,
+        action: Action,
+        server: &TcpListener,
+        status: u16,
+    ) -> Result<View, Error> {
+        let (result, ()) = within(async {
+            tokio::join!(self.owner.run(action), async {
+                self.reply(self.receive(server).await, status).await
+            })
+        })
+        .await;
+        result
+    }
+}
+
+#[tokio::test]
+async fn catalog_actions_are_serialized_redacted_and_notify_committed_entry_changes() {
+    let lab = Lab::new(false).await;
+    let owner = &lab.owner;
+    let mut entries = owner.entries();
+    let first = owner.run(Action::Boot).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(first).unwrap(),
+        json!({
+            "selected": null, "port":18888, "enabled":false, "docker":false, "failover":false,
+            "interval":60, "upstreams":[], "running":false, "boot_enabled":false,
+            "docker_supported":false, "recovery_pending":false,
+            "deployment":{"image":"example/proxy:test","endpoints":["127.0.0.1:23456","192.0.2.3:23456"]},
+            "bridge":{"name":"site-clients","status":"unavailable"}
+        })
+    );
+    assert_eq!(
+        owner.run(Action::Enable).await.unwrap_err(),
+        Error::MissingSelection
+    );
+    assert_eq!(
+        owner.run(Action::Port).await.unwrap_err().to_string(),
+        "Change the published port with the deployment script"
+    );
+    assert_eq!(
+        owner
+            .run(Action::Docker(true))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Docker access is unavailable on this platform"
+    );
+    assert_eq!(
+        owner
+            .run(Action::Use("missing".into()))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Unknown upstream name"
+    );
+    let server = listener().await;
+    let one = entry("one", &server);
+    let add = owner.run(Action::Add(one.clone())).await.unwrap();
+    assert_eq!(
+        entries.borrow_and_update().as_slice(),
+        &[Arc::new(one.clone())]
+    );
+    assert!(!format!("{add:?}").contains("fixture"));
+    let json = serde_json::to_value(add).unwrap();
+    assert_eq!(
+        json["upstreams"],
+        json!([{"name":"one","host":"127.0.0.1","port":server.local_addr().unwrap().port()}])
+    );
+    assert_eq!(
+        owner.run(Action::Add(one)).await.unwrap_err(),
+        Error::Duplicate
+    );
+    owner
+        .run(Action::Update {
+            name: "one".into(),
+            uri: None,
+        })
+        .await
+        .unwrap();
+    assert!(!entries.has_changed().unwrap());
+    let generation = lab.store().current().unwrap();
+    let checked = lab
+        .probe(Action::Check("one".into()), &server, 200)
+        .await
+        .unwrap();
+    assert!(checked.selected.is_none());
+    assert_eq!(lab.store().current().unwrap(), generation);
+    assert!(lab
+        .probe(Action::Use("one".into()), &server, 204)
+        .await
+        .is_err());
+    assert!(owner.run(Action::List).await.unwrap().selected.is_none());
+    lab.probe(Action::Use("one".into()), &server, 200)
+        .await
+        .unwrap();
+    assert!(owner.run(Action::Remove("one".into())).await.is_err());
+    assert!(!entries.has_changed().unwrap());
+    let two = listener().await;
+    let other = entry("one", &two);
+    owner
+        .run(Action::Update {
+            name: "one".into(),
+            uri: Some(other.uri.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(entries.borrow_and_update().as_slice(), &[Arc::new(other)]);
+    assert!(lab.probe(Action::Enable, &two, 503).await.is_err());
+    assert!(!owner.run(Action::Status).await.unwrap().enabled);
+    let enabled = lab.probe(Action::Enable, &two, 200).await.unwrap();
+    assert!(enabled.enabled && enabled.running && enabled.boot_enabled);
+    assert!(!owner.run(Action::Disable).await.unwrap().running);
+    assert!(TcpStream::connect(("127.0.0.1", lab.port)).await.is_err());
+    owner.run(Action::Add(entry("old", &server))).await.unwrap();
+    owner.run(Action::Remove("old".into())).await.unwrap();
+    assert_eq!(entries.borrow().len(), 1);
+}
+
+#[tokio::test]
+async fn a_delayed_probe_cannot_overwrite_a_concurrent_manual_edit() {
+    within(async {
+        let lab = Lab::new(false).await;
+        let server = listener().await;
+        let other = listener().await;
+        lab.owner
+            .run(Action::Add(entry("old", &server)))
+            .await
+            .unwrap();
+        let owner = lab.owner.clone();
+        let probe = tokio::spawn(async move { owner.run(Action::Use("old".into())).await });
+        let tls = lab.receive(&server).await;
+        lab.owner
+            .run(Action::Add(entry("new", &other)))
+            .await
+            .unwrap();
+        lab.reply(tls, 200).await;
+        assert_eq!(probe.await.unwrap().unwrap_err(), Error::InvalidGeneration);
+        let state = lab.store().load().unwrap();
+        assert_eq!(state.upstreams.len(), 2);
+        assert!(state.selected.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn boot_restores_unreachable_route_and_normalizes_deployment_settings() {
+    let lab = Lab::new(false).await;
+    lab.seed(vec![entry("one", &listener().await)], "one", true);
+    let view = within(lab.owner.run(Action::Boot)).await.unwrap();
+    assert!(view.running && view.boot_enabled && view.failover);
+    assert!(!view.docker || view.docker_supported);
+    let state = lab.store().load().unwrap();
+    assert_eq!(state.port, 18888);
+    assert!(!state.docker);
+    TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+    assert!(TcpStream::connect(("127.0.1.2", lab.port)).await.is_err());
+    lab.owner.shutdown().await;
+    assert!(TcpStream::connect(("127.0.0.2", lab.port)).await.is_err());
+    assert!(lab.store().load().unwrap().enabled);
+}
+
+#[tokio::test]
+async fn explicit_disable_clears_failed_recovery_without_rebinding() {
+    let lab = Lab::new(false).await;
+    lab.seed(vec![entry("one", &listener().await)], "one", true);
+    let _occupied = TcpListener::bind(("127.0.0.2", lab.port)).await.unwrap();
+    assert_eq!(
+        lab.owner.run(Action::Boot).await.unwrap_err(),
+        Error::RecoveryFailed
+    );
+    assert_eq!(
+        lab.owner.run(Action::Recover).await.unwrap_err(),
+        Error::RecoveryFailed
+    );
+    assert!(
+        lab.owner
+            .run(Action::Status)
+            .await
+            .unwrap()
+            .recovery_pending
+    );
+    assert!(TcpStream::connect(("127.0.0.1", lab.port)).await.is_err());
+    let view = lab.owner.run(Action::Disable).await.unwrap();
+    assert!(!view.running && !view.enabled && !view.recovery_pending);
+    assert_eq!(view.selected.as_deref(), Some("one"));
+    let state = lab.store().load().unwrap();
+    assert!(!state.docker && !state.enabled);
+    assert_eq!(state.port, 18888);
+}
+
+impl Lab {
+    async fn tunnel(&self, server: &TcpListener) -> (TcpStream, TlsStream<TcpStream>) {
+        let mut client = TcpStream::connect(("127.0.0.2", self.port)).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut peer = self.receive(server).await;
+        peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        peer.flush().await.unwrap();
+        assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+        (client, peer)
+    }
+
+    async fn boot(&self, entries: Vec<Entry>) {
+        self.seed(entries, "active", false);
+        assert!(self.owner.run(Action::Boot).await.unwrap().running);
+    }
+
+    async fn reject_active_twice(&self, active: &TcpListener) {
+        self.reply(within(self.receive(active)).await, 502).await;
+        quiet(active).await;
+        advance(2).await;
+        quiet(active).await;
+        advance(1).await;
+        self.reply(within(self.receive(active)).await, 502).await;
+    }
+}
+
+async fn quiet(server: &TcpListener) {
+    assert!(timeout(Duration::from_millis(75), server.accept())
+        .await
+        .is_err());
+}
+
+async fn advance(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn roundtrip(client: &mut TcpStream, peer: &mut TlsStream<TcpStream>) {
+    client.write_u8(17).await.unwrap();
+    assert_eq!(peer.read_u8().await.unwrap(), 17);
+    peer.write_u8(23).await.unwrap();
+    peer.flush().await.unwrap();
+    assert_eq!(client.read_u8().await.unwrap(), 23);
+}
+
+#[tokio::test]
+async fn failed_candidate_or_prepare_and_schedule_edits_keep_tunnel_until_real_cutover() {
+    within(async {
+        let lab = Lab::new(true).await;
+        let old = listener().await;
+        let other = listener().await;
+        lab.boot(vec![entry("active", &old), entry("other", &other)])
+            .await;
+        let (mut client, mut peer) = lab.tunnel(&old).await;
+        let generation = lab.store().current().unwrap();
+        let third = listener().await;
+        let change = Action::Update {
+            name: "active".into(),
+            uri: Some(entry("active", &third).uri.clone()),
+        };
+        assert_eq!(
+            lab.probe(change, &third, 503).await.unwrap_err(),
+            Error::CandidateFailed
+        );
+        assert_eq!(lab.store().current().unwrap(), generation);
+        roundtrip(&mut client, &mut peer).await;
+        assert!(lab
+            .probe(Action::Use("other".into()), &other, 503)
+            .await
+            .is_err());
+        let occupied = TcpListener::bind(("127.0.1.2", lab.port)).await.unwrap();
+        assert_eq!(
+            lab.probe(Action::Docker(true), &old, 200)
+                .await
+                .unwrap_err(),
+            Error::ChangeFailed
+        );
+        drop(occupied);
+        assert_eq!(lab.store().current().unwrap(), generation);
+        assert!(!lab.owner.run(Action::Status).await.unwrap().docker);
+        roundtrip(&mut client, &mut peer).await;
+        lab.owner.run(Action::Failover(false)).await.unwrap();
+        roundtrip(&mut client, &mut peer).await;
+        let view = lab
+            .probe(Action::Use("other".into()), &other, 200)
+            .await
+            .unwrap();
+        assert_eq!(view.selected.as_deref(), Some("other"));
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert!(peer.read_u8().await.is_err());
+        quiet(&other).await;
+        let (mut next, mut upstream) = lab.tunnel(&other).await;
+        roundtrip(&mut next, &mut upstream).await;
+        lab.owner.shutdown().await;
+        assert_eq!(next.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forwarding_filters_peers_and_requires_both_docker_opt_ins() {
+    within(async {
+        let lab = Lab::new(true).await;
+        let active = listener().await;
+        lab.boot(vec![entry("active", &active)]).await;
+        assert!(TcpStream::connect(("127.0.1.2", lab.port)).await.is_err());
+        assert_eq!(
+            lab.probe(Action::Docker(true), &active, 204)
+                .await
+                .unwrap_err(),
+            Error::CandidateFailed
+        );
+        assert!(TcpStream::connect(("127.0.1.2", lab.port)).await.is_err());
+        assert!(
+            lab.probe(Action::Docker(true), &active, 200)
+                .await
+                .unwrap()
+                .docker
+        );
+        for ip in ["127.0.0.1", "127.0.0.2", "127.0.1.2"] {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.55:0".parse().unwrap()).unwrap();
+            let mut denied = socket
+                .connect(format!("{ip}:{}", lab.port).parse().unwrap())
+                .await
+                .unwrap();
+            denied
+                .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(head(&mut denied).await.starts_with("HTTP/1.1 403"));
+        }
+        quiet(&active).await;
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.1.5:0".parse().unwrap()).unwrap();
+        let mut allowed = socket
+            .connect(format!("127.0.1.2:{}", lab.port).parse().unwrap())
+            .await
+            .unwrap();
+        allowed
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut peer = lab.receive(&active).await;
+        peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        peer.flush().await.unwrap();
+        head(&mut allowed).await;
+        roundtrip(&mut allowed, &mut peer).await;
+        assert!(
+            !lab.probe(Action::Docker(false), &active, 200)
+                .await
+                .unwrap()
+                .docker
+        );
+        assert_eq!(allowed.read(&mut [0]).await.unwrap(), 0);
+        assert!(TcpStream::connect(("127.0.1.2", lab.port)).await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn automatic_failover_waits_for_interval_and_retries_before_ordered_selection() {
+    let lab = Lab::new(false).await;
+    let active = listener().await;
+    let first = listener().await;
+    let second = listener().await;
+    let last = listener().await;
+    lab.boot(vec![
+        entry("first", &first),
+        entry("active", &active),
+        entry("second", &second),
+        entry("last", &last),
+    ])
+    .await;
+    let owner = lab.owner.clone();
+    let task = tokio::spawn(async move { owner.supervise().await });
+    tokio::task::yield_now().await;
+    advance(59).await;
+    quiet(&active).await;
+    advance(1).await;
+    lab.reject_active_twice(&active).await;
+    lab.reply(within(lab.receive(&first)).await, 503).await;
+    lab.reply(within(lab.receive(&second)).await, 200).await;
+    within(async {
+        while lab
+            .owner
+            .run(Action::Status)
+            .await
+            .unwrap()
+            .selected
+            .as_deref()
+            != Some("second")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    quiet(&last).await;
+    quiet(&active).await;
+    lab.owner.run(Action::Failover(false)).await.unwrap();
+    advance(70).await;
+    quiet(&second).await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn two_rejected_alternates_leave_the_old_route_and_tunnel_intact() {
+    let lab = Lab::new(false).await;
+    let active = listener().await;
+    let a = listener().await;
+    let b = listener().await;
+    lab.boot(vec![
+        entry("active", &active),
+        entry("a", &a),
+        entry("b", &b),
+    ])
+    .await;
+    let (mut client, mut peer) = within(lab.tunnel(&active)).await;
+    let generation = lab.store().current().unwrap();
+    let owner = lab.owner.clone();
+    let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
+    lab.reject_active_twice(&active).await;
+    for server in [&a, &b] {
+        lab.reply(within(lab.receive(server)).await, 502).await;
+    }
+    let error = within(tick).await.unwrap().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Proxy candidate verification failed for all alternates"
+    );
+    assert_eq!(lab.store().current().unwrap(), generation);
+    within(roundtrip(&mut client, &mut peer)).await;
+}
+
+#[tokio::test]
+async fn a_successful_retry_or_a_concurrent_manual_change_prevents_failover() {
+    let lab = Lab::new(false).await;
+    let active = listener().await;
+    let alternate = listener().await;
+    lab.boot(vec![
+        entry("active", &active),
+        entry("alternate", &alternate),
+    ])
+    .await;
+    let owner = lab.owner.clone();
+    let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
+    lab.reply(within(lab.receive(&active)).await, 503).await;
+    quiet(&active).await;
+    advance(3).await;
+    lab.reply(within(lab.receive(&active)).await, 200).await;
+    assert_eq!(
+        within(tick).await.unwrap().unwrap().selected.as_deref(),
+        Some("active")
+    );
+    quiet(&alternate).await;
+
+    let owner = lab.owner.clone();
+    let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
+    lab.reject_active_twice(&active).await;
+    let held = within(lab.receive(&alternate)).await;
+    lab.owner.run(Action::Failover(false)).await.unwrap();
+    lab.reply(held, 200).await;
+    assert_eq!(
+        within(tick).await.unwrap().unwrap_err(),
+        Error::InvalidGeneration
+    );
+    assert_eq!(
+        lab.owner
+            .run(Action::Tick)
+            .await
+            .unwrap()
+            .selected
+            .as_deref(),
+        Some("active")
+    );
+    quiet(&active).await;
+}
+
+#[tokio::test]
+async fn check_preserves_selection_generation_and_the_complete_public_view() {
+    let lab = Lab::new(false).await;
+    let selected = listener().await;
+    let other = listener().await;
+    lab.owner
+        .run(Action::Add(entry("selected", &selected)))
+        .await
+        .unwrap();
+    lab.owner
+        .run(Action::Add(entry("other", &other)))
+        .await
+        .unwrap();
+    let before = lab
+        .probe(Action::Use("selected".into()), &selected, 200)
+        .await
+        .unwrap();
+    assert!(!before.enabled && !before.running);
+    let generation = lab.store().current().unwrap();
+    let checked = lab
+        .probe(Action::Check("other".into()), &other, 200)
+        .await
+        .unwrap();
+    let after = lab.owner.run(Action::Status).await.unwrap();
+    assert_eq!(lab.store().current().unwrap(), generation);
+    assert_eq!(checked.selected.as_deref(), Some("selected"));
+    let expected = serde_json::to_value(before).unwrap();
+    assert_eq!(serde_json::to_value(checked).unwrap(), expected);
+    assert_eq!(serde_json::to_value(after).unwrap(), expected);
+    quiet(&selected).await;
+}
+
+#[tokio::test]
+async fn local_and_ingress_share_capacity_and_active_checks_use_the_guarded_listener() {
+    let lab = Lab::new(false).await;
+    let active = listener().await;
+    lab.boot(vec![entry("active", &active)]).await;
+    let mut held = vec![];
+    for _ in 0..99 {
+        held.push(TcpStream::connect(("127.0.0.1", lab.port)).await.unwrap());
+    }
+    let mut last = TcpStream::connect(("127.0.0.1", lab.port)).await.unwrap();
+    last.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let _peer = within(lab.receive(&active)).await;
+    let mut excess = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+    assert_eq!(within(excess.read(&mut [0])).await.unwrap(), 0);
+    let owner = lab.owner.clone();
+    let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
+    quiet(&active).await;
+    drop(held);
+    advance(3).await;
+    lab.reply(within(lab.receive(&active)).await, 200).await;
+    assert!(within(tick).await.unwrap().unwrap().running);
+}
+
+#[tokio::test]
+async fn restart_retries_a_failed_bind_and_stops_supervision_on_shutdown() {
+    let lab = Lab::new(false).await;
+    let active = listener().await;
+    lab.seed(vec![entry("active", &active)], "active", false);
+    let occupied = TcpListener::bind(("127.0.0.2", lab.port)).await.unwrap();
+    assert_eq!(
+        lab.owner.run(Action::Boot).await.unwrap_err(),
+        Error::RecoveryFailed
+    );
+    let owner = lab.owner.clone();
+    let task = tokio::spawn(async move { owner.supervise().await });
+    tokio::task::yield_now().await;
+    drop(occupied);
+    advance(4).await;
+    assert!(!lab.owner.run(Action::Status).await.unwrap().running);
+    advance(1).await;
+    within(async {
+        while !lab.owner.run(Action::Status).await.unwrap().running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let owner = lab.owner.clone();
+    let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
+    lab.reject_active_twice(&active).await;
+    assert_eq!(within(tick).await.unwrap().unwrap_err(), Error::NoAlternate);
+    assert!(lab.owner.run(Action::Status).await.unwrap().running);
+    lab.owner.shutdown().await;
+    within(task).await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_active_credential_edit_replaces_the_tunnel_only_after_success() {
+    within(async {
+        let lab = Lab::new(false).await;
+        let active = listener().await;
+        lab.boot(vec![entry("active", &active)]).await;
+        let (mut client, mut peer) = lab.tunnel(&active).await;
+        let edited = entry("active", &active)
+            .uri
+            .replace("fixture-pass", "changed");
+        let mut updates = lab.owner.entries();
+        for status in [503, 200] {
+            let change = Action::Update {
+                name: "active".into(),
+                uri: Some(edited.clone()),
+            };
+            let owner = lab.owner.clone();
+            let operation = tokio::spawn(async move { owner.run(change).await });
+            let (socket, _) = active.accept().await.unwrap();
+            let mut tls = lab.ca.server("127.0.0.1").accept(socket).await.unwrap();
+            assert!(head(&mut tls).await.contains("Basic Zml4dHVyZTpjaGFuZ2Vk"));
+            roundtrip(&mut client, &mut peer).await;
+            lab.reply(tls, status).await;
+            assert_eq!(operation.await.unwrap().is_ok(), status == 200);
+            assert_eq!(updates.has_changed().unwrap(), status == 200);
+        }
+        assert_eq!(updates.borrow_and_update()[0].uri, edited);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert!(peer.read_u8().await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn opting_back_in_starts_a_full_saved_interval_after_idle_time() {
+    let lab = Lab::new(false).await;
+    let active = listener().await;
+    lab.seed(vec![entry("active", &active)], "active", false);
+    {
+        let store = lab.store();
+        let mut state = store.load().unwrap();
+        state.interval = 17;
+        state.failover = false;
+        store.commit(&store.stage(&state).unwrap()).unwrap();
+    }
+    lab.owner.run(Action::Boot).await.unwrap();
+    let owner = lab.owner.clone();
+    let task = tokio::spawn(async move { owner.supervise().await });
+    tokio::task::yield_now().await;
+    advance(80).await;
+    quiet(&active).await;
+    lab.owner.run(Action::Failover(true)).await.unwrap();
+    tokio::task::yield_now().await;
+    advance(16).await;
+    quiet(&active).await;
+    advance(1).await;
+    lab.reply(within(lab.receive(&active)).await, 200).await;
+    lab.owner.shutdown().await;
+    within(task).await.unwrap();
+}

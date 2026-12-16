@@ -1,0 +1,555 @@
+//! Docker network policy and transactional forwarding listeners.
+
+use crate::{
+    activation::Runtime,
+    catalog::{Entry, State},
+    forward::Frontend,
+    store::Effect,
+    transport::Transport,
+    vpn::{CheckRoute, VpnRoutes},
+    Error,
+};
+use ipnet::Ipv4Net;
+use socket2::{Domain, Socket, Type};
+use std::{
+    collections::HashMap,
+    ffi::CStr,
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    runtime::Handle,
+    task::JoinSet,
+};
+
+pub const FORWARD_PORT: u16 = 18888;
+const MANAGEMENT_PORT: u16 = 18890;
+const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+#[derive(Clone)]
+struct Endpoint {
+    ip: Ipv4Addr,
+    sources: Vec<Ipv4Net>,
+}
+
+#[derive(Clone)]
+pub struct Network {
+    management: Endpoint,
+    forward: Endpoint,
+    client: Option<Endpoint>,
+    management_port: u16,
+    forward_port: u16,
+    pub(crate) host_port: u16,
+    pub(crate) lan: Option<Ipv4Addr>,
+    pub(crate) image: String,
+    pub(crate) inventory_network: String,
+    vpn: Option<gateway_api::Policy>,
+}
+
+fn concrete(addr: &Ipv4Addr) -> bool {
+    !addr.is_unspecified() && !addr.is_multicast() && !addr.is_broadcast()
+}
+
+fn address(raw: &str) -> Result<Ipv4Addr, Error> {
+    raw.parse().ok().filter(concrete).ok_or(Error::Network)
+}
+
+fn subnet(raw: &str) -> Result<Ipv4Net, Error> {
+    let net: Ipv4Net = if raw.contains('/') {
+        raw.parse().map_err(|_| Error::Network)?
+    } else {
+        address(raw)?.into()
+    };
+    if net.addr() != net.network()
+        || net.prefix_len() == 0
+        || (net.prefix_len() == 32 && !concrete(&net.addr()))
+    {
+        return Err(Error::Network);
+    }
+    Ok(net)
+}
+
+impl Network {
+    pub fn vpn_installed(&self) -> bool {
+        self.vpn.is_some()
+    }
+
+    pub fn configured(env: &HashMap<String, String>) -> Result<Self, Error> {
+        let get = |key: &str| env.get(key).map(String::as_str).unwrap_or_default();
+        let endpoint = |ip, sources| -> Result<Endpoint, Error> {
+            Ok(Endpoint {
+                ip: address(get(ip))?,
+                sources: get(sources)
+                    .split(',')
+                    .map(subnet)
+                    .collect::<Result<_, _>>()?,
+            })
+        };
+        let management = endpoint("OP_MANAGEMENT_IP", "OP_MANAGEMENT_SOURCES")?;
+        if management.sources.iter().any(|net| net.prefix_len() != 32) {
+            return Err(Error::Network);
+        }
+        let forward = endpoint("OP_FORWARD_IP", "OP_FORWARD_SOURCES")?;
+        let client = match (get("OP_CLIENT_IP"), get("OP_CLIENT_SUBNET")) {
+            ("", "") => None,
+            (ip, net) => {
+                let ip = address(ip)?;
+                let net = subnet(net)?;
+                if !net.contains(&ip)
+                    || [LOCAL, forward.ip, management.ip]
+                        .iter()
+                        .any(|addr| net.contains(addr))
+                    || management
+                        .sources
+                        .iter()
+                        .chain(&forward.sources)
+                        .any(|source| {
+                            source.contains(&net.network()) || net.contains(&source.network())
+                        })
+                {
+                    return Err(Error::Network);
+                }
+                Some(Endpoint {
+                    ip,
+                    sources: vec![net],
+                })
+            }
+        };
+        let host_port = match env.get("OP_HOST_PORT") {
+            Some(raw) => raw.parse().map_err(|_| Error::InvalidPort)?,
+            None => FORWARD_PORT,
+        };
+        State {
+            port: host_port,
+            ..State::default()
+        }
+        .validate()?;
+        let lan = match get("OP_LAN_IP") {
+            "" => None,
+            ip => Some(address(ip)?),
+        };
+        let vpn = match (env.get("OP_WG_ENDPOINT"), env.get("OP_WG_EXCLUDED")) {
+            (None, None) => None,
+            (Some(endpoint), Some(excluded)) => {
+                let endpoint = endpoint.parse().map_err(|_| Error::Network)?;
+                Some(gateway_api::Policy::deployment(endpoint, excluded).ok_or(Error::Network)?)
+            }
+            _ => return Err(Error::Network),
+        };
+        Ok(Self {
+            vpn,
+            management,
+            forward,
+            client,
+            management_port: MANAGEMENT_PORT,
+            forward_port: FORWARD_PORT,
+            host_port,
+            lan,
+            image: get("OP_IMAGE").to_owned(),
+            inventory_network: env
+                .get("OP_INVENTORY_NETWORK")
+                .cloned()
+                .unwrap_or_else(|| "outbound-proxy-clients".into()),
+        })
+    }
+
+    /// Allow isolated loopback fixtures to coexist without changing any OP_* input.
+    pub fn loopback_only(mut self, forward_port: u16, management_port: u16) -> Result<Self, Error> {
+        if forward_port == 0
+            || !self.management.ip.is_loopback()
+            || !self.forward.ip.is_loopback()
+            || self
+                .client
+                .as_ref()
+                .is_some_and(|client| !client.ip.is_loopback())
+        {
+            return Err(Error::Network);
+        }
+        self.forward_port = forward_port;
+        self.management_port = management_port;
+        Ok(self)
+    }
+
+    pub(crate) fn active_address(&self) -> SocketAddr {
+        (LOCAL, self.forward_port).into()
+    }
+
+    pub fn docker_supported(&self) -> bool {
+        self.client.is_some()
+    }
+
+    pub fn bind_management(&self) -> Result<Management, Error> {
+        Ok(Management(
+            self.management
+                .bind(self.management_port)
+                .map_err(|_| Error::Network)?,
+        ))
+    }
+}
+
+// Pin each concrete destination to its receiving device. A bind to just the
+// local address would also accept packets arriving through another bridge.
+fn interface_for(ip: Ipv4Addr) -> io::Result<Vec<u8>> {
+    if ip.is_loopback() {
+        return Ok(b"lo".to_vec());
+    }
+    let mut list = std::ptr::null_mut();
+    // SAFETY: getifaddrs initializes list on success. Its entries, IPv4
+    // addresses and NUL-terminated names stay valid until freeifaddrs.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut current = list;
+        let mut found = None;
+        while let Some(item) = current.as_ref() {
+            if !item.ifa_addr.is_null() && (*item.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let addr = &*item.ifa_addr.cast::<libc::sockaddr_in>();
+                if addr.sin_addr.s_addr.to_ne_bytes() == ip.octets() {
+                    let name = CStr::from_ptr(item.ifa_name).to_bytes();
+                    if found.as_deref().is_some_and(|old| old != name) {
+                        found = None;
+                        break;
+                    }
+                    found = Some(name.to_vec());
+                }
+            }
+            current = item.ifa_next;
+        }
+        libc::freeifaddrs(list);
+        found.ok_or(io::ErrorKind::AddrNotAvailable.into())
+    }
+}
+
+struct Listener {
+    socket: TcpListener,
+    address: SocketAddr,
+    sources: Vec<Ipv4Net>,
+}
+
+impl Endpoint {
+    fn bind(&self, port: u16) -> io::Result<Listener> {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        socket.bind_device(Some(&interface_for(self.ip)?))?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&SocketAddr::from((self.ip, port)).into())?;
+        socket.listen(100)?;
+        let socket = TcpListener::from_std(socket.into())?;
+        Ok(Listener {
+            address: socket.local_addr()?,
+            socket,
+            sources: self.sources.clone(),
+        })
+    }
+}
+
+impl Listener {
+    async fn accept(&self, forwarding: bool) -> io::Result<TcpStream> {
+        loop {
+            let (mut socket, peer) = self.socket.accept().await?;
+            if let IpAddr::V4(ip) = peer.ip() {
+                if socket.local_addr()? == self.address
+                    && self.sources.iter().any(|net| net.contains(&ip))
+                {
+                    return Ok(socket);
+                }
+            }
+            if forwarding {
+                use tokio::io::AsyncWriteExt;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
+pub struct Management(Listener);
+
+impl Management {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.socket.local_addr()
+    }
+
+    pub async fn accept(&self) -> io::Result<TcpStream> {
+        self.0.accept(false).await
+    }
+}
+
+struct Route {
+    entry: Arc<Entry>,
+    docker: bool,
+    sockets: Vec<(Arc<Listener>, Frontend)>,
+}
+
+impl Route {
+    fn matches(&self, state: &State, network: &Network) -> bool {
+        state.enabled
+            && self.docker == (state.docker && network.docker_supported())
+            && state.upstreams.iter().any(|entry| {
+                Some(&entry.name) == state.selected.as_ref() && entry == self.entry.as_ref()
+            })
+    }
+}
+
+pub(crate) struct Routes {
+    pub network: Network,
+    pub(crate) vpn: Option<VpnRoutes>,
+    transport: Transport,
+    host: Frontend,
+    client: Frontend,
+    live: Option<Route>,
+    staged: Option<Route>,
+    accepting: JoinSet<()>,
+    sessions: Arc<Mutex<JoinSet<()>>>,
+}
+
+impl Routes {
+    pub fn new(network: Network, transport: Transport) -> Self {
+        Self {
+            vpn: network
+                .vpn
+                .clone()
+                .map(|policy| VpnRoutes::new(transport.clone(), policy)),
+            network,
+            transport,
+            host: Frontend::new(),
+            client: Frontend::new(),
+            live: None,
+            staged: None,
+            accepting: JoinSet::new(),
+            sessions: Arc::default(),
+        }
+    }
+
+    pub(crate) fn check_route(&self) -> Option<CheckRoute> {
+        self.vpn
+            .as_ref()?
+            .check_route(&self.transport, self.network.vpn.as_ref()?)
+    }
+
+    pub fn running(&self) -> bool {
+        self.live.is_some() && !self.accepting.is_empty()
+    }
+
+    fn bind(&self, state: &State) -> Result<Option<Route>, Error> {
+        if !state.enabled {
+            return Ok(None);
+        }
+        let entry = state
+            .upstreams
+            .iter()
+            .find(|e| Some(&e.name) == state.selected.as_ref())
+            .ok_or(Error::MissingSelection)?;
+        let mut sockets = vec![];
+        let mut add = |endpoint: &Endpoint, frontend: &Frontend| -> Result<(), Error> {
+            let previous = self.live.as_ref().and_then(|route| {
+                route
+                    .sockets
+                    .iter()
+                    .find(|(socket, _)| socket.address.ip() == endpoint.ip)
+            });
+            let socket = match previous {
+                Some((existing, _)) => existing.clone(),
+                None => Arc::new(
+                    endpoint
+                        .bind(self.network.forward_port)
+                        .map_err(|_| Error::Network)?,
+                ),
+            };
+            sockets.push((socket, frontend.clone()));
+            Ok(())
+        };
+        let local = Endpoint {
+            ip: LOCAL,
+            sources: vec![LOCAL.into()],
+        };
+        add(&local, &self.host)?;
+        if self.network.forward.ip != LOCAL {
+            add(&self.network.forward, &self.host)?;
+        }
+        if let Some(client) = self.network.client.as_ref().filter(|_| state.docker) {
+            add(client, &self.client)?;
+        }
+        Ok(Some(Route {
+            entry: Arc::new(entry.clone()),
+            docker: state.docker && self.network.docker_supported(),
+            sockets,
+        }))
+    }
+
+    // Only the blocking operation worker calls these methods. Accept tasks
+    // and sessions never acquire the catalog or operation lock.
+    pub(crate) fn pause(&mut self) {
+        if let Some(vpn) = &mut self.vpn {
+            vpn.pause();
+        }
+        Handle::current().block_on(self.accepting.shutdown());
+    }
+
+    fn drain(&mut self) {
+        if let Some(vpn) = &mut self.vpn {
+            Handle::current().block_on(vpn.drain());
+        }
+        let mut old = std::mem::take(&mut *self.sessions.lock().unwrap());
+        Handle::current().block_on(old.shutdown());
+    }
+
+    // Publish only after the operation worker has verified the current state
+    // and journal. A failed recovery can leave ordinary tunnels alive.
+    pub(crate) fn refresh_vpn(&mut self, committed: Option<&State>) {
+        let running = self.running();
+        let Some(vpn) = &mut self.vpn else { return };
+        if let (Some(route), Some(state)) = (&self.live, committed) {
+            if running && route.matches(state, &self.network) {
+                vpn.resume(route.entry.clone());
+                return;
+            }
+        }
+        vpn.pause();
+        Handle::current().block_on(vpn.drain());
+    }
+
+    pub fn shutdown(&mut self) {
+        self.pause();
+        self.drain();
+        self.live = None;
+        self.staged = None;
+    }
+
+    fn resume(&mut self) {
+        let Some(route) = &self.live else { return };
+        for (listener, frontend) in &route.sockets {
+            let (listener, frontend) = (listener.clone(), frontend.clone());
+            let sessions = self.sessions.clone();
+            let entry = route.entry.clone();
+            let transport = self.transport.clone();
+            self.accepting.spawn(async move {
+                loop {
+                    let stream = match listener.accept(true).await {
+                        Ok(stream) => stream,
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    let mut group = sessions.lock().unwrap();
+                    while group.try_join_next().is_some() {}
+                    if let Ok(session) = frontend.admit(stream, entry.clone(), transport.clone()) {
+                        group.spawn(session);
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl Runtime for Routes {
+    fn prepare(&mut self, effect: Effect, candidate: &State) -> Result<(), Error> {
+        if effect == Effect::Forwarding {
+            self.pause();
+            self.staged = self.bind(candidate)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile(&mut self, effect: Effect, committed: &State) -> Result<(), Error> {
+        if effect == Effect::Schedule {
+            return Ok(());
+        }
+        self.pause();
+        let same = |route: &Route| route.matches(committed, &self.network);
+        let staged = self.staged.take().filter(&same);
+        if !self.live.as_ref().is_some_and(same) {
+            let next = match staged {
+                Some(route) => Some(route),
+                None => self.bind(committed)?,
+            };
+            self.drain();
+            self.live = next;
+        }
+        self.resume();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use tokio::{
+        io::AsyncWriteExt,
+        task::spawn_blocking,
+        time::{timeout, Duration},
+    };
+
+    #[tokio::test]
+    async fn prepared_listener_holds_new_requests_until_reconciliation() {
+        let old = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let new = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let state = |listener: &TcpListener| State {
+            enabled: true,
+            selected: Some("selected".into()),
+            upstreams: vec![Entry {
+                name: "selected".into(),
+                uri: format!("https://test:synthetic@{}", listener.local_addr().unwrap()),
+            }],
+            ..State::default()
+        };
+        let (original, candidate) = (state(&old), state(&new));
+        let input = HashMap::from([
+            ("OP_MANAGEMENT_IP".into(), LOCAL.to_string()),
+            ("OP_MANAGEMENT_SOURCES".into(), LOCAL.to_string()),
+            ("OP_FORWARD_IP".into(), LOCAL.to_string()),
+            ("OP_FORWARD_SOURCES".into(), LOCAL.to_string()),
+        ]);
+        let port = TcpListener::bind((LOCAL, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let network = Network::configured(&input)
+            .unwrap()
+            .loopback_only(port, 0)
+            .unwrap();
+        let root = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
+        let der = STANDARD.encode(root.cert.der());
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{der}\n-----END CERTIFICATE-----\n");
+        let transport = Transport::from_pem(pem.as_bytes()).unwrap();
+        let (mut routes, candidate) = spawn_blocking(move || {
+            let mut routes = Routes::new(network, transport);
+            routes.reconcile(Effect::Forwarding, &original).unwrap();
+            routes.prepare(Effect::Forwarding, &candidate).unwrap();
+            (routes, candidate)
+        })
+        .await
+        .unwrap();
+        let mut client = TcpStream::connect((LOCAL, port)).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::select! {
+            _ = old.accept() => panic!("admitted on old route"),
+            _ = new.accept() => panic!("admitted on uncommitted route"),
+            _ = tokio::time::sleep(Duration::from_millis(75)) => {}
+        }
+        let mut routes = spawn_blocking(move || {
+            routes.reconcile(Effect::Forwarding, &candidate).unwrap();
+            routes
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(3), new.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        spawn_blocking(move || routes.shutdown()).await.unwrap();
+    }
+}

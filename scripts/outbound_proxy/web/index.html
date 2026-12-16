@@ -7,6 +7,8 @@
   <title>Outbound Proxy</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
+  <script src="/qrcodegen.js" defer></script>
+  <script src="/wireguard.js" defer></script>
 </head>
 <body>
   <header><div class="wrap"><span class="mark" aria-hidden="true">↗</span><h1>Outbound Proxy</h1></div></header>
@@ -34,6 +36,40 @@
         <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
         <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
           <button type="button" id="disable">Disable forwarding</button></div>
+      </section>
+      <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
+        <div class="section-head">
+          <h2 id="wg-title">WireGuard</h2>
+          <button type="button" id="wg-toggle" role="switch" aria-label="WireGuard gateway" aria-checked="false" disabled>Off</button>
+        </div>
+        <p id="wg-notice" role="status" class="warning" hidden></p>
+        <div id="wg-details" hidden>
+          <dl class="summary">
+            <div><dt>Public endpoint</dt><dd id="wg-endpoint"></dd></div>
+            <div><dt>Proxy forwarding</dt><dd id="wg-forwarding"></dd></div>
+            <div>
+              <dt id="wg-scope">The server checks Cloudflare. Test each device separately.</dt>
+              <dd class="wg-check">
+                <button type="button" id="wg-check" aria-describedby="wg-scope" disabled>Check internet</button>
+                <small id="wg-result" role="status" aria-live="polite"></small>
+              </dd>
+            </div>
+          </dl>
+          <div class="section-head">
+            <h3 id="wg-count">Devices</h3>
+            <button type="button" id="wg-add" class="primary" disabled>Add device</button>
+          </div>
+          <p id="wg-empty">Add a device to create its QR code and configuration file.</p>
+          <div id="wg-table" hidden>
+            <table aria-label="WireGuard devices" aria-describedby="wg-help">
+              <thead><tr><th scope="col">Device</th><th scope="col">Tunnel addresses</th>
+                <th scope="col">Last handshake</th><th scope="col">Gateway traffic</th><th scope="col">Actions</th></tr></thead>
+              <tbody id="wg-devices"></tbody>
+            </table>
+            <small id="wg-help">A recent handshake is at most 3 minutes old. It does not confirm internet access.
+              Current peer RX and TX counters can reset after a restart or peer replacement.</small>
+          </div>
+        </div>
       </section>
       <section class="card">
         <h2>Listener settings</h2>
@@ -82,6 +118,26 @@
       </section>
     </fieldset>
   </main>
+  <dialog id="wg-dialog" aria-labelledby="wg-heading" aria-describedby="wg-description">
+    <form id="wg-form" method="post" autocomplete="off">
+      <h2 id="wg-heading"></h2>
+      <p id="wg-description"></p>
+      <div id="wg-input">
+        <label for="wg-name">Device name</label>
+        <input id="wg-name" required autocomplete="off" spellcheck="false" placeholder="Work phone">
+      </div>
+      <p id="wg-error" role="alert" class="warning" hidden></p>
+      <div id="wg-output" hidden>
+        <canvas id="wg-qr" width="0" height="0" role="img" aria-label="WireGuard configuration QR code"></canvas>
+        <small>Save this profile now. You cannot reopen it. A saved file or captured QR code remains a credential until revoked.</small>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="wg-close">Cancel</button>
+        <button type="submit" class="primary" id="wg-submit">Add device</button>
+        <a id="wg-download" download="outbound.conf" hidden>Download .conf</a>
+      </div>
+    </form>
+  </dialog>
   <dialog id="editor" aria-labelledby="editor-title">
     <form id="editor-form" method="post" autocomplete="off">
       <h2 id="editor-title">Add upstream</h2>

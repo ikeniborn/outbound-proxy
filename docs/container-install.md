@@ -1,8 +1,17 @@
 # Install the container edition
 
-Use the scripts and Compose file from the **same reviewed release or PR revision** as the image. Install Docker Engine 28 or newer and Compose 2.33.1 or newer. Select a local Docker context with Linux containers. The POSIX entry point uses Python 3.9 or newer and curl. Linux Engine also requires iproute2, nftables, and administrative access. Docker Desktop runs with the signed-in operator's permissions.
+Use the trusted checkout from the same reviewed revision as the image.
+Select a local Docker context with Linux containers, Engine 28 or newer and Compose 2.33.1 or newer.
+The wrapper extracts one installer from a stopped container. It checks the executable against the checkout's `scripts/installer.sha256`.
+Keep the checkout, including the wrapper and manifest, protected from other users. No host language toolchain is required.
 
-Reserve host loopback port 18890 for management and 18888 for forwarding, or select another forwarding port during installation. Reserve Docker subnet 172.29.240.0/28 for host ingress. Enabling Docker clients also requires 172.29.241.0/28. Check host and VPN routes before installing. Keep the existing MiniPC service running on its own host during evaluation.
+| Host | Operator and tools |
+|---|---|
+| Linux AMD64 or ARM64 | Use the administrative account with local Engine, GNU stat, sha256sum, tar, curl, iproute2 and nftables. Use systemd for LAN restoration at boot. |
+| macOS Intel or Apple silicon | Use the signed-in Docker Desktop account with BSD stat, shasum, tar and curl. Allow elevation for PF administration only. |
+| Windows AMD64 | Use Windows PowerShell 5.1 or later with tar.exe, curl.exe and Get-FileHash. Use the Docker Desktop account. Elevate that account for LAN changes. |
+
+Reserve host loopback port 18890 for management and 18888 for forwarding, or select another forwarding port during installation. Reserve Docker subnet 172.29.240.0/28 for host ingress. Enabling Docker clients also requires 172.29.241.0/28. Check host and VPN routes before installing. Use the separate [MiniPC runbook](legacy-minipc.md) for the existing site.
 
 ## Install a pinned revision
 
@@ -29,13 +38,51 @@ $Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:REPLACE_WITH_INDEX_DIGEST'
 .\scripts\docker-proxy.ps1 install -Image $Image
 ```
 
-For an offline POSIX rehearsal, load the reviewed platform image first. Pass its full local image ID as `--image sha256:<64 hex digits>`. The installer verifies that exact ID locally and skips registry pulls. A local image ID identifies one platform. A registry index digest identifies the release across platforms.
+For offline use, [load the verified platform image](image-channels.md#review-an-offline-image) first. Pass its full local ID as `--image sha256:<64 hex digits>` or `-Image sha256:<64 hex digits>` on Windows. The installer verifies that exact ID locally and skips registry pulls. A local image ID identifies one platform. A registry index digest identifies the release across platforms.
 
-Open [the local panel](http://127.0.0.1:18890/). The container edition opens a local browser session automatically. Add an HTTPS upstream, check it, select it, and enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover requires separate operator opt-in.
+Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add an HTTPS upstream, check it, select it, and enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover requires separate operator opt-in.
+
+## Install the optional WireGuard gateway
+
+Use a native Linux Docker Engine host with a local system socket, systemd and nftables.
+The default remains proxy-only. Docker Desktop supports the ordinary proxy.
+Keep `10.83.0.0/24` free for tunnel addresses and `172.29.242.0/28` for the standalone transport bridge.
+Check host routes and Docker networks. Reserve one IPv4 UDP port on the chosen local address.
+
+For first provisioning, supply the host's local IPv4 address and the public IPv4 address reachable by clients.
+Use the matching verified image explicitly when upgrading from a proxy-only release.
+The following example uses the default UDP port 51821. Set `IMAGE` to the verified reference or local ID first.
+
+```bash
+read -r -p 'Host IPv4 address: ' wg_bind
+read -r -p 'Public IPv4 address: ' wg_endpoint
+sudo sh scripts/docker-proxy.sh install --image "${IMAGE:?}" --wireguard --wg-bind "${wg_bind:?}" --wg-endpoint "${wg_endpoint:?}" --wg-port 51821
+sudo sh scripts/docker-proxy.sh status
+```
+
+The two services use the same immutable image. The gateway runs on its own bridge without a host tunnel device, the catalog or Docker socket.
+A new gateway starts **Off**. Follow [device enrollment](operations.md#connect-one-wireguard-device) to activate it.
+If the host is behind NAT, forward the same UDP port to the local address. Keep TCP 18888 and 18890 private.
+A local test cannot establish external reachability. Verify the unchanged profile from outside the LAN.
+
+Omit gateway options on an ordinary upgrade to keep its settings. Recheck the local addresses and exclusions after network changes.
+To change the public endpoint on an installed gateway, supply the new address. Update the router and every existing client's `Endpoint` if the address or port changes.
+
+```bash
+read -r -p 'New public IPv4 address: ' wg_endpoint
+sudo sh scripts/docker-proxy.sh reconfigure --wireguard --wg-endpoint "${wg_endpoint:?}"
+```
+
+To remove the gateway service and UDP publication while retaining the private volume, use the following command.
+To restore the service, select the gateway again with both addresses. Check the saved state before allowing inbound access.
+
+```bash
+sudo sh scripts/docker-proxy.sh reconfigure --no-wireguard
+```
 
 ## Change the host port or image
 
-Use the installer to change the host mapping. The panel displays the configured host port. Change the client proxy URL after a successful port change. These POSIX commands use Linux privileges. On macOS omit the leading sudo.
+Select a forwarding port from 1024 through 65535, excluding 18889 and 18890. Use the installer to change the host mapping. The panel displays the configured host port. Change the client proxy URL after a successful port change. Choose one action at a time. For an image change, set the image variable to the new reference and use its matching checkout. These POSIX commands use Linux privileges. On macOS omit the leading sudo.
 
 ```bash
 sudo sh scripts/docker-proxy.sh reconfigure --port 19999
@@ -51,11 +98,72 @@ sudo sh scripts/docker-proxy.sh rollback
 .\scripts\docker-proxy.ps1 rollback
 ```
 
-Before replacement, the POSIX installer checks image resolution, port availability and Compose configuration. A disposable HTTP listener checks whether another container can reach a loopback publication through the host gateway before the installer mounts the catalog. The installer then checks the image identity, management response, installed CLI status and forbidden management paths. The CLI must return a redacted catalog, consistent forwarding state and completed recovery. An enabled route must complete a new HTTPS request to https://example.com/ through the published host port. For a readable prior installation the installer compares the catalog, forwarding preference and selection. Automatic failover may change selection when enabled. Before replacing an existing running service the POSIX installer also checks its CLI and enabled route. A failed preflight leaves the current service and mapping in place. A failed replacement attempts to restore the prior image, mapping and LAN policy. When its local checks pass but HTTPS remains unavailable, the restored panel stays available on loopback and LAN stays closed. Correct the upstream or disable forwarding in the panel, then rerun reconfigure. A failed management isolation check stops the restored container. The deployment record retains the last successful settings and an interrupted transaction for recovery on the next modifying invocation. Keep the previous image cached until the new installation has passed acceptance.
+Explicit registry digests are pulled and verified too. An explicit image can be fetched before an occupied port is discovered.
+The installer checks image availability, settings, ports, resource ownership and Compose configuration before replacing the service.
+It checks the running CLI and tests a new HTTPS request to https://example.com/ when forwarding is enabled.
+Fix a failing active route before retrying. A preflight failure preserves the running service.
+
+Admission tests use an empty HTTP listener before attaching the private catalog.
+They check the host publication and management isolation from ordinary containers.
+Before committing, the installer checks the image, management response, CLI, isolation, live catalog and enabled route.
+Check the panel, client port, selected upstream and forwarding after each change.
+A verified automatic failover can change the selection.
+
+## Recover or roll back offline
+
+Keep the same operator, Docker endpoint and private state directory for every action.
+
+Reserve exclusive access to settings before changing the deployment or recovering an interrupted change.
+Pause panel edits, CLI writes and automation until the action finishes and you check status.
+If recovery is pending, keep this restriction through recovery.
+After a failed client removal, the installer may restore the previous Docker opt-in.
+It checks the catalog generation immediately before enabling access, even when forwarding is disabled.
+The older CLI cannot check that generation atomically with the write.
+A concurrent on/off change in this interval can be overwritten.
+
+| Host | Default state directory |
+|---|---|
+| Linux | `/var/lib/outbound-proxy-deployment` |
+| macOS | `~/Library/Application Support/outbound-proxy` |
+| Windows | `%LOCALAPPDATA%\outbound-proxy`. If you selected `-StateDir`, pass that same path each time. |
+
+On POSIX keep private directories at 0700, executables at 0700 and private data at 0600.
+On Windows keep access restricted to the operator, Administrators and SYSTEM. Avoid shared paths, links and redirected state.
+Do not edit `deployment.json`. It records the active, previous and pending deployment settings.
+The catalog and credentials live in the Docker volume.
+
+1. Before an upgrade, save the active settings privately. Retain the active and previous images locally. Retain the new reviewed image and checkout too.
+2. Keep the private `installer-<host-sha256>` directory intact. It contains the verified executable and the `utility-image` receipt. The Linux boot unit uses the matching checksum file.
+3. For status, rollback, removal or a change without an explicit image, use the matching wrapper. It rechecks the cached executable and requires its recorded utility image locally.
+4. To undo the last settings change, run the rollback command above from the verified upgrade checkout. It uses the previous local image and mapping with the **current** catalog. The older application image need not contain an installer.
+5. Check status and the panel. Repeat the host, client and LAN probes applicable to the restored configuration. Resolve stale addresses or occupied ports before retrying.
+
+An initial cache includes a utility receipt for recovery. After a successful explicit selection the wrapper atomically updates the receipt.
+If marker cleanup or receipt replacement fails after commit, the command returns an error and reports that settings were applied.
+Check status and the active image before retrying. Repeating a committed rollback can switch back to the other image.
+If interruption left a stale or missing receipt, supply the reviewed image's full local ID explicitly.
+Use reconfiguration for an active deployment or installation for an interrupted first install.
+If the cache fails integrity checks, stop and investigate the checkout, permissions and files. Never bypass verification.
+
+A failed replacement attempts to restore the previous settings. If HTTPS alone fails, keep LAN closed and repair or disable forwarding locally.
+If the installer reports an uncertain `deployment.json` update, automatic rollback stops.
+Preserve the record and private `.outbound-proxy-recovery-*` files. Resolve the storage error before making changes.
+Check status and compare the running image and port with the recorded settings.
+A visible active record can reflect the new settings. A visible pending record requires recovery.
+If management isolation fails, keep the service stopped.
+Wrapper status reports `recovery_required` for a pending transaction. The application CLI reports its own `recovery_pending` separately.
+The next installation, reconfiguration or rollback first attempts recovery. Removal can stop a pending deployment without restarting it.
+A hard interruption can leave private bootstrap staging files. Preserve them for inspection.
+For a failed cleanup, retry on the same daemon. Cleanup checks the recorded container identity, label, image and stopped state.
+Do not remove unrelated containers.
+
+On Linux the boot helper also covers the gateway, even with LAN off. If the external HTTPS check alone fails, LAN stays closed.
+A healthy gateway retains its setting. A failed local gateway readiness check stops the gateway.
+Resolve the reported problem before retrying. Check both the saved setting and a new connection.
 
 ## LAN forwarding on Linux Engine
 
-Choose the LAN IPv4 address actually configured on this host and a permitted source CIDR on the same interface. Both values are required. The example uses documentation addresses. Replace them with local values.
+Enable IPv4 forwarding on a rootful Engine host. Choose the LAN IPv4 address actually configured on this host and a permitted source CIDR on the same interface. Both values are required. The example uses documentation addresses. Replace them with local values.
 
 ```bash
 sudo sh scripts/docker-proxy.sh reconfigure --lan 192.0.2.10 --subnet 192.0.2.0/26
@@ -64,7 +172,18 @@ sudo sh scripts/docker-proxy.sh reconfigure --local-only
 
 Compose publishes both ports on IPv4 loopback. The Linux installer installs an owned nftables prerouting rule for LAN forwarding. It matches the ingress interface, original destination, destination port and original source address before translating the forwarding connection to the container. A separate raw filter rejects packets addressed directly to the ingress container and packets outside the LAN rule. The manager has no LAN mapping. A different installer-owned table identifier or a failed host rule check stops deployment.
 
-The kernel retains the LAN rule across a Docker daemon restart. On systemd Linux hosts the installer enables a deployment-owned oneshot unit, `outbound-proxy-lan.service`. At boot it locks the deployment record, checks the committed LAN interface and restores only its nftables table. An interrupted transaction or a changed interface leaves LAN publication closed. The local-only and removal actions remove the owned unit and its boot helper. After an independent firewall reload, reapply committed settings with the reconfigure action. Confirm forwarding from an authorized second PC and rejection from an excluded subnet. Confirm LAN management denial.
+The kernel retains the LAN rule across a Docker daemon restart. On systemd Linux hosts the installer enables a deployment-owned oneshot unit, `outbound-proxy-lan.service`. At boot it verifies the pinned installer, locks the record and checks the committed interface and service before restoring the owned LAN rules. An interrupted transaction or a changed interface leaves LAN publication closed.
+
+Use `--local-only` to withdraw LAN forwarding. It leaves the WireGuard UDP publication in place.
+Use `--no-wireguard` to withdraw the gateway. This preserves the LAN setting.
+The boot unit remains while either service needs it. Removing the deployment stops both services and removes the unit. The verified installer cache remains available.
+
+After an independent firewall reload, reapply committed settings with the reconfigure action. Confirm forwarding from an authorized second PC and rejection from an excluded subnet. Confirm LAN management denial.
+
+If ingress isolation or the installed rules cannot be verified at boot, the installer attempts to stop the owned proxy.
+The emergency stop checks the full container ID and the owner, project and service labels independently of Compose.
+It verifies the stopped state and preserves other containers and foreign firewall rules.
+If Docker cannot confirm the stop, check the service and firewall directly before restoring access.
 
 ## LAN forwarding on Windows Desktop
 
@@ -112,8 +231,8 @@ Use the dedicated internal bridge only for authorized client containers. Enable 
 
 ```bash
 sudo sh scripts/docker-proxy.sh reconfigure --clients
-docker network connect outbound-proxy-clients my-client
-docker exec outbound-proxy-proxy-1 outbound-proxy docker on
+sudo docker network connect outbound-proxy-clients my-client
+sudo docker exec outbound-proxy-proxy-1 outbound-proxy docker on
 ```
 
 Set the attached client's HTTP proxy to http://172.29.241.2:18888. Docker clients use the fixed container port. The optional inventory reports membership of this named network. It requires an explicit deployment flag as well as Docker client access.
@@ -123,13 +242,18 @@ sudo sh scripts/docker-proxy.sh reconfigure --clients --inventory
 sudo sh scripts/docker-proxy.sh reconfigure --no-inventory --no-clients
 ```
 
+On PowerShell use `-Clients -Inventory` to opt in and `-NoInventory -NoClients` to withdraw both. Recheck attached clients before re-enabling access.
+
 With inventory enabled, the bootstrap process starts a separate unprivileged inventory helper with access to the Unix daemon socket and drops the panel's privileges. The helper projects member information from the fixed network inspection. A site Compose file may select an existing internal bridge with OP_INVENTORY_NETWORK. The helper accepts this name at process startup. By default the socket is absent. A read-only mount of a daemon socket still confers privileged API access on processes that can open it.
 
-Docker selects one IPv4 endpoint for published ports. The host ingress bridge therefore carries both the local panel and host forwarding listeners at 172.29.240.2. This updates the draft interface layout. The installer requires the proxy to be the sole member. Docker clients use a distinct proxy-only interface and cannot join ingress through the panel. Test the actual host gateway path on each supported Desktop backend. Docker users who control the daemon are trusted host operators. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/) · [Docker Desktop networking](https://docs.docker.com/desktop/features/networking/)
+Docker selects one IPv4 endpoint for published ports. The host ingress bridge therefore carries both the local panel and host forwarding listeners at 172.29.240.2. The installer requires the proxy to be the sole member. Docker clients use a distinct proxy-only interface and cannot join ingress through the panel. Test the actual host gateway path on each supported Desktop backend. Docker users who control the daemon are trusted host operators. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/) · [Docker Desktop networking](https://docs.docker.com/desktop/features/networking/)
 
 ## Remove, back up and restore
 
-Removal stops the service and removes its Compose host ingress network. It retains the private catalog volume. On POSIX it also retains the optional external client network with its attachments. Repeating removal is safe.
+Before removal, record the immutable images, port, access settings and operator privately.
+Removal clears active and previous settings, stops the owned services and removes the managed ingress network.
+It retains the catalog, installer state and external client bridge with its attachments. Repeating removal is safe.
+On macOS omit `sudo`.
 
 ```bash
 sudo sh scripts/docker-proxy.sh remove
@@ -139,17 +263,51 @@ sudo sh scripts/docker-proxy.sh remove
 .\scripts\docker-proxy.ps1 remove
 ```
 
-Record the selected immutable image and deployment settings before removal. For a consistent offline archive, remove the service first. Use the same operator context for the Docker commands. The archive contains proxy credentials. Store it in a private location.
+Removal does not refresh the backup. When replacing an existing catalog, the installer stops writers and snapshots the volume read-only.
+It checks the saved generation and file digests against a second read before publishing `catalog.tar.gz` in the private state directory.
+A later replacement can overwrite that file. Keep a separate verified copy outside the checkout.
+If publication is uncertain, preserve the recovery files and resolve the storage error before another change.
+The archive contains credentials. Never attach it to a report.
+
+For a current offline snapshot after removal, use the reviewed Linux maintainer tool from [image channels](image-channels.md#build-and-check-the-image).
+Run as the deployment owner on that host. Verify the retained volume's ownership and absence of writers first.
+Select the verified, locally available utility image by full ID. Choose an absolute private directory outside the checkout.
 
 ```bash
-umask 077
-docker run --rm --pull=never --network none --read-only --entrypoint tar -v outbound-proxy-catalog:/catalog:ro "$IMAGE" -C /catalog -cf - . > outbound-proxy-catalog.tar
+read -r -p 'Local utility image ID: ' utility
+read -r -p 'Private backup directory: ' backup_directory
+sudo env OP_UTILITY_IMAGE="${utility:?}" target/debug/xtask snapshot outbound-proxy-catalog "${backup_directory:?}"
 ```
 
-To recover on a fresh Docker host, install and remove the same reviewed image before adding any upstreams. This creates the deployment-owned catalog volume. Use only a trusted archive. Restore the archive into this fresh volume, reinstall the image, and reapply the saved host settings. The installer refuses an unrelated pre-existing volume or ingress network with the same name.
+For a gateway installation keep the deployment journal and the separate `outbound-proxy-gateway` volume.
+The latter holds the server private key, the saved switch and the device records. It contains no client private keys.
+On replacement the installer verifies the stopped gateway independently and saves `gateway.tar.gz`.
+After removal, use the same verified tool with a stopped gateway volume for a current offline backup.
 
 ```bash
-docker run --rm -i --pull=never --network none --read-only --entrypoint tar -v outbound-proxy-catalog:/var/lib/outbound-proxy "$IMAGE" -C /var/lib/outbound-proxy -xf - < outbound-proxy-catalog.tar
+sudo env OP_UTILITY_IMAGE="${utility:?}" target/debug/xtask snapshot-gateway outbound-proxy-gateway "${backup_directory:?}"
 ```
 
-The POSIX deployment record is in `/var/lib/outbound-proxy-deployment/deployment.json` on Linux and `~/Library/Application Support/outbound-proxy/deployment.json` on macOS. Keep this record when recovering the same installation. It contains image and mapping settings. Catalog credentials remain in the volume.
+Protect both archives and their SHA-256 digests in private offline storage. Keep the expected public identity separately.
+Application rollback retains current data. Never extract an earlier peer archive during rollback. That can restore a revoked key.
+After a return to the proxy-only release, check that its UDP publisher is gone.
+Before reattaching gateway state, verify volume ownership, the expected server identity and current device revocations.
+If any check fails, keep the gateway closed. Do not initialize a replacement identity in the existing volume.
+
+Test catalog restoration into a **new, empty** volume on an isolated Linux test host.
+Use a trusted private archive whose integrity you checked against your offline copy.
+Preload the matching utility image. The example creates a fresh volume without touching a running installation.
+
+```bash
+set -eu
+read -r -p 'Local utility image ID: ' utility
+read -r -p 'Absolute path to the verified archive: ' backup
+volume=$(sudo docker volume create)
+sudo docker run --rm -i --log-driver none --pull never --network none --read-only --cap-drop ALL --user 10001:10001 --security-opt no-new-privileges --mount "type=volume,src=$volume,dst=/var/lib/outbound-proxy" --entrypoint /usr/bin/tar "${utility:?}" -C /var/lib/outbound-proxy -xzf - < "${backup:?}"
+```
+
+Use the snapshot tool with the new volume name and a separate private directory. Compare the restored generation and file contents privately.
+For disaster recovery, keep the source untouched. Prepare a clean host with the same reviewed image.
+Install locally and remove the service before adding upstreams. Verify that only the fresh installation owns `outbound-proxy-catalog` and that no writers remain.
+Restore the checked archive to that fresh installation's catalog volume while stopped. Reinstall locally and verify the restored routes before re-enabling external access.
+Never extract a snapshot over a live or newer catalog. Ordinary rollback leaves current data in place.

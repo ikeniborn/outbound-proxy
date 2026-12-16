@@ -39,53 +39,45 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: .github/workflows
+      - name: Build the publisher from the full trusted master checkout
+        env:
+          AWS_LC_SYS_USE_SYSTEM: '0'
+          AWS_LC_SYS_CMAKE_BUILDER: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends build-essential skopeo unzip
+          command -v gh
+          cargo build --locked -p xtask
+          test -z "$(git status --porcelain)"
       - id: qualified
         name: Verify producer, revision, platform manifests and artifact digest
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/workflows/qualify-image.sh
       - name: Publish the verified index by digest
-        if: steps.qualified.outputs.digest != ''
+        if: vars.GHCR_PUBLISH_ENABLED == 'true' && steps.qualified.outputs.digest != ''
         env:
+          GHCR_PUBLISH_ENABLED: ${{ vars.GHCR_PUBLISH_ENABLED }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.qualified.outputs.tag }}
           REVISION: ${{ steps.qualified.outputs.revision }}
           DIGEST: ${{ steps.qualified.outputs.digest }}
+          ARTIFACT_ID: ${{ steps.qualified.outputs.artifact_id }}
+          ARCHIVE_DIGEST: ${{ steps.qualified.outputs.archive_digest }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends skopeo
-          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
-          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
-          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$REGISTRY_AUTH_FILE" -u "$GITHUB_ACTOR" --password-stdin ghcr.io
-          image="ghcr.io/$GITHUB_REPOSITORY"
-          skopeo copy --all --preserve-digests "oci:$RUNNER_TEMP/layout" "docker://$image@$DIGEST"
-          if [[ $TAG == v* ]]; then
-            [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha') == "$REVISION" ]]
+          umask 077
+          auth=$(mktemp -d "$RUNNER_TEMP/auth.XXXXXXXX")
+          export REGISTRY_AUTH_FILE="$auth/registry.json"
+          trap 'rm -f -- "$REGISTRY_AUTH_FILE"; rmdir -- "$auth"' EXIT
+          printf '%s' "$GH_TOKEN" | env -u GH_TOKEN skopeo login --authfile "$REGISTRY_AUTH_FILE" \
+            -u "$GITHUB_ACTOR" --password-stdin ghcr.io
+          target/debug/xtask qualify --publish
+          if [[ $TAG == pr-* ]]; then
+            env -u REGISTRY_AUTH_FILE gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$REVISION" \
+              -f state=success -f context='GHCR preview' -f description="$DIGEST" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
           fi
-          if old=$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://$image:$TAG" 2>"$RUNNER_TEMP/tag-error"); then
-            test "$old" = "$DIGEST"
-          else
-            # A missing manifest is the only registry response that permits creating a tag.
-            grep -Fqi 'manifest unknown' "$RUNNER_TEMP/tag-error" || { cat "$RUNNER_TEMP/tag-error" >&2; exit 1; }
-            skopeo copy --all --preserve-digests "docker://$image@$DIGEST" "docker://$image:$TAG"
-          fi
-          test "$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://$image:$TAG")" = "$DIGEST"
-          case "$TAG" in
-            test-*)
-              [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/test" --jq '.object.sha') == "$REVISION" ]]
-              skopeo copy --all --preserve-digests "docker://$image@$DIGEST" "docker://$image:test"
-              ;;
-            v*)
-              if [[ $(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name') == "$TAG" ]]; then
-                skopeo copy --all --preserve-digests "docker://$image@$DIGEST" "docker://$image:stable"
-              fi
-              ;;
-            pr-*)
-              gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$REVISION" -f state=success -f context='GHCR preview' \
-                -f description="$DIGEST" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
-              ;;
-          esac
-          printf 'Qualified Git revision **%s**\n\nImage tag **%s:%s**\n\nInstall **%s@%s**\n' \
-            "$REVISION" "$image" "$TAG" "$image" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

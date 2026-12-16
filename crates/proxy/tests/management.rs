@@ -1,0 +1,952 @@
+#[allow(dead_code)]
+mod support;
+
+use proxy::{
+    bootstrap,
+    control::{self, Service},
+    health::Monitor,
+    network::{self, Inventory},
+    operations::{Action, Owner},
+    panel::{body_size, Panel},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{Seek, Write},
+    net::SocketAddr,
+    os::unix::fs::{symlink, PermissionsExt},
+    path::PathBuf,
+    process::Command,
+    time::Duration,
+};
+use support::{listener, within, Ca};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpStream, UnixStream},
+    task::JoinHandle,
+    time,
+};
+
+const STATUS: &str = include_str!("../../xtask/fixtures/status.json");
+const HOST: &str = "Host: 127.0.0.1:18890\r\n";
+const ORIGIN: &str = "Origin: http://127.0.0.1:18890\r\n";
+const MIME: &str = "Content-Type: application/json\r\n";
+const SECRET: &str = "test-private-value";
+const USAGE: &str = "usage: outbound-proxy [-h]
+                      {status,list,enable,disable,recover,tick,ui,add,update,use,remove,check,port,docker,failover}
+                      ...";
+
+#[test]
+fn only_bounded_ascii_content_lengths_are_accepted() {
+    for raw in ["0", "-1", "+1", "1.5", "16385", " 1", "1 ", "000001", "１"] {
+        assert_eq!(body_size(raw), None);
+    }
+    assert_eq!(body_size("00001"), Some(1));
+    assert_eq!(body_size("16384"), Some(16384));
+}
+
+fn private_dir() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+fn piped_input(value: &str) -> File {
+    let (mut send, receive) = std::os::unix::net::UnixStream::pair().unwrap();
+    send.write_all(value.as_bytes()).unwrap();
+    File::from(std::os::fd::OwnedFd::from(receive))
+}
+
+fn environment() -> HashMap<String, String> {
+    [
+        ("OP_MANAGEMENT_IP", "127.0.0.1"),
+        ("OP_MANAGEMENT_SOURCES", "127.0.0.1/32"),
+        ("OP_FORWARD_IP", "127.0.0.2"),
+        ("OP_FORWARD_SOURCES", "127.0.0.1/32"),
+        (
+            "OP_IMAGE",
+            "sha256:e7ab6d831f315aa4ecada95739d562aaf48e48c7142f9b34662b98b8d7d85f3a",
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect()
+}
+
+#[test]
+fn inventory_requires_both_options_and_validates_the_fixed_name() {
+    let mut env = environment();
+    assert!(!network::configured(&env).unwrap().inventory);
+    env.insert("OP_INVENTORY".into(), "1".into());
+    assert!(network::configured(&env).is_err());
+    env.insert("OP_CLIENT_IP".into(), "127.0.0.17".into());
+    env.insert("OP_CLIENT_SUBNET".into(), "127.0.0.16/28".into());
+    assert!(network::configured(&env).unwrap().inventory);
+    env.remove("OP_INVENTORY");
+    assert!(!network::configured(&env).unwrap().inventory);
+    env.insert("OP_INVENTORY_NETWORK".into(), "../containers/json".into());
+    assert!(network::configured(&env).is_err());
+}
+
+#[tokio::test]
+async fn control_requires_private_storage_and_never_replaces_unrelated_files() {
+    let dir = private_dir();
+    let socket = dir.path().join("private/control.sock");
+    let listener = bootstrap::bind_control(&socket).unwrap();
+    assert_eq!(
+        socket
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        socket.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(listener);
+    let listener = bootstrap::bind_control(&socket).unwrap();
+    drop(listener);
+    fs::remove_file(&socket).unwrap();
+    fs::write(&socket, b"preserve").unwrap();
+    assert!(bootstrap::bind_control(&socket).is_err());
+    assert_eq!(fs::read(&socket).unwrap(), b"preserve");
+    symlink(socket.parent().unwrap(), dir.path().join("link")).unwrap();
+    assert!(bootstrap::bind_control(&dir.path().join("link/other.sock")).is_err());
+    fs::set_permissions(socket.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(bootstrap::bind_control(&socket.with_file_name("other.sock")).is_err());
+}
+
+struct Fixture {
+    _dir: TempDir,
+    socket: PathBuf,
+    address: SocketAddr,
+    panel: JoinHandle<()>,
+    commands: JoinHandle<()>,
+    worker: JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn new(inventory: Option<Inventory>) -> Self {
+        let dir = private_dir();
+        let socket = dir.path().join("cli/control.sock");
+        let cli = bootstrap::bind_control(&socket).unwrap();
+        let mut env = environment();
+        if inventory.is_some() {
+            env.insert("OP_CLIENT_IP".into(), "127.0.0.17".into());
+            env.insert("OP_CLIENT_SUBNET".into(), "127.0.0.16/28".into());
+            env.insert("OP_INVENTORY_NETWORK".into(), "op-iv-clients".into());
+        }
+        let network = network::configured(&env)
+            .unwrap()
+            .network
+            .loopback_only(listener().await.local_addr().unwrap().port(), 0)
+            .unwrap();
+        let management = network.bind_management().unwrap();
+        let address = management.local_addr().unwrap();
+        let transport = Ca::new().transport();
+        let owner = Owner::new(dir.path().join("catalog"), network, transport.clone());
+        owner.run(Action::Boot).await.unwrap();
+        let monitor = Monitor::new(owner.entries(), transport);
+        // Keep measurements queued. No real ping or DNS is needed to test admission.
+        let worker = tokio::spawn(std::future::pending());
+        let service = Service::new(owner, inventory);
+        let browser = Panel::new(service.clone(), monitor, worker.abort_handle());
+        let panel = tokio::spawn(async move {
+            loop {
+                let stream = management.accept().await.unwrap();
+                browser.serve(stream).await;
+            }
+        });
+        let commands = tokio::spawn(async move {
+            loop {
+                let (stream, _) = cli.accept().await.unwrap();
+                service.serve(stream).await;
+            }
+        });
+        Self {
+            _dir: dir,
+            socket,
+            address,
+            panel,
+            commands,
+            worker,
+        }
+    }
+
+    async fn call(&self, args: &str, input: &str) -> (i32, String, String) {
+        self.cli(args, piped_input(input)).await
+    }
+
+    async fn cli(&self, args: &str, file: File) -> (i32, String, String) {
+        let args = args
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let socket = self.socket.clone();
+        let result = within(tokio::task::spawn_blocking(move || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = control::cli(args, &socket, file, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }))
+        .await
+        .unwrap();
+        assert!(!result.1.contains(SECRET) && !result.2.contains(SECRET));
+        result
+    }
+
+    async fn command(&self, json: &str) -> Value {
+        let mut channel = UnixStream::connect(&self.socket).await.unwrap();
+        channel
+            .write_all(format!("{json}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = Vec::new();
+        within(channel.read_to_end(&mut line)).await.unwrap();
+        assert!(line.ends_with(b"\n"));
+        serde_json::from_slice(&line).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.panel.abort();
+        self.commands.abort();
+        self.worker.abort();
+    }
+}
+
+#[test]
+fn binary_help_ui_and_invalid_arguments_are_local_and_redacted() {
+    for (args, exit) in [
+        ("-h", 0),
+        ("--help", 0),
+        ("ui", 0),
+        ("ui pair", 2),
+        ("add x test-private-value", 2),
+        ("badcommand", 2),
+        ("docker invalid", 2),
+        ("port abc", 2),
+        ("add", 2),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_outbound-proxy"))
+            .args(args.split_whitespace())
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{args}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(!text.contains(SECRET) && !err.contains(SECRET));
+        if exit == 2 {
+            assert!(err.starts_with("usage: outbound-proxy "));
+            assert!(err.ends_with(
+                "Invalid arguments. See --help. Supply credentials on standard input.\n"
+            ));
+            assert!(text.is_empty());
+        } else if args == "ui" {
+            assert_eq!(text, "http://127.0.0.1:18890/\n");
+        } else {
+            assert!(text.starts_with(USAGE));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_checks_stdin_permissions_and_bounds_before_contacting_the_owner() {
+    let server = Fixture::new(None).await;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(format!("https://test:{SECRET}@127.0.0.1").as_bytes())
+        .unwrap();
+    file.rewind().unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o644))
+        .unwrap();
+    for result in [
+        server.cli("add demo", file).await,
+        server.call("add demo", &"x".repeat(65537)).await,
+    ] {
+        assert_eq!(
+            result,
+            (
+                1,
+                String::new(),
+                "Container command failed. Check the local supervisor and input.\n".into()
+            )
+        );
+    }
+    assert_eq!(
+        server.command(r#"{"action":"status"}"#).await["upstreams"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn unix_commands_accept_only_the_original_shapes_and_no_browser_jobs() {
+    let server = Fixture::new(None).await;
+    for raw in [
+        r#"{"action":"boot"}"#,
+        r#"{"action":"check-all"}"#,
+        r#"{"action":"status","name":"x"}"#,
+        r#"{"action":"disable","action":"enable"}"#,
+        r#"{"action":"failover","value":1}"#,
+        r#"{"action":"port","value":80}"#,
+        r#"{"action":"update","name":"x","uri":null}"#,
+    ] {
+        assert_eq!(
+            server.command(raw).await,
+            json!({"error":"Invalid proxy command"})
+        );
+    }
+    assert_eq!(
+        server.command(r#"{"action":"status"}"#).await,
+        serde_json::from_str::<Value>(STATUS).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn cli_replays_the_docker_sequence_including_synchronous_failed_checks() {
+    let server = Fixture::new(None).await;
+    let mut expected = serde_json::from_str::<Value>(STATUS).unwrap();
+    // An unlistened bound address guarantees refusal without reaching another program.
+    let reserved =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    reserved
+        .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let port = reserved.local_addr().unwrap().as_socket().unwrap().port();
+    let first = format!("https://test:{SECRET}@127.0.0.1:29999\n");
+    let second = format!("https://test:{SECRET}@127.0.0.1:{port}\n");
+    for (args, input, error) in [
+        ("status", "", ""),
+        ("list", "", ""),
+        ("ui", "", ""),
+        (
+            "enable",
+            "",
+            "Select an upstream before enabling forwarding",
+        ),
+        (
+            "port 19880",
+            "",
+            "Change the published port with the deployment script",
+        ),
+        (
+            "docker on",
+            "",
+            "Docker access is unavailable on this platform",
+        ),
+        ("add demo", "", "Invalid proxy command"),
+        ("add demo", first.as_str(), ""),
+        (
+            "add other",
+            first.as_str(),
+            "Duplicate upstream name or endpoint",
+        ),
+        ("update demo", "\n", ""),
+        ("update demo", second.as_str(), ""),
+        ("use demo", "", "Proxy candidate verification failed"),
+        ("check demo", "", "Proxy candidate verification failed"),
+        ("use absent", "", "Unknown upstream name"),
+        ("failover on", "", ""),
+        ("tick", "", ""),
+        ("disable", "", ""),
+        ("failover off", "", ""),
+        ("recover", "", ""),
+        ("remove demo", "", ""),
+        ("remove demo", "", "Unknown upstream name"),
+        (
+            "docker invalid",
+            "",
+            "usage: outbound-proxy docker [-h] {on,off}",
+        ),
+        ("port abc", "", "usage: outbound-proxy port [-h] value"),
+        ("add", "", "usage: outbound-proxy add [-h] name"),
+        ("badcommand", "", USAGE),
+        ("status", "", ""),
+    ] {
+        let (code, out, err) = server.call(args, input).await;
+        if error.starts_with("usage:") {
+            assert_eq!(code, 2, "{args}");
+            assert!(out.is_empty());
+            assert_eq!(err,format!("{error}\nInvalid arguments. See --help. Supply credentials on standard input.\n"));
+        } else if !error.is_empty() {
+            assert_eq!(code, 1, "{args}");
+            assert!(out.is_empty());
+            assert_eq!(err, format!("{error}\n"), "{args}");
+        } else {
+            assert_eq!(code, 0, "{args}: {err}");
+            assert!(err.is_empty());
+            match args {
+                "ui" => {
+                    assert_eq!(out, "http://127.0.0.1:18890/\n");
+                    continue;
+                }
+                "add demo" => {
+                    expected["upstreams"] = json!([{"name":"demo","host":"127.0.0.1","port":29999}])
+                }
+                "update demo" if input != "\n" => expected["upstreams"][0]["port"] = json!(port),
+                "failover on" => expected["failover"] = json!(true),
+                "failover off" => expected["failover"] = json!(false),
+                "remove demo" => expected["upstreams"] = json!([]),
+                _ => {}
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&out).unwrap(),
+                expected,
+                "{args}"
+            );
+        }
+    }
+}
+
+struct Reply {
+    headers: String,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+
+impl Fixture {
+    async fn raw(&self, message: &str, status: u16) -> Reply {
+        let mut client = TcpStream::connect(self.address).await.unwrap();
+        client.write_all(message.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = String::new();
+        within(client.read_to_string(&mut reply)).await.unwrap();
+        assert!(!reply.contains(SECRET) && !reply.contains("last_check"));
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        let actual = head
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        assert_eq!(actual, status);
+        let headers = head.to_ascii_lowercase();
+        for header in [
+            "cache-control: no-store",
+            "referrer-policy: no-referrer",
+            "x-content-type-options: nosniff",
+            "content-security-policy: default-src 'none'",
+            "frame-ancestors 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(headers.contains(header));
+        }
+        if [400, 403, 404].contains(&status) {
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap(),
+                json!({"error":"Request rejected."})
+            );
+        }
+        Reply {
+            headers: head.to_owned(),
+            body: body.to_owned(),
+        }
+    }
+
+    async fn get(&self, path: &str, auth: &str, status: u16) -> Reply {
+        self.raw(&format!("GET {path} HTTP/1.1\r\n{HOST}{auth}\r\n"), status)
+            .await
+    }
+
+    async fn post(&self, path: &str, body: &str, auth: &str, status: u16) -> Reply {
+        self.raw(&format!("POST {path} HTTP/1.1\r\n{HOST}{ORIGIN}{MIME}{auth}Content-Length: {}\r\n\r\n{body}",body.len()),status).await
+    }
+
+    async fn session(&self) -> String {
+        let reply = self.post("/api/session", "{}", "", 200).await;
+        let cookie = reply
+            .headers
+            .lines()
+            .find(|line| line.starts_with("Set-Cookie: "))
+            .unwrap();
+        assert!(cookie.ends_with("; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=1800"));
+        let session = cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("Set-Cookie: outbound_proxy_18890=")
+            .unwrap();
+        let value = reply.json();
+        let token = value["csrf"].as_str().unwrap();
+        assert_ne!(token, session);
+        for id in [session, token] {
+            assert_eq!(id.len(), 43);
+            assert!(id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)));
+        }
+        format!("Cookie: outbound_proxy_18890={session}\r\nX-CSRF-Token: {token}\r\n")
+    }
+
+    async fn action(&self, body: &str, auth: &str, status: u16) -> Value {
+        self.post("/api/action", body, auth, status).await.json()
+    }
+}
+
+#[tokio::test]
+async fn local_assets_and_session_do_not_expose_pairing_or_private_state() {
+    let server = Fixture::new(None).await;
+    let html = server.get("/", "", 200).await;
+    assert!(html.body.contains(r#"<body data-local-session="true">"#));
+    assert!(html.body.contains(r#"id="login" hidden"#));
+    assert_eq!(
+        server.get("/style.css", "", 200).await.body,
+        include_str!("../../../scripts/outbound_proxy/web/style.css")
+    );
+    assert_eq!(
+        server.get("/app.js", "", 200).await.body,
+        include_str!("../../../scripts/outbound_proxy/web/app.js")
+    );
+    server.get("/api/state", "", 403).await;
+    server.get("/api/health", "", 403).await;
+    server.get("/app.js?extra", "", 404).await;
+    server.post("/api/pair", "{}", "", 404).await;
+    server
+        .post("/api/session", r#"{"key":"test-private-value"}"#, "", 403)
+        .await;
+    server
+        .raw("GET / HTTP/1.1\r\nHost: local.invalid\r\n\r\n", 403)
+        .await;
+    server.raw("GET / HTTP/1.1\r\n\r\n", 403).await;
+    server
+        .raw(
+            &format!("POST /api/session HTTP/1.1\r\n{HOST}{MIME}Content-Length: 2\r\n\r\n{{}}"),
+            403,
+        )
+        .await;
+    for duplicate in [HOST, ORIGIN, "Origin: null\r\n"] {
+        server.post("/api/session", "{}", duplicate, 403).await;
+    }
+}
+
+#[tokio::test]
+async fn duplicate_headers_invalid_lengths_and_json_never_mutate_state() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    let data = r#"{"action":"failover","value":true}"#;
+    let length = format!("Content-Length: {}\r\n", data.len());
+    for more in [
+        &*length,
+        MIME,
+        "Transfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: identity\r\n",
+        "Transfer-Encoding:\r\n",
+    ] {
+        server.action(data, &format!("{auth}{more}"), 400).await;
+    }
+    for value in ["+34", "0", "16385", "000034", "invalid", "300"] {
+        server.raw(&format!("POST /api/action HTTP/1.1\r\n{HOST}{ORIGIN}{MIME}{auth}Content-Length: {value}\r\n\r\n{data}"),400).await;
+    }
+    for mime in [
+        "",
+        "Content-Type: text/plain\r\n",
+        "Content-Type: application/json; charset=utf-8\r\n",
+    ] {
+        server
+            .raw(
+                &format!(
+                    "POST /api/action HTTP/1.1\r\n{HOST}{ORIGIN}{mime}{auth}{length}\r\n{data}"
+                ),
+                400,
+            )
+            .await;
+    }
+    for invalid in [
+        "[]",
+        "{}",
+        "{",
+        "null",
+        r#"{"action":"disable","action":"enable"}"#,
+        r#"{"action":"status"}"#,
+        r#"{"action":"tick"}"#,
+        r#"{"action":"recover"}"#,
+        r#"{"action":"list"}"#,
+        r#"{"action":"check-all","name":"x"}"#,
+        r#"{"action":"check","name":""}"#,
+        r#"{"action":"add","name":"x"}"#,
+        r#"{"action":"update","name":"x","uri":""}"#,
+        r#"{"action":"failover","value":true,"value":false}"#,
+        r#"{"action":"docker","value":"false"}"#,
+        r#"{"action":"use","name":["x"]}"#,
+        r#"{"action":"enable","name":"test-private-value"}"#,
+        r#"{"action":"port","value":false}"#,
+        r#"{"action":"port","value":65536}"#,
+        r#"{"action":"failover","value":true,"extra":null}"#,
+    ] {
+        server.action(invalid, &auth, 400).await;
+    }
+    assert_eq!(
+        server.get("/api/state", &auth, 200).await.json()["failover"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn authentication_requires_one_matching_pair_and_expires_and_evicts_old_sessions() {
+    let server = Fixture::new(None).await;
+    let first = server.session().await;
+    let second = server.session().await;
+    let (cookie, token) = first.split_once("X-CSRF-Token: ").unwrap();
+    let token = format!("X-CSRF-Token: {token}");
+    let other = second.split_once("X-CSRF-Token: ").unwrap().1;
+    let data = r#"{"action":"failover","value":true}"#;
+    for wrong in [
+        "",
+        cookie,
+        &token,
+        &format!("{cookie}X-CSRF-Token: {other}"),
+        &format!("{cookie}{first}"),
+        &format!("{first}{token}"),
+        &format!("{first}{HOST}"),
+        &format!("{first}Cookie: x=1; outbound_proxy_18890=other\r\n"),
+    ] {
+        server.action(data, wrong, 403).await;
+        server.get("/api/state", wrong, 403).await;
+    }
+    for _ in 2..256 {
+        server.session().await;
+    }
+    assert_eq!(
+        server.get("/api/state", &first, 200).await.json()["failover"],
+        false
+    );
+    server.session().await;
+    server.get("/api/state", &first, 403).await;
+    server.get("/api/state", &second, 200).await;
+    time::pause();
+    time::advance(Duration::from_secs(1800)).await;
+    time::resume();
+    server.action(data, &second, 403).await;
+    server.get("/api/health", &second, 403).await;
+}
+
+#[tokio::test]
+async fn panel_and_cli_share_views_but_browser_checks_are_queued() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    assert_eq!(
+        server.get("/api/state", &auth, 200).await.json(),
+        serde_json::from_str::<Value>(STATUS).unwrap()
+    );
+    assert_eq!(
+        server.get("/api/health", &auth, 200).await.json(),
+        json!({"rows":[]})
+    );
+    for (body, error) in [
+        (
+            r#"{"action":"port","value":12345}"#,
+            "Change the published port with the deployment script",
+        ),
+        (
+            r#"{"action":"enable"}"#,
+            "Select an upstream before enabling forwarding",
+        ),
+        (
+            r#"{"action":"check","name":"missing"}"#,
+            "Unknown upstream name",
+        ),
+        (
+            r#"{"action":"use","name":"missing"}"#,
+            "Unknown upstream name",
+        ),
+        (
+            r#"{"action":"add","name":"x","uri":"test-private-value"}"#,
+            "Invalid upstream HTTPS URI",
+        ),
+    ] {
+        assert_eq!(
+            server.action(body, &auth, 409).await,
+            json!({"error":error})
+        );
+    }
+    assert_eq!(
+        server
+            .call(
+                "add demo",
+                "https://test:test-private-value@127.0.0.1:29999\n"
+            )
+            .await
+            .0,
+        0
+    );
+    let status = server.get("/api/state", &auth, 200).await.json();
+    assert_eq!(
+        status["upstreams"],
+        json!([{"name":"demo","host":"127.0.0.1","port":29999}])
+    );
+    for data in [
+        r#"{"action":"check","name":"demo"}"#,
+        r#"{"action":"check-all"}"#,
+    ] {
+        assert_eq!(
+            server.action(data, &auth, 202).await,
+            json!({"checking":true})
+        );
+    }
+    let health = server.get("/api/health", &auth, 200).await.json();
+    assert_eq!(
+        health,
+        json!({"rows":[{"name":"demo","host":"127.0.0.1","port":29999,"health":null,"checking":true}]})
+    );
+    assert_eq!(server.get("/api/state", &auth, 200).await.json(), status);
+    let changed = server.action(r#"{"action":"update","name":"demo","uri":"https://test:test-private-value@127.0.0.1:29998"}"#,&auth,200).await;
+    assert_eq!(changed["upstreams"][0]["port"], 29998);
+    assert_eq!(server.command(r#"{"action":"list"}"#).await, changed);
+    server.worker.abort();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        server.get("/api/health", &auth, 503).await.json(),
+        json!({"error":"Upstream measurements unavailable."})
+    );
+    server.action(r#"{"action":"check-all"}"#, &auth, 503).await;
+    server.get("/api/state", &auth, 200).await;
+}
+
+#[tokio::test]
+async fn inventory_failure_or_unrecognized_projection_changes_only_the_bridge() {
+    let (channel, mut remote) = UnixStream::pair().unwrap();
+    let server = Fixture::new(Some(Inventory::new(channel))).await;
+    let response = json!({"name":"op-iv-clients","status":"present","link":"Unknown","interface":"op-iv-clients","members":[],"subnet":"192.168.170.0/28","gateway":"192.168.170.1"});
+    let mut invalid = response.clone();
+    invalid["uri"] = json!(SECRET);
+    let answer = response.clone();
+    let fake = tokio::spawn(async move {
+        for value in [answer, invalid] {
+            let mut line = [0; 10];
+            remote.read_exact(&mut line).await.unwrap();
+            assert_eq!(&line, b"inventory\n");
+            remote
+                .write_all(format!("{value}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let auth = server.session().await;
+    let mut view = server.get("/api/state", &auth, 200).await.json();
+    assert_eq!(view["bridge"], response);
+    assert_eq!(view["docker_supported"], true);
+    view["bridge"] = json!({"name":"op-iv-clients","status":"unavailable"});
+    assert_eq!(server.get("/api/state", &auth, 200).await.json(), view);
+    assert_eq!(server.command(r#"{"action":"status"}"#).await, view);
+    fake.await.unwrap();
+}
+
+#[test]
+fn rejects_partial_inventory_bootstrap_without_disclosing_settings() {
+    let output = Command::new(env!("CARGO_BIN_EXE_proxy"))
+        .env_clear()
+        .envs(environment())
+        .env("OP_INVENTORY", "1")
+        .env("OP_IMAGE", SECRET)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"Container startup failed. Check the deployment settings and permissions.\n"
+    );
+}
+
+#[tokio::test]
+async fn session_requires_an_object_without_repeated_keys() {
+    let server = Fixture::new(None).await;
+    for body in [
+        "null",
+        r#"{"x":1,"x":2}"#,
+        r#"{"x":[{"y":true,"y":false}]}"#,
+    ] {
+        server.post("/api/session", body, "", 400).await;
+    }
+    server
+        .post("/api/session", r#"{"x":[{"y":true}]}"#, "", 403)
+        .await;
+}
+
+#[tokio::test]
+async fn a_request_cannot_finish_an_action_after_session_expiry() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    time::pause();
+    time::advance(Duration::from_secs(1799)).await;
+    time::resume();
+    let data = r#"{"action":"failover","value":true}"#;
+    let mut client = TcpStream::connect(server.address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST /api/action HTTP/1.1\r\n{HOST}{ORIGIN}{MIME}{auth}Content-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    time::sleep(Duration::from_millis(10)).await;
+    time::pause();
+    time::advance(Duration::from_secs(2)).await;
+    time::resume();
+    client.write_all(data.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    within(client.read_to_string(&mut reply)).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403 "));
+    assert_eq!(
+        server.command(r#"{"action":"status"}"#).await["failover"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn missing_switch_values_never_modify_preferences() {
+    let server = Fixture::new(None).await;
+    server.call("failover on", "").await;
+    for action in ["docker", "failover"] {
+        let (code, out, err) = server.call(action, "").await;
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(err,format!("usage: outbound-proxy {action} [-h] {{on,off}}\nInvalid arguments. See --help. Supply credentials on standard input.\n"));
+    }
+    assert_eq!(
+        server.command(r#"{"action":"status"}"#).await["failover"],
+        true
+    );
+}
+
+#[test]
+fn startup_failures_never_echo_invalid_environment_values() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let output = Command::new(env!("CARGO_BIN_EXE_proxy"))
+        .env_clear()
+        .env("OP_IMAGE", OsStr::from_bytes(b"test-private-value\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"Container startup failed. Check the deployment settings and permissions.\n"
+    );
+}
+
+#[tokio::test]
+async fn cli_sends_the_original_unix_fields_without_the_uri_on_a_blank_update() {
+    let dir = private_dir();
+    let socket = dir.path().join("control.sock");
+    let listener = bootstrap::bind_control(&socket).unwrap();
+    let uri = format!("https://test:{SECRET}@127.0.0.1:29999");
+    for (args, input, expected) in [
+        ("status", "", json!({"action":"status"})),
+        (
+            "add demo",
+            uri.as_str(),
+            json!({"action":"add","name":"demo","uri":uri}),
+        ),
+        (
+            "update demo",
+            "\n",
+            json!({"action":"update","name":"demo"}),
+        ),
+        ("check demo", "", json!({"action":"check","name":"demo"})),
+        ("docker off", "", json!({"action":"docker","value":false})),
+        ("port 19999", "", json!({"action":"port","value":19999})),
+    ] {
+        let path = socket.clone();
+        let input_stream = piped_input(input);
+        let client = tokio::task::spawn_blocking(move || {
+            let code = control::cli(
+                args.split_whitespace().map(str::to_owned).collect(),
+                &path,
+                input_stream,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert_eq!(code, 0);
+        });
+        let (mut stream, _) = within(listener.accept()).await.unwrap();
+        let mut line = Vec::new();
+        within(BufReader::new(&mut stream).read_until(b'\n', &mut line))
+            .await
+            .unwrap();
+        assert!(line.ends_with(b"\n"));
+        let request: Value = serde_json::from_slice(&line).unwrap();
+        assert!(request == expected);
+        stream.write_all(STATUS.as_bytes()).await.unwrap();
+        drop(stream);
+        within(client).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wire_headers_keep_trailing_spaces_and_tabs_for_strict_checks() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    for suffix in [" ", "\t"] {
+        for (field, code) in [
+            ("content-length: 2", 400),
+            ("Content-Type: application/json", 400),
+            ("Host: 127.0.0.1:18890", 403),
+            ("Origin: http://127.0.0.1:18890", 403),
+        ] {
+            let post = format!(
+                "POST /api/session HTTP/1.1\r\n{HOST}{ORIGIN}{MIME}content-length: 2\r\n\r\n{{}}"
+            );
+            server
+                .raw(&post.replace(field, &format!("{field}{suffix}")), code)
+                .await;
+        }
+        let wrong = format!("{}{suffix}\r\n", auth.trim_end());
+        server.get("/api/state", &wrong, 403).await;
+    }
+    let post = format!(
+        "POST /api/session HTTP/1.1\r\n{HOST}{ORIGIN}{MIME}Content-Length:\t 2\r\n\r\n{{}}"
+    );
+    server.raw(&post, 200).await;
+}
+
+#[tokio::test]
+async fn concurrent_inventory_reads_get_full_exchange_deadlines_and_reuse_the_channel() {
+    let (channel, mut remote) = UnixStream::pair().unwrap();
+    let server = Fixture::new(Some(Inventory::new(channel))).await;
+    let auth = server.session().await;
+    let fake = tokio::spawn(async move {
+        for delay in [1800, 1800, 0] {
+            let mut request = [0; 10];
+            within(remote.read_exact(&mut request)).await.unwrap();
+            assert_eq!(&request, b"inventory\n");
+            time::sleep(Duration::from_millis(delay)).await;
+            remote
+                .write_all(b"{\"name\":\"op-iv-clients\",\"status\":\"missing\"}\n")
+                .await
+                .unwrap();
+        }
+    });
+    let (panel, cli) = tokio::join!(
+        server.get("/api/state", &auth, 200),
+        server.command(r#"{"action":"status"}"#)
+    );
+    let again = server.command(r#"{"action":"status"}"#).await;
+    for view in [panel.json(), cli, again] {
+        assert_eq!(
+            view["bridge"],
+            json!({"name":"op-iv-clients","status":"missing"})
+        );
+    }
+    fake.await.unwrap();
+}
