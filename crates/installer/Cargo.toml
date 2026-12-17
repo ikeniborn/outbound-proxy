@@ -1,0 +1,23 @@
+[package]
+name = "installer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23"
+gateway-api = { version = "=0.1.0", path = "../gateway-api" }
+clap.workspace = true
+flate2.workspace = true
+getrandom.workspace = true
+ipnet.workspace = true
+libc.workspace = true
+percent-encoding = "2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2 = "0.6"
+tar.workspace = true
+tempfile.workspace = true
+zeroize = "1"

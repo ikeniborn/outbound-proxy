@@ -1,0 +1,960 @@
+//! One catalog owner for the panel, CLI and failover scheduler.
+
+use crate::{
+    activation,
+    catalog::{parse_uri, Entry, State},
+    failover::{self, Schedule},
+    runtime::{Network, Routes, FORWARD_PORT},
+    store::{Effect, Store},
+    transport::Transport,
+    vpn::CheckRoute,
+    Error,
+};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::{sync::watch, task::spawn_blocking};
+
+pub enum Action {
+    Boot,
+    Status,
+    List,
+    Enable,
+    Disable,
+    Recover,
+    Tick,
+    Check(String),
+    Use(String),
+    Add(Entry),
+    Update { name: String, uri: Option<String> },
+    Remove(String),
+    Docker(bool),
+    Failover(bool),
+    Port,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Upstream {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Deployment {
+    pub image: String,
+    pub endpoints: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub selected: Option<String>,
+    pub port: u16,
+    pub enabled: bool,
+    pub docker: bool,
+    pub failover: bool,
+    pub interval: u64,
+    pub upstreams: Vec<Upstream>,
+    pub running: bool,
+    #[serde(skip)]
+    pub(crate) vpn: Option<CheckRoute>,
+    pub boot_enabled: bool,
+    pub docker_supported: bool,
+    pub recovery_pending: bool,
+    pub deployment: Deployment,
+    pub bridge: serde_json::Value,
+}
+
+impl View {
+    fn read(store: &Store, routes: &Routes, state: &State) -> Result<Self, Error> {
+        let network = &routes.network;
+        let mut endpoints = vec![format!("127.0.0.1:{}", network.host_port)];
+        if let Some(lan) = network.lan {
+            endpoints.push(format!("{lan}:{}", network.host_port));
+        }
+        let mut upstreams = Vec::new();
+        for entry in &state.upstreams {
+            let endpoint = parse_uri(&entry.uri)?;
+            upstreams.push(Upstream {
+                name: entry.name.clone(),
+                host: endpoint.host.clone(),
+                port: endpoint.port,
+            });
+        }
+        Ok(Self {
+            selected: state.selected.clone(),
+            port: state.port,
+            enabled: state.enabled,
+            docker: state.docker && network.docker_supported(),
+            failover: state.failover,
+            interval: state.interval,
+            upstreams,
+            running: routes.running(),
+            vpn: routes.check_route(),
+            boot_enabled: state.enabled,
+            docker_supported: network.docker_supported(),
+            recovery_pending: store.pending()?.is_some(),
+            deployment: Deployment {
+                image: network.image.clone(),
+                endpoints,
+            },
+            bridge: serde_json::json!({"name":network.inventory_network,"status":"unavailable"}),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Owner(Arc<Inner>);
+
+struct Inner {
+    root: PathBuf,
+    vpn_installed: bool,
+    routes: Mutex<Option<Routes>>,
+    schedule: watch::Sender<Schedule>,
+    transport: Transport,
+    entries: watch::Sender<Vec<Arc<Entry>>>,
+}
+
+impl Inner {
+    // Repeated reads must not postpone an existing restart or failover deadline.
+    fn set_schedule(&self, next: Schedule) {
+        self.schedule.send_if_modified(|previous| {
+            if *previous == next {
+                return false;
+            }
+            *previous = next;
+            true
+        });
+    }
+}
+
+struct Probe {
+    source: String,
+    candidate: State,
+    check: Check,
+}
+
+enum Check {
+    Candidate { item: usize, publish: bool },
+    Active(std::net::SocketAddr),
+}
+
+enum Step {
+    Done(View),
+    Verify(Probe),
+}
+
+impl Owner {
+    pub fn new(root: impl Into<PathBuf>, network: Network, transport: Transport) -> Self {
+        Self(Arc::new(Inner {
+            root: root.into(),
+            vpn_installed: network.vpn_installed(),
+            routes: Mutex::new(Some(Routes::new(network, transport.clone()))),
+            schedule: watch::channel(Schedule::Off).0,
+            transport,
+            entries: watch::channel(Vec::new()).0,
+        }))
+    }
+
+    pub fn vpn_installed(&self) -> bool {
+        self.0.vpn_installed
+    }
+
+    /// Private input for the in-process measurement worker. Never serialize this feed.
+    pub fn entries(&self) -> watch::Receiver<Vec<Arc<Entry>>> {
+        self.0.entries.subscribe()
+    }
+
+    pub async fn supervise(&self) {
+        failover::supervise(self, self.0.schedule.subscribe(), |message| {
+            eprintln!("{message}")
+        })
+        .await;
+    }
+
+    /// Drain all forwarding work without changing the saved boot preference.
+    pub async fn shutdown(&self) {
+        let inner = self.0.clone();
+        let _ = spawn_blocking(move || {
+            let routes = inner.routes.lock().unwrap().take();
+            inner.schedule.send_replace(Schedule::Stopped);
+            if let Some(mut routes) = routes {
+                routes.shutdown();
+            }
+        })
+        .await;
+    }
+
+    // The blocking worker owns both locks for a single transaction. It also
+    // rereads current after uncertain writes before refreshing subscribers.
+    async fn locked(
+        &self,
+        operation: impl FnOnce(&Store, &mut Routes) -> Result<Option<Probe>, Error> + Send + 'static,
+    ) -> Result<Step, Error> {
+        let inner = self.0.clone();
+        spawn_blocking(move || {
+            let mut guard = inner.routes.lock().map_err(|_| Error::RecoveryFailed)?;
+            let routes = guard.as_mut().ok_or(Error::RecoveryFailed)?;
+            let was_running = routes.running();
+            let suspend = |routes: &mut Routes| {
+                // A failed operation may already have paused the listener.
+                if was_running || routes.running() {
+                    routes.pause();
+                    routes.refresh_vpn(None);
+                    inner.set_schedule(Schedule::Restart);
+                }
+            };
+            let store = Store::open(&inner.root).inspect_err(|_| suspend(routes))?;
+            let result = operation(&store, routes);
+            let state = store.load().inspect_err(|_| suspend(routes))?;
+            // A failed recovery sync can leave current pointing at a stop.
+            // Withdraw the old sessions without clearing the recovery journal.
+            if result.is_err() && !state.enabled {
+                routes.shutdown();
+            }
+            if inner.vpn_installed {
+                let verified = matches!(store.pending(), Ok(None));
+                routes.refresh_vpn(verified.then_some(&state));
+            }
+            inner.set_schedule(Schedule::from_state(&state, routes.running()));
+            inner.entries.send_if_modified(|entries| {
+                if entries.iter().map(Arc::as_ref).eq(&state.upstreams) {
+                    return false;
+                }
+                // A watch receiver may skip intermediate edits. Preserve identity
+                // only for unchanged entries that survived every commit.
+                let old: HashMap<_, _> = entries
+                    .iter()
+                    .map(|item| (item.name.as_str(), item))
+                    .collect();
+                *entries = state
+                    .upstreams
+                    .iter()
+                    .map(|item| match old.get(item.name.as_str()) {
+                        Some(previous) if previous.as_ref() == item => Arc::clone(previous),
+                        _ => Arc::new(item.clone()),
+                    })
+                    .collect();
+                true
+            });
+            match result? {
+                Some(probe) => Ok(Step::Verify(probe)),
+                None => Ok(Step::Done(View::read(&store, routes, &state)?)),
+            }
+        })
+        .await
+        .map_err(|_| Error::RecoveryFailed)?
+    }
+
+    pub(crate) async fn ensure_current(&self, source: &str) -> Result<(), Error> {
+        let source = source.to_owned();
+        self.locked(move |store, _| {
+            current(store, &source)?;
+            Ok(None)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn run(&self, action: Action) -> Result<View, Error> {
+        let mut step = self
+            .locked(move |store, routes| begin(store, routes, action))
+            .await?;
+        loop {
+            let mut probe = match step {
+                Step::Done(view) => return Ok(view),
+                Step::Verify(probe) => probe,
+            };
+            let verified = match probe.check {
+                Check::Candidate { item, publish } => self
+                    .0
+                    .transport
+                    .probe(&probe.candidate.upstreams[item])
+                    .await
+                    .map(|()| publish)
+                    .map_err(|_| Error::CandidateFailed),
+                Check::Active(address) => failover::select(
+                    &probe.candidate,
+                    address,
+                    &self.0.transport,
+                    self,
+                    &probe.source,
+                )
+                .await
+                .map(|selected| {
+                    if let Some(name) = selected {
+                        probe.candidate.selected = Some(name);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+            };
+            step = self
+                .locked(move |store, routes| {
+                    current(store, &probe.source)?;
+                    if verified? {
+                        let effect = probe.candidate.enabled.then_some(Effect::Forwarding);
+                        activation::publish(
+                            store,
+                            routes,
+                            &probe.source,
+                            &probe.candidate,
+                            effect,
+                        )?;
+                    }
+                    Ok(None)
+                })
+                .await?;
+        }
+    }
+}
+
+fn current(store: &Store, source: &str) -> Result<(), Error> {
+    if store.current()? != source || store.pending()?.is_some() {
+        return Err(Error::InvalidGeneration);
+    }
+    Ok(())
+}
+
+fn index(state: &State, name: &str) -> Result<usize, Error> {
+    state
+        .upstreams
+        .iter()
+        .position(|entry| entry.name == name)
+        .ok_or(Error::UnknownUpstream)
+}
+
+fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Probe>, Error> {
+    match action {
+        Action::Status | Action::List => return Ok(None),
+        Action::Port => return Err(Error::DeploymentPort),
+        Action::Boot => activation::boot(store, routes)?,
+        // An interrupted schedule may have left an existing route paused.
+        Action::Recover if !routes.running() && store.load()?.enabled => {
+            activation::boot(store, routes)?
+        }
+        Action::Disable => {
+            // Emergency stops bypass prepare so a broken route can be stopped.
+            if store.pending()?.is_some() {
+                routes.pause();
+            }
+            activation::disable(store, routes)?;
+        }
+        _ => {
+            activation::recover(store, routes)?;
+        }
+    }
+    let source = store.current()?;
+    let mut state = store.read(&source)?;
+    let mut effect = None;
+    let mut verify = false;
+    let mut publish = true;
+    match action {
+        Action::Boot | Action::Disable | Action::Recover => {
+            if state.port == FORWARD_PORT && (!state.docker || routes.network.docker_supported()) {
+                return Ok(None);
+            }
+            state.port = FORWARD_PORT;
+            state.docker &= routes.network.docker_supported();
+        }
+        Action::Add(entry) => state.upstreams.push(entry),
+        Action::Update { name, uri } => {
+            let item = index(&state, &name)?;
+            let Some(uri) = uri.filter(|uri| !uri.is_empty() && *uri != state.upstreams[item].uri)
+            else {
+                return Ok(None);
+            };
+            verify = state.enabled && state.selected.as_ref() == Some(&name);
+            state.upstreams[item] = Entry { name, uri };
+        }
+        Action::Remove(name) => {
+            let item = index(&state, &name)?;
+            if state.selected.as_ref() == Some(&name) {
+                return Err(Error::SelectedUpstream);
+            }
+            state.upstreams.remove(item);
+        }
+        Action::Check(name) => {
+            let item = index(&state, &name)?;
+            return Ok(Some(Probe {
+                source,
+                candidate: state,
+                check: Check::Candidate {
+                    item,
+                    publish: false,
+                },
+            }));
+        }
+        Action::Use(name) => {
+            index(&state, &name)?;
+            publish = state.enabled || state.selected.as_ref() != Some(&name);
+            state.selected = Some(name);
+            verify = true;
+        }
+        Action::Enable => {
+            state.enabled = true;
+            verify = true;
+        }
+        Action::Docker(on) => {
+            if !routes.network.docker_supported() {
+                return Err(Error::DockerUnavailable);
+            }
+            if state.docker == on {
+                return Ok(None);
+            }
+            verify = state.enabled;
+            state.docker = on;
+        }
+        Action::Failover(on) => {
+            if state.failover == on {
+                return Ok(None);
+            }
+            effect = state.enabled.then_some(Effect::Schedule);
+            state.failover = on;
+        }
+        Action::Tick => {
+            if !state.enabled || !state.failover {
+                return Ok(None);
+            }
+            if !routes.running() {
+                return Err(Error::RecoveryFailed);
+            }
+            let check = Check::Active(routes.network.active_address());
+            return Ok(Some(Probe {
+                source,
+                candidate: state,
+                check,
+            }));
+        }
+        Action::Status | Action::List | Action::Port => unreachable!(),
+    }
+    state.validate()?;
+    if verify {
+        let item = index(
+            &state,
+            state.selected.as_deref().ok_or(Error::MissingSelection)?,
+        )?;
+        return Ok(Some(Probe {
+            source,
+            candidate: state,
+            check: Check::Candidate { item, publish },
+        }));
+    }
+    activation::publish(store, routes, &source, &state, effect)?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::activation_faults::{fail_next, Step as Fault};
+    use std::{collections::HashMap, net::SocketAddr, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+    use tokio_rustls::server::TlsStream;
+
+    #[allow(dead_code)]
+    mod support {
+        use crate as proxy;
+        include!("../tests/support/mod.rs");
+    }
+
+    use support::{head, listener, within, Ca};
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        owner: Owner,
+        address: SocketAddr,
+        ca: Ca,
+        upstream: TcpListener,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let upstream = listener().await;
+            let address = listener().await.local_addr().unwrap();
+            let store = Store::open(root.path().join("catalog")).unwrap();
+            let active = State {
+                enabled: true,
+                selected: Some("selected".into()),
+                upstreams: vec![Entry {
+                    name: "selected".into(),
+                    uri: format!("https://test:synthetic@{}", upstream.local_addr().unwrap()),
+                }],
+                ..State::default()
+            };
+            store.commit(&store.stage(&active).unwrap()).unwrap();
+            let env = HashMap::from([
+                ("OP_MANAGEMENT_IP".into(), "127.0.0.1".into()),
+                ("OP_MANAGEMENT_SOURCES".into(), "127.0.0.1".into()),
+                ("OP_FORWARD_IP".into(), "127.0.0.1".into()),
+                ("OP_FORWARD_SOURCES".into(), "127.0.0.1".into()),
+            ]);
+            let network = Network::configured(&env)
+                .unwrap()
+                .loopback_only(address.port(), 0)
+                .unwrap();
+            let ca = Ca::new();
+            let owner = Owner::new(root.path().join("catalog"), network, ca.transport());
+            Self {
+                _root: root,
+                owner,
+                address,
+                ca,
+                upstream,
+            }
+        }
+
+        async fn tunnel(&self) -> (TcpStream, TlsStream<TcpStream>) {
+            self.owner.run(Action::Boot).await.unwrap();
+            let mut client = TcpStream::connect(self.address).await.unwrap();
+            client
+                .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut peer = self
+                .ca
+                .server("127.0.0.1")
+                .accept(self.upstream.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            head(&mut peer).await;
+            peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            peer.flush().await.unwrap();
+            head(&mut client).await;
+            client.write_u8(17).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 17);
+            (client, peer)
+        }
+
+        async fn fail(&self, action: Action, fault: Fault) -> Error {
+            self.owner
+                .locked(move |store, routes| {
+                    fail_next(
+                        if fault == Fault::Cleanup {
+                            c"pending"
+                        } else {
+                            c"current"
+                        },
+                        fault,
+                    );
+                    begin(store, routes, action)
+                })
+                .await
+                .err()
+                .unwrap()
+        }
+    }
+
+    impl Fixture {
+        async fn with_vpn() -> Self {
+            let mut fixture = Self::new().await;
+            // Keep the host's fixed IPC paths untouched. Supply the verified local peer below.
+            let inner = Arc::get_mut(&mut fixture.owner.0).unwrap();
+            inner.vpn_installed = true;
+            inner.routes.get_mut().unwrap().as_mut().unwrap().vpn =
+                Some(crate::vpn::VpnRoutes::default());
+            fixture.owner.run(Action::Boot).await.unwrap();
+            fixture
+        }
+
+        fn vpn_request(&self) -> tokio::net::UnixStream {
+            let guard = self.owner.0.routes.lock().unwrap();
+            crate::vpn::tests::authorized(
+                guard.as_ref().unwrap().vpn.as_ref().unwrap(),
+                self.ca.transport(),
+                "8.8.8.8:443",
+            )
+        }
+
+        async fn upstream_connect(
+            &self,
+            listener: &TcpListener,
+            target: &str,
+        ) -> TlsStream<TcpStream> {
+            let mut peer = self
+                .ca
+                .server("127.0.0.1")
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(head(&mut peer)
+                .await
+                .starts_with(&format!("CONNECT {target} HTTP/1.1\r\n")));
+            peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            peer.flush().await.unwrap();
+            peer
+        }
+
+        async fn vpn_tunnel(
+            &self,
+            listener: &TcpListener,
+        ) -> (tokio::net::UnixStream, TlsStream<TcpStream>) {
+            let mut stream = self.vpn_request();
+            let peer = within(self.upstream_connect(listener, "8.8.8.8:443")).await;
+            assert_eq!(
+                gateway_api::read_frame::<gateway_api::Ack>(&mut stream)
+                    .await
+                    .unwrap(),
+                gateway_api::Ack::Tcp
+            );
+            (stream, peer)
+        }
+    }
+
+    #[tokio::test]
+    async fn vpn_pending_journal_drains_and_rejects_until_recovery() {
+        within(async {
+            let fixture = Fixture::with_vpn().await;
+            let (mut client, _peer) = fixture.vpn_tunnel(&fixture.upstream).await;
+            assert_eq!(
+                fixture.fail(Action::Failover(true), Fault::Cleanup).await,
+                Error::RecoveryFailed
+            );
+            let view = fixture.owner.run(Action::Status).await.unwrap();
+            assert!(view.running && view.recovery_pending);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(fixture.vpn_request().read(&mut [0]).await.unwrap(), 0);
+            assert!(
+                !fixture
+                    .owner
+                    .run(Action::Recover)
+                    .await
+                    .unwrap()
+                    .recovery_pending
+            );
+            let (_stream, _peer) = fixture.vpn_tunnel(&fixture.upstream).await;
+            fixture.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn vpn_automatic_selection_drains_the_old_tunnel_before_serving_the_alternate() {
+        let fixture = Fixture::with_vpn().await;
+        let alternate = listener().await;
+        fixture
+            .owner
+            .run(Action::Add(Entry {
+                name: "standby".into(),
+                uri: format!("https://test:secret@{}", alternate.local_addr().unwrap()),
+            }))
+            .await
+            .unwrap();
+        fixture.owner.run(Action::Failover(true)).await.unwrap();
+        let (mut first, _peer) = fixture.vpn_tunnel(&fixture.upstream).await;
+        let owner = fixture.owner.clone();
+        let check = tokio::spawn(async move { owner.run(Action::Tick).await });
+        drop(within(fixture.upstream.accept()).await.unwrap());
+        assert!(
+            timeout(Duration::from_millis(100), fixture.upstream.accept())
+                .await
+                .is_err()
+        );
+        advance(3).await;
+        drop(within(fixture.upstream.accept()).await.unwrap());
+        within(async {
+            let outer = fixture
+                .upstream_connect(&alternate, "example.com:443")
+                .await;
+            let mut origin = fixture
+                .ca
+                .server("example.com")
+                .accept(outer)
+                .await
+                .unwrap();
+            assert!(head(&mut origin).await.starts_with("GET / HTTP/1.1"));
+            origin
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            origin.flush().await.unwrap();
+            let view = check.await.unwrap().unwrap();
+            assert_eq!(view.selected.as_deref(), Some("standby"));
+            assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            let (mut second, mut second_peer) = fixture.vpn_tunnel(&alternate).await;
+            second.write_u8(4).await.unwrap();
+            assert_eq!(second_peer.read_u8().await.unwrap(), 4);
+            fixture.owner.shutdown().await;
+            assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await;
+    }
+
+    async fn stop_with_failed_sync(pending: bool) {
+        let fixture = Fixture::new().await;
+        let (mut client, mut peer) = fixture.tunnel().await;
+        if pending {
+            assert_eq!(
+                fixture.fail(Action::Failover(true), Fault::Cleanup).await,
+                Error::RecoveryFailed
+            );
+            let before = fixture.owner.run(Action::Status).await.unwrap();
+            assert!(before.enabled && before.running && before.recovery_pending);
+        }
+        assert_eq!(
+            fixture.fail(Action::Disable, Fault::RecoverySync).await,
+            Error::RecoveryFailed
+        );
+        let stopped = fixture.owner.run(Action::Status).await.unwrap();
+        assert!(!stopped.enabled && stopped.recovery_pending);
+        assert!(!stopped.running);
+        let closed = timeout(Duration::from_millis(300), client.read(&mut [0])).await;
+        assert!(matches!(closed, Ok(Ok(0))), "old tunnel remains open");
+        assert!(peer.read_u8().await.is_err());
+        assert!(TcpStream::connect(fixture.address).await.is_err());
+        let recovered = fixture.owner.run(Action::Recover).await.unwrap();
+        assert!(!recovered.enabled && !recovered.running && !recovered.recovery_pending);
+    }
+
+    #[tokio::test]
+    async fn emergency_stop_with_failed_sync_closes_a_live_tunnel() {
+        within(stop_with_failed_sync(true)).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_stop_with_failed_sync_closes_a_live_tunnel() {
+        within(stop_with_failed_sync(false)).await;
+    }
+
+    #[tokio::test]
+    async fn precommit_stop_failure_holds_admission_and_preserves_a_live_tunnel() {
+        within(async {
+            let fixture = Fixture::new().await;
+            let (mut client, mut peer) = fixture.tunnel().await;
+            assert_eq!(
+                fixture.fail(Action::Failover(true), Fault::Cleanup).await,
+                Error::RecoveryFailed
+            );
+            assert_eq!(
+                fixture.fail(Action::Disable, Fault::Rename).await,
+                Error::ChangeFailed
+            );
+            let current = fixture.owner.run(Action::Status).await.unwrap();
+            assert!(current.enabled && current.recovery_pending);
+            assert!(!current.running);
+            client.write_u8(18).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 18);
+            let recovered = fixture.owner.run(Action::Recover).await.unwrap();
+            assert!(recovered.enabled && recovered.running && !recovered.recovery_pending);
+            client.write_u8(19).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 19);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn damaged_stop_journal_holds_admission_until_recovery() {
+        within(async {
+            let fixture = Fixture::new().await;
+            let (mut client, mut peer) = fixture.tunnel().await;
+            assert_eq!(
+                fixture.fail(Action::Failover(true), Fault::Cleanup).await,
+                Error::RecoveryFailed
+            );
+            let path = fixture.owner.0.root.join("pending");
+            let journal = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"{}").unwrap();
+            assert_eq!(
+                fixture.owner.run(Action::Disable).await.unwrap_err(),
+                Error::InvalidPending
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+            let mut next = TcpStream::connect(fixture.address).await.unwrap();
+            next.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), fixture.upstream.accept())
+                    .await
+                    .is_err()
+            );
+            client.write_u8(20).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 20);
+            std::fs::write(&path, journal).unwrap();
+            assert!(fixture.owner.run(Action::Recover).await.unwrap().running);
+            fixture.upstream.accept().await.unwrap();
+        })
+        .await;
+    }
+
+    async fn advance(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
+    fn supervisor(
+        owner: &Owner,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let owner = owner.clone();
+        let task = tokio::spawn(async move {
+            failover::supervise(&owner, owner.0.schedule.subscribe(), |message| {
+                sender.send(message).unwrap();
+            })
+            .await;
+        });
+        (receiver, task)
+    }
+
+    async fn retry_paused_listener(open_failure: bool) {
+        let fixture = Fixture::new().await;
+        let boot = fixture.owner.run(Action::Boot).await.unwrap();
+        assert!(boot.running && !boot.failover);
+        let (mut warnings, task) = supervisor(&fixture.owner);
+        tokio::task::yield_now().await;
+
+        let path = fixture.owner.0.root.join("current");
+        let saved = path.with_extension("saved");
+        let pointer = std::fs::read(&path).unwrap();
+        if open_failure {
+            std::fs::rename(&path, &saved).unwrap();
+        } else {
+            std::fs::write(&path, b"{}").unwrap();
+        }
+        assert_eq!(
+            fixture.owner.run(Action::Status).await.unwrap_err(),
+            Error::InvalidGeneration
+        );
+        tokio::task::yield_now().await;
+        let mut queued = TcpStream::connect(fixture.address).await.unwrap();
+        queued
+            .write_all(b"CONNECT queued.invalid:443 HTTP/1.1\r\nHost: queued.invalid:443\r\n\r\n")
+            .await
+            .unwrap();
+        advance(4).await;
+        assert!(
+            timeout(Duration::from_millis(100), fixture.upstream.accept())
+                .await
+                .is_err()
+        );
+
+        if open_failure {
+            std::fs::rename(saved, &path).unwrap();
+            advance(1).await;
+        } else {
+            // A second failed read must not defer the original five-second retry.
+            assert_eq!(
+                fixture.owner.run(Action::Status).await.unwrap_err(),
+                Error::InvalidGeneration
+            );
+            advance(1).await;
+            let warning = timeout(Duration::from_secs(1), warnings.recv()).await;
+            assert_eq!(
+                warning.ok().flatten(),
+                Some("Could not restart forwarding.")
+            );
+            assert!(
+                timeout(Duration::from_millis(100), fixture.upstream.accept())
+                    .await
+                    .is_err()
+            );
+            std::fs::write(&path, pointer).unwrap();
+            advance(5).await;
+        }
+
+        // Prove resumption through the forwarding socket without another owner action.
+        let (socket, _) = timeout(Duration::from_secs(1), fixture.upstream.accept())
+            .await
+            .expect("supervisor left the forwarding listener paused")
+            .unwrap();
+        let mut peer = fixture.ca.server("127.0.0.1").accept(socket).await.unwrap();
+        assert!(head(&mut peer)
+            .await
+            .starts_with("CONNECT queued.invalid:443 HTTP/1.1"));
+        fixture.owner.shutdown().await;
+        within(task).await.unwrap();
+        assert!(warnings.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn automatic_retry_after_catalog_open_failure_without_failover() {
+        timeout(Duration::from_secs(20), retry_paused_listener(true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_retry_after_catalog_reload_failure_keeps_the_first_deadline() {
+        timeout(Duration::from_secs(20), retry_paused_listener(false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_restarts_emit_a_fixed_warning_and_keep_retrying() {
+        let fixture = Fixture::new().await;
+        let occupied = TcpListener::bind(fixture.address).await.unwrap();
+        assert_eq!(
+            fixture.owner.run(Action::Boot).await.unwrap_err(),
+            Error::RecoveryFailed
+        );
+        let (mut warnings, task) = supervisor(&fixture.owner);
+        tokio::task::yield_now().await;
+        for _ in 0..2 {
+            advance(5).await;
+            let warning = timeout(Duration::from_secs(1), warnings.recv()).await;
+            assert_eq!(
+                warning.ok().flatten(),
+                Some("Could not restart forwarding.")
+            );
+        }
+        drop(occupied);
+        advance(5).await;
+        within(async {
+            while !fixture.owner.run(Action::Status).await.unwrap().running {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        fixture.owner.shutdown().await;
+        within(task).await.unwrap();
+        assert!(warnings.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn two_active_failures_and_a_rejected_candidate_emit_a_fixed_warning() {
+        let fixture = Fixture::new().await;
+        let alternate = listener().await;
+        fixture.owner.run(Action::Boot).await.unwrap();
+        fixture
+            .owner
+            .run(Action::Add(Entry {
+                name: "standby".into(),
+                uri: format!("https://test:secret@{}", alternate.local_addr().unwrap()),
+            }))
+            .await
+            .unwrap();
+        fixture.owner.run(Action::Failover(true)).await.unwrap();
+        let (mut warnings, task) = supervisor(&fixture.owner);
+        tokio::task::yield_now().await;
+        advance(60).await;
+        drop(within(fixture.upstream.accept()).await.unwrap());
+        assert!(timeout(Duration::from_millis(100), warnings.recv())
+            .await
+            .is_err());
+        advance(3).await;
+        drop(within(fixture.upstream.accept()).await.unwrap());
+        drop(within(alternate.accept()).await.unwrap());
+        let warning = timeout(Duration::from_secs(1), warnings.recv()).await;
+        assert_eq!(
+            warning.ok().flatten(),
+            Some("Automatic failover check failed.")
+        );
+        fixture.owner.shutdown().await;
+        within(task).await.unwrap();
+        assert!(warnings.recv().await.is_none());
+    }
+}

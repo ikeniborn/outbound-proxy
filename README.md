@@ -2,6 +2,11 @@
 
 Outbound Proxy gives applications on one host a single HTTP proxy address. It forwards their requests through an authenticated HTTPS proxy that you supply. Configure the upstream credentials once, then point each application at `http://127.0.0.1:18888`. When you switch upstreams, the applications keep the same settings.
 
+For remote access, the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) runs alongside the proxy on Linux Docker Engine.
+[Add a device](docs/operations.md#connect-one-wireguard-device) in the host panel and import one QR code or file in WireGuard. No application proxy setting is required.
+The selected upstream carries supported public IPv4 TCP and protected DNS. IPv6 and general UDP, including QUIC, are blocked.
+Forward only the gateway's UDP port at the router. Keep the proxy and panel private.
+
 ## Who it is for
 
 - **Developers** can send requests from a browser, CLI tool or other proxy-aware application through a chosen upstream without copying its credentials into each tool.
@@ -14,118 +19,94 @@ On the Docker host, applications use the loopback forwarding address. Other PCs 
 
 ```mermaid
 flowchart TD
+    remote["Remote device"] -->|"WireGuard over UDP"| gateway["Optional Linux gateway"]
+    gateway -->|"Private socket for TCP and DNS"| proxy
     app["Application on the Docker host"] -->|"127.0.0.1:18888"| proxy
     pc["Other PC in the allowed LAN subnet"] -->|"Host LAN IP and forwarding port"| lan["Host LAN rule"]
     lan --> proxy
     subgraph clients["Docker client access by deployment"]
         standard["Client on installer bridge"] --> bridge["outbound-proxy-clients (172.29.241.0/28)"]
-        minipc["Client on MiniPC bridge"] --> miniBridge["minipc-outbound-proxy (192.168.70.0/28)"]
+        minipc["Client on MiniPC bridge"] --> miniBridge["MiniPC client network"]
     end
     bridge -->|"172.29.241.2:18888"| proxy
-    miniBridge -->|"192.168.70.14:18888"| proxy
+    miniBridge -->|"Configured client address, port 18888"| proxy
     operator["Operator's browser on the host"] -->|"127.0.0.1:18890"| panel
     subgraph service["Outbound Proxy container"]
-        panel["Management panel"] -. enables forwarding .-> proxy["Tinyproxy"]
-        proxy -->|"Local connection"| tunnel["stunnel"]
+        panel["Management panel"] -. enables forwarding .-> proxy["Rust HTTP and CONNECT proxy"]
     end
-    tunnel -->|"TLS"| upstream["Selected HTTPS upstream proxy"]
+    proxy -->|"Verified TLS and authentication"| upstream["Selected HTTPS upstream proxy"]
     upstream --> site["Destination site"]
 ```
 
-Tinyproxy supplies the upstream credentials. stunnel verifies the upstream certificate and hostname before carrying the request over TLS.
-
-- **LAN PCs.** Select the host's LAN IPv4 address and the permitted source subnet. For example, if the host is `192.0.2.10` and the permitted subnet is `192.0.2.0/26`, a PC in that subnet uses `http://192.0.2.10:18888` at the default forwarding port. Substitute your own LAN values. [LAN setup on Linux](docs/container-install.md#lan-forwarding-on-linux-engine)
-- **Docker containers.** With the repository installer, enable the client network, attach each intended container to `outbound-proxy-clients`, then enable Docker forwarding in the panel. Clients use `http://172.29.241.2:18888` even if the published host port changes. In the MiniPC deployment shown above, the bridge gateway is `192.168.70.1` and the proxy container's URL is `http://192.168.70.14:18888`. [Docker client setup](docs/container-install.md#docker-clients-and-inventory)
+The proxy verifies the upstream certificate and hostname before sending credentials.
+If that path fails, the request fails. The proxy never connects directly to the destination or retries the request.
+Automatic failover can change the route for later requests.
 
 ## Docker quick start
 
-Install Docker Engine 28+ and Compose 2.33.1+ on Linux, or start Docker Desktop with those versions on macOS or Windows. Select a local context running Linux containers. The defaults require free ports 18888 and 18890 and an unused subnet `172.29.240.0/28`. Have the DNS hostname, username and password of your HTTPS upstream ready.
+Use a reviewed release with a successful **Publish verified image** run, or a separately verified local build.
+The [image guide](docs/image-channels.md) explains how to select a matching source revision and immutable image.
+Older releases can contain a different runtime. A moving tag such as `stable` can still point to an older release.
 
-### Get the release installer
+1. Extract the matching trusted source archive. Open a terminal in the directory containing `compose.yaml`.
+2. Select a local Docker Engine 28+ or Docker Desktop with Linux containers and Compose 2.33.1+.
+3. Reserve ports 18888 and 18890 and subnet `172.29.240.0/28`. Check [host tools and permissions](docs/container-install.md) first.
+4. Sign in to GHCR in the installing account's Docker context if the package is private.
+5. Copy the full image reference ending in `@sha256:` and 64 hexadecimal digits from the publisher summary.
 
-All three installers pull `ghcr.io/ikeniborn/outbound-proxy:stable` and record its immutable digest. The release workflow updates this tag when it publishes the GitHub release marked **Latest**.
+The image provides the Rust installer. The wrapper checks its digest against `scripts/installer.sha256` before running it.
+No language toolchain is required on the Docker host. Keep each reviewed checkout and image available for offline recovery.
+Existing native installations are outside this workflow. Leave their services and data intact.
+For a site-owned deployment, follow [MiniPC operations](docs/legacy-minipc.md) instead of the quick start.
 
-Open the [latest release](https://github.com/ikeniborn/outbound-proxy/releases/latest). Once its **Publish verified image** run has succeeded, download **Source code (zip)** from the release assets and extract it. Open a terminal in the extracted directory containing `compose.yaml`. If the package is private, sign in to GHCR in the Docker context used for installation.
-
-This quick start requires a published stable image. Before the first release, the release link returns 404 and the registry has no stable image to pull.
-
-### Linux
-
-Install Python 3.9+, curl, iproute2 and nftables. Run the installer in the administrative Docker context.
+### Linux Engine
 
 ```bash
-sudo sh scripts/docker-proxy.sh install --image ghcr.io/ikeniborn/outbound-proxy:stable
+read -r -p 'Reviewed image reference: ' IMAGE
+sudo sh scripts/docker-proxy.sh install --image "$IMAGE"
+sudo sh scripts/docker-proxy.sh status
 ```
 
-### macOS
+### macOS Desktop
 
-Install Python 3.9+ and curl. Start Docker Desktop and wait for its engine to be ready. Run these commands in Terminal as the signed-in Desktop user.
+Run as the signed-in Desktop user.
 
 ```bash
-sh scripts/docker-proxy.sh install --image ghcr.io/ikeniborn/outbound-proxy:stable
+read -r -p 'Reviewed image reference: ' IMAGE
+sh scripts/docker-proxy.sh install --image "$IMAGE"
 sh scripts/docker-proxy.sh status
 ```
 
-### Windows
+### Windows Desktop
 
-Start Docker Desktop in Linux container mode. Open Windows PowerShell 5.1 or newer in the extracted directory under the same Windows account. A fresh local-only installation uses a regular PowerShell session.
+Use Windows PowerShell 5.1 or later under the Desktop account. Local-only installation uses a regular session.
 
 ```powershell
-.\scripts\docker-proxy.ps1 install -Image ghcr.io/ikeniborn/outbound-proxy:stable
+$Image = Read-Host 'Reviewed image reference'
+.\scripts\docker-proxy.ps1 install -Image $Image
 .\scripts\docker-proxy.ps1 status
 ```
 
-### Enable forwarding and verify the connection
+### Enable forwarding
 
-On the Docker host, open the [local management panel](http://127.0.0.1:18890/). Add your HTTPS upstream, run its check, select it and enable forwarding. The container edition opens the panel without a pairing code.
+Open [the local panel](http://127.0.0.1:18890/). Add an authenticated HTTPS upstream, check it, select it and enable forwarding.
+The browser opens a local session without pairing. Disable forwarding to stop new connections while keeping the panel available.
 
-On Linux or macOS, run:
+Test from the host. A successful request prints `200 200` for CONNECT and the HTTPS response.
+Set your application's HTTP proxy to `http://127.0.0.1:18888` and preserve its bypass settings.
 
 ```bash
-curl --fail --show-error --noproxy '' --proxy http://127.0.0.1:18888 https://example.com/
+curl -q --noproxy unused.invalid --proxy http://127.0.0.1:18888 --max-time 15 -sS -o /dev/null -w '%{http_connect} %{http_code}\n' https://example.com/
 ```
-
-In Windows PowerShell, run:
 
 ```powershell
-curl.exe --fail --show-error --noproxy unused.invalid --proxy http://127.0.0.1:18888 https://example.com/
+curl.exe -q --noproxy unused.invalid --proxy http://127.0.0.1:18888 --max-time 15 -sS -o NUL -w '%{http_connect} %{http_code}\n' https://example.com/
 ```
-
-A successful request prints the example page. Set your application's HTTP proxy to `http://127.0.0.1:18888`. The panel stays available when forwarding is disabled. For access from another PC, follow the platform-specific LAN instructions. LAN forwarding has been exercised with a second machine on Linux Engine. Physical Desktop acceptance on Windows and macOS is pending.
-
-- [Container installation, LAN and Docker client access, backup and rollback](docs/container-install.md)
-- [Image channels and release selection](docs/image-channels.md)
-
-## Native installation
-
-Use system Python 3.9 or later. On Debian or Ubuntu with systemd, install the executable dependencies.
-
-```bash
-sudo apt-get install python3 tinyproxy-bin stunnel4 curl ca-certificates openssl
-```
-
-The panel uses the system OpenSSL executable to verify browser signatures. On macOS, supply the Apple system Python through Command Line Tools and install the forwarding binaries with Homebrew as your normal user. The installer preflights the required paths and privileges.
-
-```bash
-brew install tinyproxy stunnel
-```
-
-If this host already runs the legacy MiniPC proxy, follow [the staging and migration procedure](docs/operations.md#migrate-an-existing-minipc). Staging installs the new CLI alongside the running proxy. The operator switches traffic separately.
-
-For a fresh host or an installation with an accepted migration, run the installer from this repository with administrative privileges. Repeating the install preserves the catalog and active settings.
-
-```bash
-sudo sh scripts/install-outbound-proxy.sh
-```
-
-Open [the local panel](http://127.0.0.1:18890/) on the installed host and pair the browser using the code from the installation terminal. See the [browser guide](docs/operations.md#open-the-browser-panel) for unattended installations.
-
-On Linux the installed command is in `/usr/local/bin`. On macOS, open a new login shell or invoke the command by its full path in `/Library/PrivilegedHelperTools/outbound-proxy/`.
 
 ## Operator guides
 
-- [Configure forwarding, manage upstreams and migrate MiniPC](docs/operations.md)
-- [Remove the standalone services](docs/operations.md#remove-the-standalone-services)
-- [Operate the legacy MiniPC service](docs/legacy-minipc.md)
-- [Installation and verification scripts](scripts/)
-- [Proxy tests](tests/)
+- [Manage the catalog, CLI, panel and availability measurements](docs/operations.md)
+- [Install, change host access, recover an interrupted update or roll back offline](docs/container-install.md)
+- [Check Windows LAN policy](docs/windows-lan.md)
+- [Select an image, maintain installer pins or review a build](docs/image-channels.md)
+- [Review platform coverage, historical evidence and pending qualification](docs/container-acceptance.md)

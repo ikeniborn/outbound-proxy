@@ -1,64 +1,179 @@
-# Legacy MiniPC service
+# MiniPC Docker site
 
-The following procedures apply while the original MiniPC service owns the listener.
+This runbook applies only to the independently managed Docker project in `/opt/minipc-outbound-proxy`.
+The historical native transfer is recorded in [source transfer](source-transfer.md).
+Leave native installations and their backups untouched. If a native service is active, stop this procedure.
+Never run the standalone installer, CI smoke or rehearsal driver on this site.
 
-Tinyproxy accepts HTTP proxy requests. It adds the upstream credentials and forwards to stunnel on 127.0.0.1:18889. Stunnel verifies the upstream TLS chain and hostname. Use http://127.0.0.1:18888 from host services and host-network Jellyfin. Use http://192.168.70.1:18888 from Grafana and rubfx on the dedicated minipc-outbound-proxy bridge. Keep the original bypass settings in each client.
+For a deployment with a gateway or retained gateway state, follow [the two-service procedure](#operate-the-wireguard-deployment).
+Use the proxy-only replacement and recovery sections only for the historical base with no gateway.
 
-## Rotate the upstream
+## Establish the baseline
 
-Edit /etc/minipc-proxy/upstream.url as root. Keep its owner root and its mode 0600. Enter one or more distinct authenticated HTTPS URIs on one line, separated by commas. Use an explicit port for compatibility with the original MiniPC helper. The updated helper defaults to 443 when the port is omitted. Manual apply selects the first entry. Use percent-encoding for any comma within a credential. Use a protected editor and keep the URI out of command arguments and logs.
+Use the deployed owner, normal local Docker client and existing plugins.
+Require an authorized change window, a qualified AMD64 candidate and successful isolated recovery evidence.
+Hold the existing exclusive site maintenance lock for the entire operation.
+Stop if ownership, privileges, topology, policy, recovery arrangements or available peers differ from the approved installation.
 
-```bash
-sudoedit /etc/minipc-proxy/upstream.url
-sudo /usr/local/sbin/minipc-proxy-apply
-curl -q --noproxy "" --proxy http://127.0.0.1:18888 --silent --show-error --max-time 20 --output /dev/null --write-out '%{http_connect} %{http_code}\n' https://example.com/
-```
-
-Expect two 200 codes. The helper tests the proposed upstream on temporary loopback ports before switching the two systemd services. It records the new generation after the stable endpoint passes its probe. It restores the previous generation if activation fails. Correct an unapplied source edit before retrying. Keep any saved copy of the previous URI root-only.
-
-## Automatic failover
-
-Enable minipc-proxy-failover.timer after applying the list. It checks the active local path about once a minute. After two failed probes separated by three seconds, it tries the other entries in file order on temporary loopback ports. It activates the first candidate that passes both CONNECT and the target request. If all candidates fail verification, it retains the verified generation. An activation failure stops the scan and triggers rollback. A working alternate stays active until it fails or an operator manually applies the first URL.
-
-Manual apply and automatic checks share one lock. Activation restarts the local proxy pair. Existing tunnels can close during this change. Consumers keep their configured addresses and running processes.
+Start a clean Bash session. Remove inherited Compose overrides, including environment files and profiles.
+Keep status, rendered settings and membership evidence in private storage.
 
 ```bash
-systemctl list-timers minipc-proxy-failover.timer
-sudo journalctl -u minipc-proxy-failover.service -n 10
+set -eu
+umask 077
+unset OP_IMAGE HOST_PROXY_PORT HOST_PANEL_PORT COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROFILES COMPOSE_PROJECT_DIRECTORY COMPOSE_DISABLE_ENV_FILE
+site=/opt/minipc-outbound-proxy
+service=minipc-outbound-proxy-1
+cd "$site"
+previous=$(docker inspect --format '{{.Image}}' "$service")
+docker image inspect --format '{{.Id}} {{.Os}} {{.Architecture}}' "$previous"
+docker compose --project-directory "$site" config --images
+docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}} {{.State.Running}} {{range .Mounts}}{{println .Name .Destination}}{{end}}' "$service"
+docker network inspect minipc-outbound_ingress minipc-outbound-proxy --format '{{.Name}} {{.Internal}} {{range .Containers}}{{println .Name .IPv4Address}}{{end}}'
+docker exec "$service" outbound-proxy status
 ```
 
-### Change the check interval
+Check the following against the approved site record.
 
-The timer starts its next check one minute after the previous check finishes. OnUnitInactiveSec in minipc-proxy-failover.timer controls this interval. The apply helper controls the separate three-second confirmation retry.
+- Require a native Linux AMD64 host, project `minipc-outbound`, service `proxy` and the same immutable running and rendered image.
+- Confirm the external volume `minipc-outbound-catalog` at `/var/lib/outbound-proxy` and exactly one writer.
+- Check the ingress address, internal client bridge gateway, proxy address and host ports 18888 and 18890.
+- Compare the ingress unit, `ingress.nft` and effective rules, including interface, port, address, priority and translation.
+- Verify UID separation, inventory, member identities and actual catalog preferences. Never assume a fixed entry count or name.
 
-Run the following command to edit the timer drop-in.
+Check loopback management. With forwarding enabled require HTTP success and a fresh CONNECT and HTTPS response of `200 200`.
 
 ```bash
-sudo systemctl edit minipc-proxy-failover.timer
+curl -q -sS --max-time 15 --noproxy "" --proxy http://127.0.0.1:18888 -o /dev/null -w '%{http_code}\n' http://example.com/
+curl -q -sS --max-time 15 --noproxy "" --proxy http://127.0.0.1:18888 -o /dev/null -w '%{http_connect} %{http_code}\n' https://example.com/
 ```
 
-To check two minutes after each completed check, add the following settings. The empty assignment clears the original schedule entry.
+Repeat through the configured addresses from the permitted LAN peer and attached clients.
+Verify denial from an excluded routed peer and denial of direct ingress and remote management while the endpoints are live.
+If baseline probes fail, defer the change.
 
-```ini
-[Timer]
-OnUnitInactiveSec=
-OnUnitInactiveSec=2min
-```
+## Operate the WireGuard deployment
 
-Restart the timer and verify the next run.
+The site uses the existing `minipc-outbound` project. Run ordinary Compose from the site directory as the deployment owner.
+Keep the original `compose.yaml` and `.env` as the proxy-only rollback base.
+The root-owned `compose.override.yaml` (0600) pins the same local ID for both services and the proxy's `OP_IMAGE`.
+An explicit base file alone omits the override. Never use it to update the running pair.
+Use the [release record](container-acceptance.md#wireguard-release-on-2026-12-17) to identify the tested build. Get recovery paths and site addresses from the private deployment record.
 
 ```bash
-sudo systemctl restart minipc-proxy-failover.timer
-systemctl list-timers minipc-proxy-failover.timer
+cd /opt/minipc-outbound-proxy
+sudo -n -H /usr/bin/docker compose config --quiet
+sudo -n -H /usr/bin/docker compose config --images
+sudo -n -H /usr/bin/docker compose ps --services --status running
+sudo -n -H /usr/bin/docker port minipc-outbound-gateway-1 51821/udp
 ```
 
-## Check access and service recovery
+Check for two identical image IDs, services `proxy` and `gateway` and one UDP publication on port 51821 at the approved LAN address.
+Check the isolated transport subnet against the private deployment record. The tunnel uses `10.83.0.0/24`. Leave the existing VPN on UDP 51820 untouched.
+For external access the router must forward **UDP 51821** from the verified public IPv4 address to the MiniPC LAN address on the same port.
+Do not forward TCP 18888 or 18890. Router changes require separate authorization.
+Follow [device enrollment](operations.md#connect-one-wireguard-device) and use the unchanged profile on a separate internet connection to test WAN access.
+A LAN test may change only the endpoint in a disposable copy to the MiniPC LAN address on UDP 51821.
+
+### Upgrade both services
+
+1. Rehearse the exact pair and rollback in an isolated site. Obtain approval for the maintenance window and temporary firewall controls.
+2. Lock the site directory, `compose.yaml` and `.env` exclusively. Verify the [baseline](#establish-the-baseline) and both running IDs. Stop on any unknown override or pending operation.
+3. Check public IPv4 ownership, UDP availability and overlap. Include local routes and public host addresses in both services' exclusions. Update client endpoints if the public address or port changes.
+4. Save the verified prior override, base files, metadata, previous images and recovery instructions in a new root-only directory. Make the pending record durable.
+5. Apply the rehearsed temporary nftables hold before stopping any writer. Cover the proxy's IP and bridge paths and the gateway UDP publication. Protect startup before Docker with the temporary ingress unit drop-in. Verify live denial from the permitted LAN peer and attached clients.
+6. Stop both owned writers. Verify no remaining writers for either volume. With the reviewed tool and verified local ID, create independent backups in a new private directory outside the checkout.
 
 ```bash
-systemctl is-active minipc-proxy-network minipc-proxy-stunnel minipc-proxy-tinyproxy
-sudo nft list table inet minipc_proxy
-sudo docker network inspect minipc-outbound-proxy --format '{{range .Containers}}{{.Name}} {{end}}'
-sudo ss -H -ltn '( sport = :18888 or sport = :18889 )'
+read -r -p 'Verified local image ID: ' candidate
+read -r -p 'Absolute path to reviewed xtask: ' tool
+read -r -p 'Private snapshot directory: ' snapshots
+sudo -n env OP_UTILITY_IMAGE="${candidate:?}" "${tool:?}" snapshot minipc-outbound-catalog "${snapshots:?}"
+sudo -n env OP_UTILITY_IMAGE="${candidate:?}" "${tool:?}" snapshot-gateway minipc-outbound-gateway "${snapshots:?}"
 ```
 
-Expect Grafana and rubfx as the bridge members. Expect 18888 on loopback and the bridge gateway, and 18889 on loopback. A peer on the LAN or another Docker bridge must fail to connect to the local proxy. See the host outbound proxy inventory runbook in iwiki for migration evidence and protected backup locations.
+7. Verify both private archives (0600), their digests, the catalog generation and expected server identity. Retain the current volumes. Provision a key only on the first installation into verified new empty storage.
+8. Render the proposed override with the original base. Verify the image IDs, gateway public identity, address exclusions, networks, mounts and single UDP publication. Install the owned override atomically.
+9. Start both services under the hold without pulling an image. Confirm the ordinary merged configuration and running IDs again.
+
+```bash
+sudo -n -H /usr/bin/docker compose config --quiet
+sudo -n -H /usr/bin/docker compose up -d --no-deps --pull never proxy gateway
+```
+
+10. Check the local panel, current catalog, inventory and real client traffic. A new gateway must reject handshakes until enabled through the panel. Remove temporary devices and verify revocation.
+11. Withdraw the temporary hold. Repeat the host, permitted LAN and Docker probes, management denials and both VPN checks. Remove only the verified maintenance drop-in and reload systemd. Verify normal boot policy before clearing pending state.
+
+### Recover the site pair
+
+On failure or interruption, acquire the same locks and restore maintenance isolation first.
+Check the private pending record, saved file hashes and exact container ownership. Stop and remove only the owned gateway publisher.
+Check UDP 51821 is free before returning to proxy-only operation.
+Withdraw only the matching override for a return to the original base. For a previous gateway release restore the verified prior override instead.
+Require the previous local IDs in the merged settings. Start only the expected services with pulls disabled.
+Keep the current catalog and gateway volume. Restoring an old peer snapshot can reauthorize revoked keys.
+Check the saved public identity and current revocations before restoring a gateway. Keep it closed on mismatch.
+Recheck local access, policy and permitted peers in the same order as during upgrade. If a probe fails, restore the hold and keep the pending record.
+
+## Replace only the proxy
+
+1. Transfer the [verified AMD64 platform](image-channels.md#review-an-offline-image) with a unique staging reference. Verify the approved configuration digest, revision and local ID. Keep the previous image locally.
+2. In private storage, save the previous ID, original `.env` bytes and metadata, baseline and durable pending record. Prepare restoration before stopping writers.
+3. Apply the rehearsed, temporary deny for both IP and bridge forwarding paths. Cover LAN, ingress, the gateway and the client address. Preserve the existing site rules.
+4. Verify the exact effective deny and restoration before Docker startup after interruption. Check denial from a previously permitted peer and client while the proxy is still live.
+5. Stop only the proxy. Require `false` and an empty running-writer list before continuing.
+
+```bash
+docker compose --project-directory "$site" stop proxy
+docker inspect --format '{{.State.Running}}' "$service"
+docker ps --filter volume=minipc-outbound-catalog --format '{{.ID}}'
+```
+
+Use the prebuilt [reviewed snapshot tool](image-channels.md#build-and-check-the-image) on this host.
+Use an absolute, operator-owned 0700 directory outside the checkout. Retain the previous verified backup separately.
+Supply the candidate's **full local ID**. Check the archive's private permissions, SHA-256 and generation before replacement.
+The tool rejects unresolved transactions and compares member digests with the stopped source.
+
+```bash
+read -r -p 'Verified local candidate ID: ' candidate
+read -r -p 'Absolute path to the reviewed xtask binary: ' tool
+read -r -p 'Private backup directory: ' backup_directory
+OP_UTILITY_IMAGE="${candidate:?}" "${tool:?}" snapshot minipc-outbound-catalog "${backup_directory:?}"
+```
+
+If any check fails, follow recovery below. If interrupted, recheck the lock, pending record, deny, ownership and backup integrity before resuming.
+Atomically replace only the single existing `OP_IMAGE` value in `.env` with the verified local ID.
+Preserve ownership, permissions and all other bytes. Leave Compose, ingress files and deployment scripts unchanged.
+
+```bash
+docker compose --project-directory "$site" config --quiet
+test "$(docker compose --project-directory "$site" config --images)" = "$candidate"
+docker compose --project-directory "$site" up -d --no-deps --pull never proxy
+test "$(docker inspect --format '{{.Image}} {{.State.Running}}' "$service")" = "$candidate true"
+docker exec "$service" outbound-proxy status
+```
+
+Confirm completed recovery, unchanged mounts, addresses, privileges, protected management and local forwarding.
+Compare ordered catalog entries and credentials privately. Accept selection changes only with verified automatic failover evidence.
+Compare inventory with actual membership. Exercise row and bulk checks without changing the route.
+Only after local success, withdraw the temporary deny and verify the original site policy.
+Repeat the baseline probes on live endpoints. Clear the pending record only after success.
+No router change or production reboot is part of this procedure.
+
+## Recover after failure
+
+Restore and verify the temporary deny immediately. Atomically restore the original settings and metadata.
+Keep the latest live catalog. If the snapshot failed, restart the original service under the same protections.
+After restoring the settings, require the cached previous image.
+
+```bash
+test "$(docker compose --project-directory "$site" config --images)" = "${previous:?}"
+docker compose --project-directory "$site" up -d --no-deps --pull never proxy
+test "$(docker inspect --format '{{.Image}} {{.State.Running}}' "$service")" = "$previous true"
+docker exec "$service" outbound-proxy status
+```
+
+Repeat local verification before restoring access, then repeat all peer checks.
+If only upstream access fails, keep management isolated locally and leave external access blocked.
+If management isolation fails, stop the proxy. Preserve the pending record on incomplete recovery.
+A live rollback leaves the release undelivered. Never roll back a successful live deployment for test coverage.

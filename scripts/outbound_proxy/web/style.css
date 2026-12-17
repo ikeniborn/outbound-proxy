@@ -64,3 +64,70 @@ dialog { width: min(28rem, 94vw); color: inherit; padding: 1.5rem; }
 dialog::backdrop { background: rgb(17 36 49 / 52%); }
 dialog h2 { margin-bottom: 1rem; }
 .dialog-actions { justify-content: flex-end; margin-top: 1rem; }
+#wireguard h3 { font-size: 1rem; margin: 0; }
+#wireguard .summary, #wg-notice, #wg-error { margin-top: 1rem; }
+#wireguard .summary { grid-template-columns: 1fr 1fr 2.4fr; }
+.wg-check { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .8rem; }
+#wg-scope { text-wrap: balance; }
+#wg-result { flex: 1 1 14rem; white-space: pre-line; font-variant-numeric: tabular-nums; }
+#wg-result.passed { color: var(--accent); }
+#wireguard p:last-child, #wg-notice { margin-bottom: 0; }
+#wg-toggle { display: inline-flex; gap: .55rem; align-items: center; border: 0; padding: .5rem; }
+#wg-toggle::after { content: ""; width: 2.3rem; height: 1.35rem; border-radius: 2rem;
+  background: radial-gradient(circle at .68rem, white .45rem, transparent .51rem), #647780; }
+#wg-toggle[aria-checked="true"]::after { background: radial-gradient(circle at 1.62rem, white .45rem, transparent .51rem), var(--accent); }
+#wg-toggle[aria-checked="true"], #wg-forwarding.ready, #wg-devices .recent { color: var(--accent); }
+#wg-empty, #wg-help { display: block; margin-top: .75rem; color: var(--muted); }
+#wg-devices td { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#wg-devices td:first-child { min-width: 7rem; font-weight: 600; }
+#wg-devices small { display: block; font-weight: normal; }
+.wg-traffic { width: clamp(15rem, 26vw, 18rem); }
+.wg-rx, .wg-tx {
+  display: grid; align-items: center; grid-template-columns: 2rem 6.6rem minmax(4rem, 1fr);
+  gap: .05rem .5rem; color: var(--accent); line-height: 1.3;
+}
+.wg-tx { color: #355aab; margin-top: .55rem; }
+.wg-traffic span { grid-row: 1 / 3; font-size: .75rem; font-weight: 700; }
+.wg-traffic strong { grid-column: 2; font-size: .87rem; }
+.wg-traffic small { grid-column: 2; font-size: .76rem; }
+.wg-traffic svg {
+  grid-column: 3; grid-row: 1 / 3; width: 100%; height: 2rem;
+  background: repeating-linear-gradient(to left, #e1e9eb 0 1px, transparent 1px 20%);
+  border-bottom: 1px solid #dce4e5;
+}
+.wg-traffic path:first-of-type { fill: currentColor; fill-opacity: .14; }
+.wg-traffic path + path {
+  fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.wg-traffic path:last-of-type { stroke-width: 4; }
+#wg-devices button { padding: .4rem .55rem; }
+#wg-devices button[data-action="delete"] { color: #a33324; }
+#wg-submit.danger { background: #a33324; border-color: #a33324; }
+#wg-dialog { overflow-wrap: anywhere; padding: clamp(1rem, 3vw, 1.5rem); }
+#wg-description { color: var(--muted); }
+#wg-input { margin-top: 1rem; }
+#wg-qr { display: block; width: min(100%, 21rem); height: auto; margin: .4rem auto; image-rendering: pixelated; }
+#wg-download { background: var(--accent); color: white; font-size: .88rem; font-weight: 600;
+  padding: .5rem .85rem; border-radius: .45rem; text-decoration: none; }
+#wg-download:hover { background: #0d5141; }
+#wg-download:focus-visible { outline: 3px solid #386e99; outline-offset: 2px; }
+@media (max-width: 58rem) {
+  #wireguard .summary { grid-template-columns: 1fr 1fr; }
+  #wireguard .summary > div:last-child { grid-column: 1 / -1; }
+  #wg-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #wg-devices, #wg-table table { display: block; }
+  #wg-devices tr { display: grid; gap: .4rem; border-block: 1px solid #dce4e5; padding: .75rem 0; }
+  #wg-devices tr + tr { border-top: 0; }
+  #wg-devices td { padding: 0; border: 0; }
+  #wg-devices td:first-child { display: flex; justify-content: space-between; gap: .5rem; align-items: baseline; }
+  #wg-devices td[data-label] { display: grid; grid-template-columns: minmax(5rem, 38%) 1fr; gap: 0 .45rem; }
+  #wg-devices td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: .83rem; grid-row: span 2; }
+  #wg-devices .wg-traffic[data-label] { display: block; width: auto; }
+  #wg-devices .wg-traffic::before { display: block; margin-bottom: .35rem; }
+  #wg-devices td:last-child { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .25rem; }
+  #wg-devices button { min-height: 2.6rem; margin: 0; }
+}
+@media (max-width: 34rem) {
+  #wireguard .summary { grid-template-columns: 1fr; }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "gateway"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+publish.workspace = true
+
+[dependencies]
+gateway-api = { version = "=0.1.0", path = "../gateway-api" }
+gotatun = { version = "=0.11.0", default-features = false, features = ["device", "aws-lc-rs"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+# Disable GotaTun diagnostics, including UAPI request and packet traces.
+tracing = { version = "0.1", default-features = false, features = ["max_level_off"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+base64 = "0.23"
+getrandom.workspace = true
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1.54.2", features = ["test-util"] }

@@ -1,0 +1,1038 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use serde_json::json;
+use std::{
+    fs::Permissions,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+};
+use xtask::browser::{enrollment_matches, verify_enrollment, Browser};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[test]
+fn embeds_the_reviewed_qr_encoder_and_license() {
+    for (bytes, expected) in [
+        (
+            include_bytes!("../../../scripts/outbound_proxy/web/qrcodegen.js").as_slice(),
+            "06a9e58c9d67bf5526eae5af7b60b72be015268240b1e4d380fb5a78ca2417ba",
+        ),
+        (
+            include_bytes!("../../../docs/security/qr-encoder-license.txt").as_slice(),
+            "110454636597685437f32965dc4a574ffde0f86534e6387a6fa1801d6b157b63",
+        ),
+    ] {
+        assert_eq!(xtask::oci::sha256(bytes), expected);
+    }
+}
+
+#[test]
+fn rejects_mismatched_qr_and_injected_directives() {
+    let server = format!("{}Q=", "B".repeat(42));
+    let status = json!({"server_public":server,"dns":"10.83.0.1","endpoint":"192.0.2.1:51821"});
+    let row = json!({"ipv4":"10.83.0.2","ipv6":"fd00::2"});
+    let file = format!("[Interface]\nPrivateKey = {}Y=\nAddress = 10.83.0.2/32, fd00::2/128\nDNS = 10.83.0.1\n\n[Peer]\nPublicKey = {server}\nEndpoint = 192.0.2.1:51821\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n", "x".repeat(42));
+    let bytes = file.as_bytes();
+    assert!(enrollment_matches(bytes, bytes, &status, &row));
+    assert!(!enrollment_matches(bytes, &bytes[1..], &status, &row));
+    for wrong in [
+        file.replace("::/0", "::/1"),
+        file.replace("::2", "::3"),
+        file.replace("= 25", "= 25\nPostUp = extra"),
+    ] {
+        assert!(!enrollment_matches(
+            wrong.as_bytes(),
+            wrong.as_bytes(),
+            &status,
+            &row
+        ));
+    }
+}
+
+// Serve a single synthetic page. No browser request reaches a real panel.
+fn fixture() -> Result<Browser> {
+    let driver = PathBuf::from(std::env::var("OP_CHROMEDRIVER")?);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let SocketAddr::V4(address) = listener.local_addr()? else {
+        unreachable!()
+    };
+    let mut html = include_str!("../../../scripts/outbound_proxy/web/index.html")
+        .replace("<body>", "<body data-local-session=\"true\">")
+        .replace(
+            "<link rel=\"stylesheet\" href=\"/style.css\">",
+            &format!(
+                "<style>{}</style>",
+                include_str!("../../../scripts/outbound_proxy/web/style.css")
+            ),
+        );
+    let mut scripts = format!("<script>{FIXTURE}</script>");
+    for (name, script) in [
+        (
+            "qrcodegen",
+            include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js"),
+        ),
+        (
+            "app",
+            include_str!("../../../scripts/outbound_proxy/web/app.js"),
+        ),
+        (
+            "wireguard",
+            include_str!("../../../scripts/outbound_proxy/web/wireguard.js"),
+        ),
+    ] {
+        html = html.replace(&format!("<script src=\"/{name}.js\" defer></script>"), "");
+        scripts.push_str(&format!("<script>{script}</script>"));
+    }
+    let body = html.replace("</body>", &(scripts + "</body>"));
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let _ = stream.read(&mut [0; 4096])?;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    });
+    let browser = Browser::fixture(&driver, address)?;
+    server.join().unwrap()?;
+    Ok(browser)
+}
+
+const FIXTURE: &str = r#"
+const qa = {
+  status: {revision: 4, enabled: false, dns: "10.83.0.1", endpoint: "192.0.2.1:51821",
+    server_public: btoa("s".repeat(32)), devices: [
+      {id: 1, name: "<img src=x onerror=alert()>", enabled: false, ipv4: "10.83.0.2", ipv6: "fd00::2", handshake_age_secs: null, rx_bytes: 0, tx_bytes: 0},
+      {id: 2, name: "Old", enabled: true, ipv4: "10.83.0.3", ipv6: "fd00::3", handshake_age_secs: 181, rx_bytes: 15, tx_bytes: 27},
+      {id: 3, name: "Tablet", enabled: true, ipv4: "10.83.0.4", ipv6: "fd00::4", handshake_age_secs: 179, rx_bytes: 145, tx_bytes: 827}
+    ]}, installed: true, available: true, forwarding: false, route_id: null, selected: "first", session_remaining_secs: 90
+};
+const posts = [], requests = [], revoke = URL.revokeObjectURL.bind(URL), revoked = [];
+URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
+const originalExport = crypto.subtle.exportKey.bind(crypto.subtle);
+let generated, blob;
+crypto.subtle.exportKey = async (...args) => {
+  const result = await originalExport(...args);
+  if (result.d) generated = result.d.replace(/-/g,"+").replace(/_/g,"/") + "=";
+  return result;
+};
+const makeUrl = URL.createObjectURL.bind(URL);
+URL.createObjectURL = object => { blob = object; return makeUrl(object); };
+for (const name of ["debug","info","log","error","warn"]) console[name] = (...args) => requests.push(JSON.stringify(args));
+let errorCode = 0, block = false, release, failGet = 0, reads = 0, lostReply = false;
+let stage = "passed", holdReads = false, upstreams = [], docker = false;
+const checks = [], pendingReads = [];
+const panelState = () => Response.json({upstreams, selected:qa.selected, enabled:qa.forwarding,
+  running:qa.forwarding, docker, docker_supported:true});
+window.fetch = async (path, opts) => {
+  requests.push(JSON.stringify([path, opts]));
+  if (path === "/api/session") return Response.json({csrf:"session"});
+  if (path === "/api/state") return panelState();
+  if (path === "/api/health") return Response.json({rows:[]});
+  if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
+  if (path === "/api/action" && opts.method === "POST") {
+    const change = JSON.parse(opts.body);
+    if (change.action === "docker") docker = change.value;
+    else if (change.action !== "update") throw new Error();
+    return panelState();
+  }
+  if (path === "/api/wireguard/check" && opts.method === "POST") {
+    checks.push(JSON.parse(opts.body));
+    const result = {route_id:qa.route_id, revision:qa.status.revision, upstream:qa.selected, elapsed_ms:320, result:stage};
+    if (stage === "passed") result.exit_ip = "11.22.33.44";
+    const reply = errorCode ? Response.json({error:"untrusted"}, {status:errorCode}) : Response.json(result);
+    if (block) await new Promise(resolve => release = resolve);
+    return reply;
+  }
+  if (path !== "/api/wireguard") throw new Error();
+  if (opts.method === "GET") {
+    reads++;
+    if (failGet) return Response.json({}, {status:failGet});
+    const reply = Response.json(qa);
+    if (holdReads) await new Promise(resolve => pendingReads.push(resolve));
+    return reply;
+  }
+  const {revision, action} = JSON.parse(opts.body);
+  posts.push(action);
+  if (block) await new Promise(resolve => release = resolve);
+  if (errorCode) return Response.json({}, {status:errorCode});
+  if (revision !== qa.status.revision) return Response.json({}, {status:409});
+  qa.status.revision++;
+  const rows = qa.status.devices;
+  let id = action.id, item = rows.find(row=>row.id === id);
+  if (action.kind === "gateway") qa.status.enabled = action.enabled;
+  if (action.kind === "enable") item.enabled = action.enabled;
+  if (action.kind === "delete") rows.splice(rows.indexOf(item), 1);
+  if (action.kind === "add") {
+    id = qa.status.revision;
+    rows.push({id, name: action.name, enabled:true, ipv4:"10.83.0.5", ipv6:"fd00::5", handshake_age_secs:null, rx_bytes:0, tx_bytes:0});
+  }
+  if (action.kind === "rekey") Object.assign(item, {ipv4:"10.83.0.6", ipv6:"fd00::6"});
+  if (lostReply) return Response.json({}, {status:503});
+  return Response.json({...qa, id});
+};
+const $ = selector => document.querySelector(selector);
+const shown = selector => Boolean($(selector)?.getClientRects().length);
+const click = selector => $(selector).click();
+const observation = () => $('#wg-result').textContent;
+const passed = () => observation().includes('11.22.33.44');
+const recoveryVisible = () => shown('#wg-notice') && $('#wg-notice').innerText.includes('Replace the key');
+const addDevice = () => { click('#wg-add'); $('#wg-name').value = 'Test'; click('#wg-submit'); };
+const cleared = () => !$('#wg-dialog').open && !$('#wg-qr').width && !$('#wg-download').hasAttribute('href') && !$('#wg-name').value;
+const clean = async () => ![document.documentElement.outerHTML, ...requests].some(s=>s.includes(generated)
+  || s.includes(generated.replace(/\+/g,"-").replace(/\//g,"_").replace("=","")))
+  && !(localStorage.length || sessionStorage.length || (await indexedDB.databases()).length);
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(test) {
+  for (let i=0; i<120; i++) {
+    if (test()) return true;
+    await pause(20);
+  }
+  return false;
+}
+async function invalidatedBeforeStatus(lateCheck, count) {
+  if (!await until(()=>pendingReads.length === 1 && !$('#panel').disabled)) return false;
+  if (lateCheck) { lateCheck(); await pause(20); }
+  click('#wg-check');
+  if (passed() || /checking/i.test(observation()) || !$('#wg-check').disabled || checks.length !== count) return false;
+  pendingReads.shift()();
+  return await until(()=>!$('#wg-check').disabled) && !passed() && checks.length === count;
+}
+"#;
+
+fn check(browser: &Browser, label: &str, script: &str) -> Result {
+    let script = format!("return (async()=>{{ {script} }})().catch(()=>false)");
+    assert!(browser.execute(&script, json!([]))? == true, "{label}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_is_manual_and_bound_to_the_current_route() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Show a disabled check while WireGuard is off and keep the only upstream field in Forwarding",
+        r#"
+        return shown('#wg-check') && $('#wg-check').disabled && /off/i.test(observation())
+          && $('#selected').textContent === 'first' && !$('#wg-route')
+          && document.body.innerText.match(/Selected upstream/g)?.length === 1
+          && $('#wg-result').getAttribute('aria-live') === 'polite'
+          && /server.*Cloudflare.*device/i.test($('#wireguard').innerText);
+    "#,
+    )?;
+    check(
+        &browser,
+        "Require forwarding, refresh without checking and allow focus on the ready button",
+        r#"
+        qa.status.enabled = true;
+        await wireguard.refresh();
+        if (!$('#wg-check').disabled || !/forwarding/i.test(observation())) return false;
+        qa.forwarding = true; qa.route_id = '7';
+        await wireguard.refresh();
+        document.dispatchEvent(new Event('visibilitychange'));
+        await wireguard.refresh();
+        $('#wg-toggle').focus();
+        return !$('#wg-check').disabled && /ready/i.test($('#wg-forwarding').textContent)
+          && /not checked/i.test(observation()) && !requests.some(s => s.includes('/api/wireguard/check'));
+    "#,
+    )?;
+    browser.cdp(
+        "Input.dispatchKeyEvent",
+        json!({"type":"keyDown","key":"Tab","code":"Tab","windowsVirtualKeyCode":9}),
+    )?;
+    check(
+        &browser,
+        "Start only one authenticated check and keep device actions available while it runs",
+        r#"
+        if (document.activeElement !== $('#wg-check') || !$('#wg-check').matches(':focus-visible')) return false;
+        block = true;
+        click('#wg-check'); click('#wg-check');
+        await wireguard.refresh();
+        if (!$('#wg-check').disabled || !/checking/i.test(observation()) || $('#wg-toggle').disabled
+          || checks.length !== 1 || checks[0].revision !== 4 || checks[0].route_id !== '7'
+          || Object.keys(checks[0]).length !== 2) return false;
+        click('#wg-add');
+        if (!$('#wg-dialog').open) return false;
+        click('#wg-close');
+        block = false; release();
+        if (!await until(passed)) return false;
+        const last = observation();
+        await wireguard.refresh();
+        return observation() === last && /last check/i.test(last) && /\d+:\d\d/.test(last)
+          && last.includes('first') && last.includes('320 ms') && !$('#wg-check').disabled && checks.length === 1;
+    "#,
+    )?;
+    for width in [360, 390, 1280] {
+        browser.cdp(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":720,"deviceScaleFactor":1,"mobile":false}),
+        )?;
+        check(
+            &browser,
+            "The complete observation and check button must fit the viewport",
+            r#"
+            return shown('#wg-result') && shown('#wg-check') && document.documentElement.scrollWidth <= innerWidth
+              && $('#wg-result').scrollWidth <= $('#wg-result').clientWidth;
+        "#,
+        )?;
+    }
+    check(
+        &browser,
+        "A new check clears the IP and a same-name route change discards a late reply",
+        r#"
+        block = true; click('#wg-check');
+        if (passed()) return false;
+        qa.route_id = '8'; await wireguard.refresh();
+        if (passed() || $('#wg-check').disabled || !/not checked/i.test(observation())) return false;
+        block = false; release(); await pause(20);
+        return !passed() && /not checked/i.test(observation());
+    "#,
+    )?;
+    check(
+        &browser,
+        "An obsolete error cannot interrupt a new check after a revision change",
+        r#"
+        block = true; errorCode = 504; click('#wg-check');
+        const old = release;
+        qa.status.revision++; await wireguard.refresh();
+        errorCode = 0; click('#wg-check');
+        old(); await pause(20);
+        if (!$('#wg-check').disabled || !/checking/i.test(observation())) return false;
+        block = false; release();
+        if (!await until(passed)) return false;
+        qa.status.revision++; await wireguard.refresh();
+        return !passed();
+    "#,
+    )?;
+    check(
+        &browser,
+        "Stage and HTTP errors must be distinct, discard success and never repeat the check",
+        r#"
+        for (const [failure, expected] of [['dns',/DNS/], ['https',/HTTPS/], ['exit_ip',/exit IP/i],
+            [409,/changed/i], [429,/running|busy/i], [503,/unavailable/i], [504,/timed out/i]]) {
+          stage = 'passed'; errorCode = 0; click('#wg-check');
+          if (!await until(passed)) return false;
+          if (typeof failure === 'number') errorCode = failure;
+          else stage = failure;
+          const before = reads, count = checks.length;
+          click('#wg-check');
+          if (!await until(()=>!$('#wg-check').disabled) || !expected.test(observation()) || passed()
+            || checks.length !== count + 1 || (failure === 409 && reads <= before)
+            || document.body.innerText.includes('untrusted')) return false;
+        }
+        errorCode = 0;
+        return true;
+    "#,
+    )?;
+    check(
+        &browser,
+        "Failed reads, lost forwarding and page restoration invalidate even matching results",
+        r#"
+        click('#wg-check');
+        if (!await until(passed)) return false;
+        failGet = 503; await wireguard.refresh();
+        if (passed() || !$('#wg-check').disabled || shown('#wg-check')) return false;
+        failGet = 0; await wireguard.refresh();
+        click('#wg-check');
+        if (!await until(passed)) return false;
+        qa.forwarding = false; qa.route_id = null; await wireguard.refresh();
+        if (passed() || !$('#wg-check').disabled) return false;
+        qa.forwarding = true; qa.route_id = '9'; await wireguard.refresh();
+        block = true; click('#wg-check');
+        const n = checks.length;
+        window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}));
+        window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}));
+        if (!await until(()=>shown('#wg-check') && !$('#wg-check').disabled)) return false;
+        block = false; release(); await pause(20);
+        return !passed() && checks.length === n;
+    "#,
+    )?;
+    check(
+        &browser,
+        "Reject mismatched replies before the card sees the new route or revision",
+        r#"
+        for (const change of [()=>qa.route_id='10', ()=>qa.status.revision++]) {
+          change();
+          click('#wg-check');
+          if (!await until(()=>!$('#wg-check').disabled) || passed()) return false;
+        }
+        return true;
+    "#,
+    )?;
+    check(
+        &browser,
+        "Explain a conflict even when the immediate refresh finds a new route",
+        r#"
+        errorCode = 409; qa.route_id = '11'; click('#wg-check');
+        if (!await until(()=>!$('#wg-check').disabled)) return false;
+        errorCode = 0;
+        return /changed/i.test(observation()) && /not checked/i.test(observation()) && !passed();
+    "#,
+    )?;
+    check(
+        &browser,
+        "Session expiry clears a completed check without a poll",
+        r#"
+        qa.session_remaining_secs = 1; await wireguard.refresh();
+        click('#wg-check');
+        if (!await until(passed) || !await until(()=>!shown('#wg-check')) || passed()) return false;
+        qa.session_remaining_secs = 90; await wireguard.refresh();
+        return !passed() && !$('#wg-check').disabled;
+    "#,
+    )?;
+    check(
+        &browser,
+        "Session loss must clear the result, with no external fetch, address logging or persistent storage",
+        r#"
+        click('#wg-check');
+        if (!await until(passed)) return false;
+        errorCode = 403; click('#wg-check');
+        return await until(()=>!shown('#panel')) && !passed() && !csrf
+          && requests.every(line=>line.startsWith('["/api/') && !line.includes('11.22.33.44'))
+          && !localStorage.length && !sessionStorage.length && !(await indexedDB.databases()).length;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_tracks_external_selection() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "A new WireGuard selection must update Forwarding and row actions without another read or check",
+        r#"
+        upstreams = ['first','second'].map(name=>({name, host:'localhost', port:8080}));
+        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
+        await refresh();
+        if (!await until(()=>!$('#wg-check').disabled)) return false;
+        const before = requests.length;
+        holdReads = true;
+        const old = wireguard.refresh();
+        qa.selected = 'second'; qa.route_id = '8';
+        holdReads = false; await wireguard.refresh();
+        pendingReads.shift()(); await old;
+        if (requests.length !== before + 2 || checks.length) return false;
+        click('#wg-check');
+        return await until(passed) && observation().includes('second') && $('#selected').textContent === 'second'
+          && checks.length === 1 && checks[0].route_id === '8'
+          && ['Select','Remove'].every(action=>shown('[aria-label="'+action+' first"]')
+            && !shown('[aria-label="'+action+' second"]'));
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_rejects_late_success_on_panel_change() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "An unchanged panel refresh must preserve the result while WireGuard status is pending",
+        r#"
+        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
+        await refresh();
+        if (!await until(()=>!$('#wg-check').disabled)) return false;
+        click('#wg-check');
+        if (!await until(passed)) return false;
+        holdReads = true; await refresh();
+        return passed() && !$('#wg-check').disabled && pendingReads.length === 1;
+    "#,
+    )?;
+    check(
+        &browser,
+        "A selection change must reject a late success before the new WireGuard status arrives",
+        r#"
+        block = true; click('#wg-check');
+        qa.selected = 'second'; qa.route_id = '8';
+        await refresh();
+        pendingReads.shift()(); await pause(20);
+        block = false; release(); await pause(20);
+        click('#wg-check');
+        if ($('#selected').textContent !== 'second' || passed() || !$('#wg-check').disabled
+          || checks.length !== 2 || $('#wg-add').disabled) return false;
+        pendingReads.shift()();
+        if (!await until(()=>!$('#wg-check').disabled)) return false;
+        click('#wg-check');
+        return await until(passed) && checks[2].route_id === '8' && observation().includes('second');
+    "#,
+    )?;
+    check(
+        &browser,
+        "Stopped forwarding clears a completed observation immediately and blocks a delayed success",
+        r#"
+        qa.forwarding = false; qa.route_id = null;
+        await refresh();
+        if (passed() || !$('#wg-check').disabled) return false;
+        qa.forwarding = true; qa.route_id = '9';
+        await refresh();
+        pendingReads.pop()();
+        if (!await until(()=>!$('#wg-check').disabled)) return false;
+        block = true; click('#wg-check');
+        pendingReads.shift()(); await pause(20);
+        if (!/checking/i.test(observation())) return false;
+        qa.forwarding = false; qa.route_id = null;
+        await refresh();
+        block = false; release(); await pause(20);
+        if (passed() || !$('#wg-check').disabled || $('#running').textContent !== 'Stopped') return false;
+        pendingReads.shift()();
+        return await until(()=>/unavailable/i.test($('#wg-forwarding').textContent))
+          && !passed() && $('#wg-check').disabled && checks.length === 4;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_invalidates_same_name_route_changes() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "An inactive edit and a blank active edit preserve the current check",
+        r#"
+        upstreams = ['first','second'].map(name=>({name, host:'proxy.test', port:8080}));
+        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
+        await refresh();
+        if (!await until(()=>!$('#wg-check').disabled)) return false;
+        click('#wg-check');
+        if (!await until(passed)) return false;
+        holdReads = true;
+        for (const edit of [{name:'second', uri:'https://test:other@proxy.test:8080'}, {name:'first'}]) {
+          await mutate({action:'update', ...edit});
+          if (!passed() || $('#wg-check').disabled || pendingReads.length !== 1) return false;
+          pendingReads.shift()(); await pause(20);
+        }
+        return passed() && checks.length === 1;
+    "#,
+    )?;
+    check(
+        &browser,
+        "A different host under the same name must clear the old exit IP before the status read completes",
+        r#"
+        upstreams[0].host = 'next.test'; qa.route_id = '8';
+        await refresh();
+        return $('#upstreams').innerText.includes('next.test:8080') && await invalidatedBeforeStatus(null, 1);
+    "#,
+    )?;
+    check(
+        &browser,
+        "A new port, a nonempty active URI or changed Docker forwarding must reject late successes",
+        r#"
+        for (const replace of [
+          () => { upstreams[0].port = 8443; return refresh(); },
+          () => mutate({action:'update', name:'first', uri:'https://test:other@next.test:8443'}),
+          () => click('#docker')
+        ]) {
+          const count = checks.length + 1;
+          block = true; click('#wg-check'); block = false;
+          if (checks.at(-1).route_id !== qa.route_id) return false;
+          qa.route_id = String(Number(qa.route_id) + 1);
+          await replace();
+          if (!await invalidatedBeforeStatus(release, count) || $('#wg-add').disabled) return false;
+        }
+        return $('#docker').checked;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_invalidates_on_device_change_before_status() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "A revision conflict must clear a completed check while the updated device list is pending",
+        r#"
+        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
+        await wireguard.refresh();
+        click('#wg-check');
+        if (!await until(passed)) return false;
+        holdReads = true; qa.status.revision++;
+        click('#wg-devices button[data-action=toggle]');
+        return await invalidatedBeforeStatus(null, 1) && /changed/i.test($('#wg-notice').textContent);
+    "#,
+    )?;
+    check(
+        &browser,
+        "Conflicts, uncertain changes and closed profiles must reject late successes without replay or delivery",
+        r#"
+        for (const outcome of ['conflict', 'uncertain', 'closed']) {
+          const count = checks.length + 1, changes = posts.length + 1;
+          block = true; click('#wg-check'); block = false;
+          const late = release;
+          if (outcome === 'closed') {
+            block = true; addDevice();
+            if (!await until(()=>posts.length === changes)) return false;
+            click('#wg-close'); block = false; release();
+          } else {
+            if (outcome === 'conflict') qa.status.revision++;
+            lostReply = outcome === 'uncertain';
+            click('#wg-devices button[data-action=toggle]');
+          }
+          if (!await invalidatedBeforeStatus(late, count) || posts.length !== changes) return false;
+          lostReply = false;
+        }
+        return cleared() && recoveryVisible() && await clean();
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_revalidates_after_service_loss() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "A delayed 503 must refresh stopped forwarding before another check",
+        r#"
+        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
+        await wireguard.refresh();
+        block = true; errorCode = 503; click('#wg-check');
+        qa.forwarding = false; qa.route_id = null;
+        block = false; release();
+        if (!await until(()=>/unavailable/i.test($('#wg-forwarding').textContent))) return false;
+        click('#wg-check');
+        return checks.length === 1 && $('#wg-check').disabled && !$('#wg-add').disabled
+          && /forwarding/i.test(observation()) && !passed();
+    "#,
+    )?;
+    check(
+        &browser,
+        "Only the latest read can restore readiness after a 503",
+        r#"
+        qa.forwarding = true; qa.route_id = '8'; await wireguard.refresh();
+        holdReads = true; click('#wg-check');
+        if (!await until(()=>pendingReads.length === 1) || $('#wg-add').disabled
+          || /ready/i.test($('#wg-forwarding').textContent)) return false;
+        qa.status.enabled = false;
+        const latest = wireguard.refresh();
+        pendingReads.shift()(); await pause(20);
+        if (!$('#wg-check').disabled) return false;
+        holdReads = false; pendingReads.shift()(); await latest;
+        return $('#wg-check').disabled && /off/i.test(observation()) && checks.length === 2
+          && /ready/i.test($('#wg-forwarding').textContent);
+    "#,
+    )?;
+    check(
+        &browser,
+        "Service loss, conflicts and mismatched replies during failed profile creation must defer a fresh read",
+        r#"
+        qa.status.enabled = true; await wireguard.refresh();
+        const generate = crypto.subtle.generateKey;
+        for (const [code, route, expected] of [[503,'8',/unavailable/i], [409,'9',/changed/i], [0,'10',/changed/i]]) {
+          const before = checks.length, displayed = qa.route_id;
+          qa.route_id = route;
+          errorCode = code; block = true; click('#wg-check');
+          if (checks.at(-1).route_id !== displayed) return false;
+          let rejectKey;
+          crypto.subtle.generateKey = () => new Promise((_, reject)=>rejectKey = reject);
+          addDevice();
+          if (!await until(()=>rejectKey)) return false;
+          holdReads = true; block = false; release();
+          if (!await until(()=>expected.test(observation()))) return false;
+          crypto.subtle.generateKey = generate; rejectKey(new Error());
+          if (!await until(()=>pendingReads.length === 1) || !$('#wg-check').disabled) return false;
+          holdReads = false; pendingReads.shift()();
+          if (!await until(()=>!$('#wg-check').disabled)) return false;
+          click('#wg-close');
+          if (!expected.test(observation()) || checks.length !== before + 1 || posts.length) return false;
+        }
+        errorCode = 503;
+        return true;
+    "#,
+    )?;
+    check(
+        &browser,
+        "A newer read restores readiness without waiting for an obsolete read after a 503",
+        r#"
+        holdReads = true; click('#wg-check');
+        if (!await until(()=>pendingReads.length === 1)) return false;
+        holdReads = false; await wireguard.refresh();
+        if ($('#wg-check').disabled || !/unavailable/i.test(observation()) || checks.length !== 6) return false;
+        block = true; errorCode = 0; click('#wg-check');
+        pendingReads.shift()(); await pause(20);
+        if (!$('#wg-check').disabled || !/checking/i.test(observation())) return false;
+        block = false; errorCode = 503; release();
+        return await until(passed) && checks.length === 7;
+    "#,
+    )?;
+    check(
+        &browser,
+        "A failed status read after a 503 must leave the check unavailable",
+        r#"
+        failGet = 503; click('#wg-check');
+        return await until(()=>!shown('#wg-check')) && $('#wg-check').disabled
+          && /unavailable/i.test($('#wg-notice').textContent) && checks.length === 8;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn traffic_rates_follow_each_device_and_real_elapsed_time() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Use actual intervals and keep the two directions and devices independent",
+        r#"
+        const [, p2, p3] = qa.status.devices;
+        const row = id => $('#wg-devices tr[data-id="' + id + '"]');
+        const rate = (id, direction) => row(id).querySelector('.wg-' + direction + ' .wg-rate').textContent;
+
+        let now = 100000;
+        Object.defineProperty(performance, 'now', {value: () => now, configurable: true});
+
+        qa.status.enabled = true;
+        qa.status.revision += 1;
+        for (const p of [p2, p3]) Object.assign(p, {handshake_age_secs: 5, rx_bytes: 0, tx_bytes: 0});
+        await wireguard.refresh();
+        if ($('#wg-devices svg') || [1,2,3].some(id => rate(id, 'rx') !== '—' || rate(id, 'tx') !== '—')) return false;
+
+        now += 8000;
+        p2.rx_bytes = 16384; p2.tx_bytes = 4096;
+        p3.rx_bytes = 800;
+        await wireguard.refresh();
+        if (rate(2, 'rx') !== '2 KiB/s' || rate(2, 'tx') !== '512 B/s') return false;
+        if (rate(3, 'rx') !== '100 B/s' || rate(3, 'tx') !== '0 B/s') return false;
+        if (!row(2).innerText.includes('16 KiB total') || !row(2).innerText.includes('4 KiB total')) return false;
+        if (rate(1, 'rx') !== '—' || rate(1, 'tx') !== '—') return false;
+        if (document.querySelectorAll('#wg-devices svg[role="img"]').length !== 4) return false;
+
+        now += 4000;
+        p3.tx_bytes += 4096;
+        await wireguard.refresh();
+        if (rate(2, 'rx') !== '0 B/s' || rate(2, 'tx') !== '0 B/s') return false;
+        if (rate(3, 'rx') !== '0 B/s' || rate(3, 'tx') !== '1 KiB/s') return false;
+
+        const chart = () => row(2).querySelector('.wg-rx svg');
+        if (!chart().getAttribute('aria-label').includes('2 KiB/s') || !chart().getBBox().height) return false;
+        for (let i=0; i<30; i++) {
+          now += 10000;
+          await wireguard.refresh();
+        }
+        return chart().getAttribute('aria-label').includes('0 B/s') && chart().getBBox().height === 0
+          && !posts.length && !checks.length;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn traffic_history_stops_at_discontinuities() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Discard a broken interval, a changed identity or a hidden page without inventing zero or a spike",
+        r#"
+        let now = 100000;
+        Object.defineProperty(performance, 'now', {value: () => now, configurable: true});
+        qa.status.enabled = true;
+        const peer = qa.status.devices[2];
+        const card = '#wg-devices tr[data-id="3"] ';
+        const rx = () => $(card + '.wg-rx .wg-rate').textContent;
+        const empty = () => rx() === '—' && !$(card + 'svg');
+        const tick = async (ms=10000) => {
+          now += ms;
+          peer.rx_bytes += 1000;
+          await wireguard.refresh();
+        };
+        await wireguard.refresh();
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        await wireguard.refresh();
+        if (rx() !== '100 B/s') return false;
+        peer.tx_bytes = 0;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        qa.status.revision++;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        await tick(20000);
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        peer.handshake_age_secs = 181;
+        await tick();
+        if (!empty()) return false;
+        peer.handshake_age_secs = 0;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+
+        Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+        document.dispatchEvent(new Event('visibilitychange'));
+        if (!empty()) return false;
+        await tick();
+        delete document.hidden;
+        document.dispatchEvent(new Event('visibilitychange'));
+        await wireguard.refresh();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        peer.rx_bytes = Number.MAX_SAFE_INTEGER;
+        await tick();
+        if (!empty()) return false;
+        peer.rx_bytes = 0;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        failGet = 503;
+        await tick();
+        if ($('#wg-devices tr')) return false;
+        failGet = 0;
+        await tick();
+        return empty() && !checks.length && !posts.length;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn panel_states_actions_and_one_time_delivery() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "The installed panel must show disabled, old and recent devices safely",
+        r#"
+        const rows = document.querySelectorAll('#wg-devices tr');
+        return shown('#wireguard') && rows.length === 3 && !$('#wg-devices img')
+          && rows[0].innerText.includes(qa.status.devices[0].name)
+          && rows[0].innerText.includes('Disabled') && rows[0].innerText.includes('Never')
+          && !rows[1].innerText.includes('Recent') && rows[1].innerText.includes('3 min')
+          && rows[2].innerText.includes('145') && rows[2].innerText.includes('827')
+          && rows[2].innerText.includes('179') && rows[2].innerText.includes('Recent')
+          && $('#wg-toggle').getAttribute('aria-checked') === 'false';
+    "#,
+    )?;
+    for width in [1280, 390, 360] {
+        browser.cdp(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":720,"deviceScaleFactor":1,"mobile":false}),
+        )?;
+        check(
+            &browser,
+            "The device card and actions must fit the viewport",
+            r#"
+          return document.documentElement.scrollWidth <= innerWidth &&
+            (innerWidth > 390 || $('#wg-forwarding').offsetWidth === $('#wg-details dl').offsetWidth) &&
+            [...document.querySelectorAll('#wireguard button')].every(button=>button.getBoundingClientRect().right<=innerWidth);
+        "#,
+        )?;
+    }
+    check(
+        &browser,
+        "Absent and stale readings must disable only WireGuard edits",
+        r#"
+        qa.installed=false; click('#refresh');
+        if (!await until(()=>!shown('#wireguard') && !$('#panel').disabled)) return false;
+        qa.installed=true; failGet=503; click('#refresh');
+        if (!await until(()=>shown('#wireguard') && !$('#panel').disabled)) return false;
+        if (shown('#wg-devices tr') || !$('#wg-add').disabled || $('#add').disabled) return false;
+        failGet=0; click('#refresh');
+        return until(()=>shown('#wg-devices tr') && !$('#panel').disabled);
+    "#,
+    )?;
+    check(
+        &browser,
+        "Enable the gateway and re-enable a single device",
+        r#"
+        click('#wg-toggle');
+        if (!await until(()=>$('#wg-toggle').getAttribute('aria-checked')==='true' && !$('#wg-toggle').disabled)) return false;
+        click('#wg-devices button[data-action=toggle]');
+        return until(()=>$('#wg-devices tr').innerText.includes('Enabled') && posts.at(-1).id === 1);
+    "#,
+    )?;
+    check(
+        &browser,
+        "Reject unsupported crypto, canvas and encoder before POST",
+        r#"
+        const n = posts.length;
+        for (const [object, key] of [[crypto.subtle,'generateKey'], [crypto.subtle,'exportKey'],
+            [$('#wg-qr'),'getContext'], [qrcodegen.QrCode, 'encodeBinary']]) {
+          const original = object[key];
+          object[key] = () => { throw new Error(); };
+          click('#wg-add');
+          if (document.activeElement !== $('#wg-name')) return false;
+          $('#wg-name').value='Test'; click('#wg-submit');
+          if (!await until(()=>shown('#wg-error'))) return false;
+          object[key]=original; click('#wg-close');
+        }
+        return posts.length===n && cleared();
+    "#,
+    )?;
+    check(
+        &browser,
+        "Only public metadata may leave the browser. Escape removes the one-time output",
+        r#"
+        addDevice();
+        if (!await until(()=>shown('#wg-download'))) return false;
+        const url=$('#wg-download').href;
+        if (!generated || !(await blob.text()).includes(generated) || !await clean()
+          || Object.keys(posts.at(-1)).sort().join()!=='kind,name,public'
+          || $('#wg-qr').getBoundingClientRect().right > innerWidth) return false;
+        requests.push(generated);
+        if (await clean()) return false;
+        requests.pop();
+        $('#wg-dialog').requestClose();
+        return await until(cleared) && revoked.includes(url) && await clean();
+    "#,
+    )?;
+    check(
+        &browser,
+        "Show recovery after a committed add loses its reply and status remains unavailable",
+        r#"
+        const n=posts.length;
+        lostReply=true; failGet=503;
+        click('#wg-add'); $('#wg-name').value='Travel'; click('#wg-submit');
+        if (!await until(()=>!shown('#wg-devices tr')) || !recoveryVisible()) return false;
+        await wireguard.refresh();
+        lostReply=false; failGet=0;
+        await wireguard.refresh(); await wireguard.refresh();
+        if (!recoveryVisible() || !$('#wg-devices').innerText.includes('Travel')
+          || posts.length!==n+1 || !cleared() || !await clean()) return false;
+        click('#wg-add'); click('#wg-close');
+        return !recoveryVisible();
+    "#,
+    )?;
+    check(
+        &browser,
+        "A canceled POST must never reopen the profile",
+        r#"
+        block=true;
+        click('#wg-devices tr:last-child button[data-action=rekey]');
+        if (!$('#wg-dialog').innerText.includes('Travel')) return false;
+        click('#wg-submit');
+        if (!await until(()=>release)) return false;
+        click('#wg-close'); block=false; failGet=503; release();
+        if (!await until(()=>!shown('#wg-devices tr')) || !recoveryVisible()) return false;
+        failGet=0; await wireguard.refresh();
+        return !$('#wg-add').disabled && cleared() && await clean() && recoveryVisible();
+    "#,
+    )?;
+    check(
+        &browser,
+        "Conflict and ambiguous replies require a new reading without repeating the change",
+        r#"
+        for (const code of [409,503]) {
+          errorCode=code;
+          const n=posts.length, before=reads;
+          click('#wg-toggle');
+          if (!await until(()=>reads>before && !$('#wg-toggle').disabled) || posts.length!==n+1 || recoveryVisible()) return false;
+        }
+        errorCode=0; return true;
+    "#,
+    )?;
+    check(
+        &browser,
+        "Reject injected endpoints and malformed public keys after mutation",
+        r#"
+        for (const [field, bad] of [['endpoint','192.0.2.1:51821\nPostUp = extra'], ['dns','10.83.0.1\n'], ['server_public','bad']]) {
+          const saved = qa.status[field], n = posts.length;
+          qa.status[field] = bad;
+          click('#wg-devices tr:last-child button[data-action=rekey]'); click('#wg-submit');
+          if (!await until(()=>!$('#wg-add').disabled) || !cleared() || posts.length !== n+1 || !await clean()) return false;
+          qa.status[field] = saved;
+        }
+        return true;
+    "#,
+    )?;
+    check(
+        &browser,
+        "Delete only after confirmation by the device name",
+        r#"
+        const n = posts.length;
+        click('#wg-devices button[data-action=delete]');
+        if (!$('#wg-dialog').innerText.includes(qa.status.devices[0].name) || document.activeElement !== $('#wg-close')) return false;
+        click('#wg-close');
+        if (posts.length !== n) return false;
+        click('#wg-devices button[data-action=delete]'); click('#wg-submit');
+        return await until(()=>!$('#wg-devices tr[data-id="1"]') && !$('#wg-add').disabled) && posts.at(-1).id === 1;
+    "#,
+    )?;
+    check(
+        &browser,
+        "Navigation must remove the QR and the download",
+        r#"
+        click('#wg-devices tr:last-child button[data-action=rekey]'); click('#wg-submit');
+        if (!await until(()=>shown('#wg-download') && !$('#wg-add').disabled)) return false;
+        const url=$('#wg-download').href;
+        window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}));
+        if (!cleared() || !revoked.includes(url)) return false;
+        window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}));
+        return until(()=>shown('#wg-devices tr') && !$('#wg-add').disabled);
+    "#,
+    )?;
+    check(
+        &browser,
+        "Expiry must invalidate the QR and download even without a poll",
+        r#"
+        qa.session_remaining_secs=1;
+        click('#wg-devices tr:last-child button[data-action=rekey]'); click('#wg-submit');
+        if (!await until(()=>shown('#wg-download'))) return false;
+        const url=$('#wg-download').href;
+        return await until(cleared) && revoked.includes(url);
+    "#,
+    )?;
+    check(
+        &browser,
+        "Session loss must invalidate one-time output",
+        r#"
+        qa.session_remaining_secs=90; click('#refresh');
+        if (!await until(()=>!$('#wg-add').disabled && !$('#panel').disabled)) return false;
+        click('#wg-devices tr:last-child button[data-action=rekey]'); click('#wg-submit');
+        if (!await until(()=>shown('#wg-download'))) return false;
+        const url=$('#wg-download').href;
+        failGet=403; click('#refresh');
+        if (!await until(cleared) || !revoked.includes(url) || !await clean()) return false;
+        failGet=0; await reopen();
+        if (!await until(()=>shown('#wg-devices tr'))) return false;
+        lostReply=true; addDevice();
+        if (!await until(recoveryVisible)) return false;
+        failGet=403; await wireguard.refresh();
+        failGet=0; await reopen();
+        return await until(()=>shown('#wg-devices tr')) && !recoveryVisible() && cleared();
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires the disposable guest with OP_CHROMEDRIVER, zbarimg and wg"]
+fn downloaded_profile_matches_qr_and_wireguard_public_key() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Open a one-time profile",
+        r#"
+      click('#wg-add'); $('#wg-name').value = 'Test'; click('#wg-submit');
+      return until(()=>shown('#wg-download'));
+    "#,
+    )?;
+    let args = browser.execute(
+        "return [qa.status, qa.status.devices.at(-1), posts.at(-1).public]",
+        json!([]),
+    )?;
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    verify_enrollment(
+        &browser,
+        dir.path(),
+        &args[0],
+        &args[1],
+        args[2].as_str().ok_or("Missing public key")?,
+    )
+}

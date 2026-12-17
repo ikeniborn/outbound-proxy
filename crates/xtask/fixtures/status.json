@@ -1,0 +1,23 @@
+{
+  "selected": null,
+  "port": 18888,
+  "enabled": false,
+  "docker": false,
+  "failover": false,
+  "interval": 60,
+  "upstreams": [],
+  "running": false,
+  "boot_enabled": false,
+  "docker_supported": false,
+  "recovery_pending": false,
+  "deployment": {
+    "image": "sha256:e7ab6d831f315aa4ecada95739d562aaf48e48c7142f9b34662b98b8d7d85f3a",
+    "endpoints": [
+      "127.0.0.1:18888"
+    ]
+  },
+  "bridge": {
+    "name": "outbound-proxy-clients",
+    "status": "unavailable"
+  }
+}

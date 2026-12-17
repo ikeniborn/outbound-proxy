@@ -1,0 +1,97 @@
+pub mod activation;
+pub mod bootstrap;
+pub mod catalog;
+pub mod control;
+pub mod doh;
+pub mod failover;
+pub mod forward;
+pub mod health;
+mod internet;
+pub mod network;
+pub mod operations;
+pub mod panel;
+pub mod runtime;
+pub mod store;
+pub mod transport;
+pub mod vpn;
+mod wireguard;
+
+use serde::{de::DeserializeOwned, Serialize};
+
+/// Fixed diagnostics only. Parser messages can include private keys and values.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidSettings,
+    Network,
+    UnknownUpstream,
+    SelectedUpstream,
+    DeploymentPort,
+    DockerUnavailable,
+    CandidateFailed,
+    NoAlternate,
+    AlternatesFailed,
+    InvalidInterval,
+    ReservedPanelPort,
+    InvalidPort,
+    InvalidName,
+    InvalidUri,
+    Duplicate,
+    UnknownSelection,
+    MissingSelection,
+    InvalidGeneration,
+    InvalidPending,
+    ChangeFailed,
+    RecoveryFailed,
+    UnsafeStorage,
+    Removal,
+    Storage,
+    Upstream,
+    Timeout,
+    TrustRoots,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::InvalidSettings => "Invalid proxy settings",
+            Self::Network => "Invalid or unavailable proxy network",
+            Self::UnknownUpstream => "Unknown upstream name",
+            Self::SelectedUpstream => "Select a replacement before removing the selected upstream",
+            Self::DeploymentPort => "Change the published port with the deployment script",
+            Self::DockerUnavailable => "Docker access is unavailable on this platform",
+            Self::CandidateFailed => "Proxy candidate verification failed",
+            Self::NoAlternate => "Active proxy failed twice and no alternate is configured",
+            Self::AlternatesFailed => "Proxy candidate verification failed for all alternates",
+            Self::InvalidInterval => "Invalid failover interval",
+            Self::ReservedPanelPort => "Forwarding port 18890 is reserved for the browser panel",
+            Self::InvalidPort => "Invalid or reserved forwarding port",
+            Self::InvalidName => "Invalid upstream name",
+            Self::InvalidUri => "Invalid upstream HTTPS URI",
+            Self::Duplicate => "Duplicate upstream name or endpoint",
+            Self::UnknownSelection => "Selected upstream must be in the catalog",
+            Self::MissingSelection => "Select an upstream before enabling forwarding",
+            Self::InvalidGeneration => "Invalid proxy generation",
+            Self::InvalidPending => "Invalid pending service operation",
+            Self::ChangeFailed => "Proxy change failed. Inspect the effective settings",
+            Self::RecoveryFailed => {
+                "Proxy recovery failed. Inspect service state and retry recovery"
+            }
+            Self::UnsafeStorage => "Proxy state requires private ownership and permissions",
+            Self::Removal => "Standalone proxy removal prevents new operations",
+            Self::Storage => "Proxy operation failed. Check state permissions and native services",
+            Self::Upstream => "Upstream proxy verification or request failed",
+            Self::Timeout => "Upstream proxy timed out",
+            Self::TrustRoots => "Invalid or unavailable CA bundle",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+// Typed serde rejects duplicate fields. Compare the JSON shape too because
+// serde accepts positional structs and missing nullable fields by default.
+fn strict_json<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<T> {
+    let typed = serde_json::from_slice(bytes).ok()?;
+    let input = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    (serde_json::to_value(&typed).ok()? == input).then_some(typed)
+}
