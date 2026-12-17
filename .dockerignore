@@ -1,9 +1,4 @@
 **
 !Dockerfile
-!scripts/
-!scripts/minipc_proxy_apply.py
-!scripts/outbound_proxy/
-!scripts/outbound_proxy/*.py
-!scripts/outbound_proxy/web/
-!scripts/outbound_proxy/web/*
-!scripts/container-cli
+!dist/runtime/amd64.tar
+!dist/runtime/arm64.tar

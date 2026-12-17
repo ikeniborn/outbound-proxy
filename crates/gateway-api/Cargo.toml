@@ -1,0 +1,22 @@
+[package]
+name = "gateway-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23"
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+rustix = { version = "1", features = ["fs"] }
+socket2 = "0.6"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "time"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "test-util"] }

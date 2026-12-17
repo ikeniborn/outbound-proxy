@@ -1,0 +1,318 @@
+#[allow(dead_code)]
+mod support;
+
+use proxy::{
+    catalog::{Entry, State},
+    control::Service,
+    health::Monitor,
+    operations::{Action, Owner},
+    panel::Panel,
+    runtime::Network,
+    store::{Effect, Pending, Store},
+};
+use serde_json::Value;
+use std::{collections::HashMap, time::Duration};
+use support::{listener, pair, within, Ca};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time,
+};
+
+const HOST: &str = "Host: 127.0.0.1:18890\r\n";
+const ORIGIN: &str = "Origin: http://127.0.0.1:18890\r\n";
+const CHECK: &str = r#"{"route_id":"7","revision":4}"#;
+const CHANGE: &str = r#"{"revision":0,"action":{"kind":"gateway","enabled":true}}"#;
+
+fn post(path: &str, auth: &str, body: &str) -> String {
+    format!("POST /api/{path} HTTP/1.1\r\n{HOST}{ORIGIN}{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+async fn raw(panel: &Panel, request: &str, code: u16) -> (String, Value) {
+    let (mut client, server) = pair().await;
+    let read = async {
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    };
+    let ((), response) = within(async { tokio::join!(panel.serve(server), read) }).await;
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.starts_with(&format!("HTTP/1.1 {code} ")),
+        "{}",
+        headers.lines().next().unwrap()
+    );
+    assert!(headers.contains("Cache-Control: no-store"));
+    assert!(headers.contains("Content-Security-Policy: default-src 'none'"));
+    for private in ["fixture-password", "instance", "nonce", "private"] {
+        assert!(!body.contains(private));
+    }
+    if request.contains(" /api/wireguard ") {
+        assert!(!body.contains("upstreams"));
+    }
+    (headers.to_owned(), serde_json::from_str(body).unwrap())
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    owner: Owner,
+    panel: Panel,
+    auth: String,
+}
+
+impl Fixture {
+    async fn new(installed: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = HashMap::from([
+            ("OP_MANAGEMENT_IP".into(), "127.0.0.1".into()),
+            ("OP_MANAGEMENT_SOURCES".into(), "127.0.0.1".into()),
+            ("OP_FORWARD_IP".into(), "127.0.0.2".into()),
+            ("OP_FORWARD_SOURCES".into(), "127.0.0.1".into()),
+        ]);
+        if installed {
+            env.insert("OP_WG_ENDPOINT".into(), "192.0.2.1:51821".into());
+            env.insert("OP_WG_EXCLUDED".into(), "192.0.2.1/32".into());
+        }
+        let network = Network::configured(&env)
+            .unwrap()
+            .loopback_only(listener().await.local_addr().unwrap().port(), 0)
+            .unwrap();
+        let root = dir.path().join("catalog");
+        {
+            let store = Store::open(&root).unwrap();
+            let state = State {
+                selected: Some("selected".into()),
+                enabled: true,
+                upstreams: vec![Entry {
+                    name: "selected".into(),
+                    uri: "https://fixture:fixture-password@127.0.0.1:29999".into(),
+                }],
+                ..State::default()
+            };
+            store.commit(&store.stage(&state).unwrap()).unwrap();
+        }
+        let transport = Ca::new().transport();
+        let owner = Owner::new(root, network, transport.clone());
+        owner.run(Action::Boot).await.unwrap();
+        let monitor = Monitor::new(owner.entries(), transport);
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let panel = Panel::new(
+            Service::new(owner.clone(), None),
+            monitor,
+            worker.abort_handle(),
+        );
+        let (headers, body) = raw(&panel, &post("session", "", "{}"), 200).await;
+        let cookie = headers
+            .split_once("Set-Cookie: ")
+            .unwrap()
+            .1
+            .split(';')
+            .next()
+            .unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        let csrf = body["csrf"].as_str().unwrap();
+        let auth = format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n");
+        Self {
+            dir,
+            owner,
+            panel,
+            auth,
+        }
+    }
+
+    async fn get(&self, code: u16) -> Value {
+        raw(
+            &self.panel,
+            &format!("GET /api/wireguard HTTP/1.1\r\n{HOST}{}\r\n", self.auth),
+            code,
+        )
+        .await
+        .1
+    }
+}
+
+#[tokio::test]
+async fn absent_installation_is_distinct_from_a_missing_service() {
+    let absent = Fixture::new(false).await;
+    let state = absent.get(200).await;
+    assert_eq!(state["installed"], false);
+    assert_eq!(state["available"], false);
+    assert!(state["status"].is_null());
+    assert_eq!(state.get("route_id"), Some(&Value::Null));
+    raw(&absent.panel, &post("wireguard", &absent.auth, CHANGE), 503).await;
+    let f = Fixture::new(true).await;
+    let state = f.get(503).await;
+    assert_eq!(state["installed"], true);
+    assert_eq!(state["available"], false);
+    assert!(state["status"].is_null());
+    assert_eq!(state.get("route_id"), Some(&Value::Null));
+    assert!(f.owner.run(Action::Status).await.unwrap().running);
+    assert_eq!(state["forwarding"], false);
+    assert_eq!(state["selected"], "selected");
+    assert!((1790..=1800).contains(&state["session_remaining_secs"].as_u64().unwrap()));
+    raw(&f.panel, &post("wireguard", &f.auth, CHANGE), 503).await;
+    let state = raw(
+        &f.panel,
+        &post("action", &f.auth, r#"{"action":"disable"}"#),
+        200,
+    )
+    .await
+    .1;
+    assert_eq!(state["enabled"], false);
+    assert!(state.get("route_id").is_none());
+    assert!(state.get("vpn").is_none());
+    assert_eq!(f.get(503).await["forwarding"], false);
+    assert_eq!(f.get(503).await["selected"], "selected");
+}
+
+#[tokio::test]
+async fn pending_recovery_is_not_available_forwarding() {
+    let f = Fixture::new(true).await;
+    {
+        let store = Store::open(f.dir.path().join("catalog")).unwrap();
+        store
+            .write_pending(&Pending {
+                previous: store.current().unwrap(),
+                candidate: store.stage(&State::default()).unwrap(),
+                effect: Effect::Forwarding,
+            })
+            .unwrap();
+    }
+    let state = f.get(503).await;
+    assert_eq!(state["forwarding"], false);
+    assert_eq!(state["selected"], "selected");
+    assert_eq!(state.get("route_id"), Some(&Value::Null));
+    assert!(f.owner.run(Action::Status).await.unwrap().running);
+    let recovered = f.owner.run(Action::Recover).await.unwrap();
+    assert!(recovered.running && !recovered.recovery_pending);
+    assert_eq!(f.get(503).await["forwarding"], false);
+}
+
+#[tokio::test]
+async fn reject_ambiguous_requests_before_any_unavailable_socket_error() {
+    let f = Fixture::new(true).await;
+    let good = post("wireguard", &f.auth, CHANGE);
+    for wrong in [
+        good.replace(HOST, "Host: localhost:18890\r\n"),
+        good.replace(ORIGIN, "Origin: http://127.0.0.1:18890 \r\n"),
+        good.replace(ORIGIN, ""),
+        good.replace("X-CSRF-Token: ", "X-CSRF-Token: wrong-"),
+        good.replace(HOST, &format!("{HOST}{HOST}")),
+        good.replace(ORIGIN, &format!("{ORIGIN}{ORIGIN}")),
+        format!("GET /api/wireguard HTTP/1.1\r\n{HOST}\r\n"),
+    ] {
+        raw(&f.panel, &wrong, 403).await;
+    }
+    for bad in [
+        r#"{"revision":1,"revision":2,"action":{"kind":"delete","id":7}}"#,
+        r#"{"revision":1,"action":{"kind":"delete","id":1,"id":7}}"#,
+        r#"{"revision":1,"action":{"kind":"delete","kind":"delete","id":7}}"#,
+        r#"{"revision":1,"action":{"kind":"gateway","enabled":true,"enabled":true}}"#,
+        r#"{"revision":1,"action":{"kind":"delete","id":7,"extra":true}}"#,
+        r#"{"revision":1,"action":{"kind":"delete","id":7},"extra":true}"#,
+        r#"{"revision":1,"action":{"kind":"rekey","id":7,"public":"private"}}"#,
+        r#"{"revision":1,"action":{"kind":"delete","id":0}}"#,
+        r#"{"revision":1,"action":{"kind":"status","instance":null}}"#,
+        r#"{"revision":1,"action":["delete",7]}"#,
+        r#"[1,{"kind":"delete","id":7}]"#,
+        r#"{"action":{"kind":"delete","id":7}}"#,
+    ] {
+        raw(&f.panel, &post("wireguard", &f.auth, bad), 400).await;
+    }
+    for invalid in [
+        good.replace("application/json", "text/plain"),
+        good.replace("Content-Length: ", "Content-Length: 1\r\nContent-Length: "),
+        good.replace("Content-Length: ", "Content-Length: 16385"),
+    ] {
+        raw(&f.panel, &invalid, 400).await;
+    }
+    assert!(f.owner.run(Action::Status).await.unwrap().enabled);
+}
+
+#[tokio::test]
+async fn internet_check_requires_an_authenticated_exact_post_and_an_installed_gateway() {
+    let f = Fixture::new(false).await;
+    let good = post("wireguard/check", &f.auth, CHECK);
+    let (_, unavailable) = raw(&f.panel, &good, 503).await;
+    assert_eq!(unavailable.as_object().unwrap().len(), 1);
+    assert!(unavailable["error"].is_string());
+    raw(
+        &f.panel,
+        &format!("GET /api/wireguard/check HTTP/1.1\r\n{HOST}{}\r\n", f.auth),
+        404,
+    )
+    .await;
+    for wrong in [
+        good.replace(HOST, "Host: localhost:18890\r\n"),
+        good.replace(ORIGIN, "Origin: http://localhost:18890\r\n"),
+        good.replace("outbound_proxy_18890=", "outbound_proxy_18890=wrong-"),
+        good.replace("X-CSRF-Token: ", "X-CSRF-Token: wrong-"),
+        good.replace(&f.auth, "").replace(CHECK, ""),
+    ] {
+        raw(&f.panel, &wrong, 403).await;
+    }
+    for bad in [
+        "{}",
+        "[]",
+        r#"["7",4]"#,
+        r#"{"route_id":"7","revision":4,"url":"file:///"}"#,
+        r#"{"route_id":"7","revision":4,"revision":4}"#,
+        r#"{"route_id":"7","route_id":"7","revision":4}"#,
+        r#"{"route_id":7,"revision":4}"#,
+        r#"{"route_id":"7","revision":"4"}"#,
+        r#"{"route_id":"7","revision":-1}"#,
+        r#"{"route_id":"","revision":4}"#,
+    ] {
+        raw(&f.panel, &post("wireguard/check", &f.auth, bad), 400).await;
+    }
+    for wrong in [
+        good.replace("application/json", "text/plain"),
+        good.replace("Content-Length: ", "Content-Length: 16385"),
+    ] {
+        raw(&f.panel, &wrong, 400).await;
+    }
+    let installed = Fixture::new(true).await;
+    let health = format!("GET /api/health HTTP/1.1\r\n{HOST}{}\r\n", installed.auth);
+    let (_, before) = raw(&installed.panel, &health, 200).await;
+    raw(
+        &installed.panel,
+        &post("wireguard/check", &installed.auth, CHECK),
+        503,
+    )
+    .await;
+    assert_eq!(raw(&installed.panel, &health, 200).await.1, before);
+}
+
+#[tokio::test]
+async fn slow_post_and_later_get_cannot_outlive_the_original_session() {
+    for (path, body) in [("wireguard", CHANGE), ("wireguard/check", CHECK)] {
+        slow_post(path, body).await;
+    }
+}
+
+async fn slow_post(path: &str, body: &str) {
+    let f = Fixture::new(true).await;
+    time::pause();
+    time::advance(Duration::from_secs(1797)).await;
+    time::resume();
+    assert!(f.get(503).await["session_remaining_secs"].as_u64().unwrap() <= 3);
+    let (mut client, server) = pair().await;
+    let send = async {
+        let request = post(path, &f.auth, body);
+        client
+            .write_all(request.strip_suffix(body).unwrap().as_bytes())
+            .await
+            .unwrap();
+        time::sleep(Duration::from_millis(10)).await;
+        time::pause();
+        time::advance(Duration::from_secs(4)).await;
+        time::resume();
+        client.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 403 "));
+    };
+    tokio::join!(f.panel.serve(server), send);
+    f.get(403).await;
+}

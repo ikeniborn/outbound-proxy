@@ -1,0 +1,43 @@
+services:
+  proxy:
+    image: "@IMAGE@"
+    environment:
+      OP_IMAGE: "@IMAGE@"
+      OP_WG_ENDPOINT: "11.22.33.55:51821"
+      OP_WG_EXCLUDED: "11.22.33.55/32,192.0.2.0/24,10.83.0.0/24,172.22.240.0/28,172.22.242.0/28,192.168.170.0/28"
+    volumes:
+      - data:/run/op-data
+      - control:/run/op-control:ro
+  gateway:
+    image: "@IMAGE@"
+    pull_policy: never
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/gateway"]
+    user: "10003:10003"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,uid=10003,gid=10003,mode=0700
+    environment:
+      OP_WG_ENDPOINT: "11.22.33.55:51821"
+      OP_WG_EXCLUDED: "11.22.33.55/32,192.0.2.0/24,10.83.0.0/24,172.22.240.0/28,172.22.242.0/28,192.168.170.0/28"
+      OP_WG_PUBLIC_KEY: "@PUBLIC@"
+    ports:
+      - "192.0.2.10:51821:51821/udp"
+    networks:
+      transport: {ipv4_address: 172.22.242.2}
+    volumes:
+      - gateway:/var/lib/outbound-gateway
+      - data:/run/op-data:ro
+      - control:/run/op-control
+networks:
+  transport:
+    ipam:
+      config:
+        - subnet: 172.22.242.0/28
+          gateway: 172.22.242.1
+volumes:
+  gateway: {external: true, name: qa-outbound-gateway}
+  data: {}
+  control: {}

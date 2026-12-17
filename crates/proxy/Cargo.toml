@@ -1,0 +1,39 @@
+[package]
+name = "proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23"
+clap.workspace = true
+gateway-api = { version = "=0.1.0", path = "../gateway-api" }
+getrandom.workspace = true
+http-body-util = "0.1"
+httparse = "1.10.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+inventory = { version = "=0.1.0", path = "../inventory" }
+ipnet.workspace = true
+libc.workspace = true
+percent-encoding = "2"
+rpassword = "7"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2.6.1"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+zeroize = "1"
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tempfile.workspace = true
+tokio = { version = "1", features = ["test-util"] }
+
+[[bench]]
+name = "forward"
+harness = false

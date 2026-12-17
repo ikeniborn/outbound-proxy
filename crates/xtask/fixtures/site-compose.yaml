@@ -1,0 +1,48 @@
+name: qa-outbound
+services:
+  proxy:
+    image: ${OP_IMAGE:?Set the verified local image ID}
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777
+    extra_hosts:
+      - "qa-proxy.invalid:192.0.2.10"
+      - "origin.invalid:192.0.2.10"
+      - "example.com:192.0.2.10"
+    environment:
+      OP_IMAGE: ${OP_IMAGE}
+      OP_HOST_PORT: "${HOST_PROXY_PORT:-18888}"
+      OP_LAN_IP: "192.0.2.10"
+      OP_MANAGEMENT_IP: "172.22.240.2"
+      OP_MANAGEMENT_SOURCES: "172.22.240.1/32,127.0.0.1/32"
+      OP_FORWARD_IP: "172.22.240.2"
+      OP_FORWARD_SOURCES: "172.22.240.1/32,127.0.0.1/32,192.0.2.0/26"
+      OP_CLIENT_IP: "192.168.170.14"
+      OP_CLIENT_SUBNET: "192.168.170.0/28"
+      OP_INVENTORY: "1"
+      OP_INVENTORY_NETWORK: qa-outbound-proxy
+    ports:
+      - "127.0.0.1:${HOST_PANEL_PORT:-18890}:18890"
+      - "127.0.0.1:${HOST_PROXY_PORT:-18888}:18888"
+    networks:
+      ingress: {ipv4_address: 172.22.240.2, gw_priority: 1}
+      clients: {ipv4_address: 192.168.170.14}
+    volumes:
+      - catalog:/var/lib/outbound-proxy
+      - /opt/qa-outbound-proxy/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+networks:
+  ingress:
+    ipam:
+      config:
+        - subnet: 172.22.240.0/28
+          gateway: 172.22.240.1
+  clients: {external: true, name: qa-outbound-proxy}
+volumes:
+  catalog: {external: true, name: qa-outbound-catalog}

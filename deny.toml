@@ -1,0 +1,28 @@
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "ISC", "BSD-3-Clause", "Unicode-3.0"]
+exceptions = [
+    { crate = "gotatun@0.11.0", allow = ["MPL-2.0"] },
+    { crate = "gotatun-crypto@0.1.0", allow = ["MPL-2.0"] },
+    { crate = "gotatun-noise@0.1.0", allow = ["MPL-2.0"] },
+    { crate = "gotatun-packet@0.1.0", allow = ["MPL-2.0"] },
+    { crate = "ip_network@0.4.1", allow = ["BSD-2-Clause"] },
+    { crate = "ip_network_table@0.2.0", allow = ["BSD-2-Clause"] },
+    { crate = "managed@0.8.0", allow = ["0BSD"] },
+    { crate = "smoltcp@0.14.0", allow = ["0BSD"] },
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+wildcards = "deny"
+deny = ["pyo3", "python3-sys", "native-tls", "openssl-sys"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

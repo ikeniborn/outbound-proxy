@@ -7,6 +7,7 @@ let editing = null;
 let busy = false;
 let healthTimer;
 let healthRows = [];
+let dockerEnabled;
 
 function notice(text, failed = false) {
   el("notice").textContent = text;
@@ -14,6 +15,7 @@ function notice(text, failed = false) {
 }
 
 async function request(path, data) {
+  const session = csrf;
   const headers = {};
   if (csrf) headers["X-CSRF-Token"] = csrf;
   const options = {method: "GET", headers, credentials: "same-origin", cache: "no-store"};
@@ -23,9 +25,11 @@ async function request(path, data) {
     options.body = JSON.stringify(data);
   }
   const response = await fetch(path, options);
+  if (csrf !== session) throw new Error("Session changed.");
   if (response.status === 403) {
     const wasSignedIn = Boolean(csrf);
     csrf = "";
+    window.wireguard?.reset();
     el("panel").hidden = true;
     el("login").hidden = localSession;
     if (localSession) throw new Error("Local session expired. Reload this page to reopen the panel.");
@@ -35,7 +39,11 @@ async function request(path, data) {
       : "Pairing or sign-in failed. Obtain a fresh code from the operator terminal.");
   }
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "Request failed.");
+  if (!response.ok) {
+    const error = new Error(result.error || "Request failed.");
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
@@ -105,7 +113,7 @@ function checkHealth(action) {
   });
 }
 
-function rowFor(entry, selected) {
+function rowFor(entry) {
   const row = document.createElement("tr");
   const name = document.createElement("th");
   name.scope = "row";
@@ -124,9 +132,9 @@ function rowFor(entry, selected) {
     return button;
   }
   const button = addButton("Check", () => checkHealth({action: "check", name: entry.name}));
-  if (!selected) addButton("Select", () => mutate({action: "use", name: entry.name}));
+  const select = addButton("Select", () => mutate({action: "use", name: entry.name}));
   addButton("Edit", () => openEditor(entry.name));
-  if (!selected) addButton("Remove", () => {
+  const remove = addButton("Remove", () => {
     if (window.confirm("Remove upstream " + entry.name + "?")) {
       mutate({action: "remove", name: entry.name});
     }
@@ -134,9 +142,16 @@ function rowFor(entry, selected) {
   const cell = document.createElement("td");
   cell.className = "health";
   showHealth(cell, null);
-  healthRows.push({entry, cell, button});
+  healthRows.push({entry, cell, button, select, remove});
   row.append(name, endpoint, cell, actions);
   return row;
+}
+
+function showSelection(selected) {
+  el("selected").textContent = selected || "None";
+  for (const {entry, select, remove} of healthRows) {
+    select.hidden = select.disabled = remove.hidden = remove.disabled = entry.name === selected;
+  }
 }
 
 function drawBridge(bridge) {
@@ -165,14 +180,13 @@ function drawBridge(bridge) {
   }
 }
 
-function draw(state) {
+function draw(state, updatedUpstream) {
   el("login").hidden = true;
   el("panel").hidden = false;
   el("running").textContent = state.running === null ? "Unknown" : state.running ? "Running" : "Stopped";
   el("service-dot").classList.toggle("online", state.running);
   el("enabled").textContent = state.enabled ? "Enabled" : "Disabled";
   el("boot").textContent = state.boot_enabled === null ? "Unknown" : state.boot_enabled ? "Enabled" : "Disabled";
-  el("selected").textContent = state.selected || "None";
   el("pending").hidden = !state.recovery_pending;
   el("enable").disabled = !state.selected || (state.running && state.enabled && state.boot_enabled);
   el("disable").disabled = state.running === false && !state.enabled && state.boot_enabled === false;
@@ -190,10 +204,17 @@ function draw(state) {
   drawBridge(state.bridge);
   el("empty").hidden = state.upstreams.length !== 0;
   el("catalog").hidden = state.upstreams.length === 0;
+  const previous = healthRows.find(row => row.entry.name === state.selected)?.entry;
+  const current = state.upstreams.find(entry => entry.name === state.selected);
+  const replaced = updatedUpstream === state.selected || dockerEnabled !== state.docker
+    || previous?.host !== current?.host || previous?.port !== current?.port;
+  dockerEnabled = state.docker;
   healthRows = [];
-  el("upstreams").replaceChildren(...state.upstreams.map(e => rowFor(e, e.name === state.selected)));
+  el("upstreams").replaceChildren(...state.upstreams.map(rowFor));
+  showSelection(state.selected);
   checking(false);
   refreshHealth();
+  window.wireguard?.refresh(state, replaced);
 }
 
 async function refresh() {
@@ -221,7 +242,9 @@ async function perform(work) {
 async function mutate(action) {
   await perform(async () => {
     try {
-      draw(await request("/api/action", action));
+      const state = await request("/api/action", action);
+      // The public endpoint cannot reveal a change to the saved credentials.
+      draw(state, action.action === "update" && action.uri ? action.name : undefined);
     } catch (failure) {
       if (csrf) {
         try {
@@ -364,4 +387,4 @@ async function reopen() {
     el("login-form").inert = false;
   }
 }
-reopen();
+window.addEventListener("DOMContentLoaded", reopen);

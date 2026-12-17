@@ -1,0 +1,789 @@
+//! Route-bound gateway requests. Only the selected HTTPS upstream can open a tunnel.
+
+use crate::{
+    catalog::Entry,
+    doh::{Pool, Resolver},
+    forward,
+    transport::{self, bounded, Transport, SETUP},
+    Error,
+};
+use gateway_api::{
+    dns_question, guarded, read_request, write_frame, Ack, Data, Instance, Listener, Policy, Role,
+};
+use hyper::body::{Buf, Bytes};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddrV4,
+    os::fd::AsFd,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{unix::AsyncFd, AsyncRead, AsyncReadExt, AsyncWrite, Interest, ReadBuf, Ready},
+    net::{TcpStream, UnixStream},
+    sync::{oneshot, watch, Semaphore, SemaphorePermit},
+    task::JoinSet,
+};
+use tokio_rustls::client::TlsStream;
+
+pub struct TunnelIo {
+    prefix: Bytes,
+    io: TlsStream<TcpStream>,
+}
+
+impl AsyncRead for TunnelIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.prefix.is_empty() {
+            return Pin::new(&mut self.io).poll_read(cx, buf);
+        }
+        let n = buf.remaining().min(self.prefix.len());
+        buf.put_slice(&self.prefix[..n]);
+        self.prefix.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TunnelIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// The caller must authorize the target and guard the complete connection lifetime.
+pub async fn open(
+    transport: &Transport,
+    entry: &Entry,
+    target: SocketAddrV4,
+) -> Result<TunnelIo, Error> {
+    bounded(SETUP, async {
+        let (tls, auth) = transport.authenticated(entry).await?;
+        let (status, parts) = transport::tunnel(tls, &target.to_string(), Some(auth)).await?;
+        if !forward::tunnel_ready(status.as_u16()) {
+            return Err(Error::Upstream);
+        }
+        Ok(TunnelIo {
+            prefix: parts.read_buf,
+            io: parts.io.into_inner(),
+        })
+    })
+    .await
+}
+
+const TCP_LIMIT: usize = 256;
+const DNS_LIMIT: usize = 32;
+
+struct Route {
+    entry: Arc<Entry>,
+    dns: Pool,
+}
+
+pub(crate) struct CheckRoute {
+    pub(crate) id: String,
+    pub(crate) entry: Arc<Entry>,
+    pub(crate) paused: watch::Receiver<()>,
+    pub(crate) transport: Transport,
+    pub(crate) policy: Policy,
+}
+
+impl std::fmt::Debug for CheckRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("CheckRoute").finish_non_exhaustive()
+    }
+}
+
+enum Established {
+    Tcp,
+    IdleDns,
+}
+
+struct Gateway {
+    transport: Transport,
+    policy: Policy,
+    tcp: Semaphore,
+    dns: Semaphore,
+}
+
+impl Gateway {
+    fn new(transport: Transport, policy: Policy) -> Self {
+        Self {
+            transport,
+            policy,
+            tcp: Semaphore::new(TCP_LIMIT),
+            dns: Semaphore::new(DNS_LIMIT),
+        }
+    }
+
+    fn admit(&self, request: &Data) -> io::Result<(Instance, SemaphorePermit<'_>)> {
+        let (peer, slots) = match request {
+            Data::Tcp { peer, dst } if self.policy.allows_tcp(*dst) => (peer, &self.tcp),
+            Data::Tcp { .. } => return Err(io::ErrorKind::PermissionDenied.into()),
+            Data::Dns { peer, wire } if dns_question(wire).is_some() => (peer, &self.dns),
+            Data::Dns { .. } => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        Ok((
+            *peer,
+            slots.try_acquire().map_err(|_| io::ErrorKind::WouldBlock)?,
+        ))
+    }
+
+    async fn forward(
+        &self,
+        route: Arc<Route>,
+        mut stream: UnixStream,
+        request: Data,
+        ready: oneshot::Sender<Established>,
+    ) -> io::Result<()> {
+        // Linux reports HUP on full disconnect, while SHUT_WR still allows a reply.
+        // Monitor a separate registration so relay writes keep their readiness.
+        let fd = stream.as_fd().try_clone_to_owned()?;
+        // SAFETY: AsyncFd owns the duplicate and keeps its descriptor stable until drop.
+        let monitor = unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE)? };
+        let disconnected = async move {
+            loop {
+                let mut event = monitor.writable().await?;
+                if event.ready().is_write_closed() {
+                    return Ok(());
+                }
+                // Only a new edge can signal closure. Ignore normal write capacity.
+                event.clear_ready_matching(Ready::WRITABLE);
+            }
+        };
+        let dst = match request {
+            Data::Dns { wire, .. } => {
+                let mut resolver =
+                    Resolver::new(self.transport.clone(), route.entry.clone(), &self.policy)
+                        .map_err(io::Error::other)?;
+                let query = async {
+                    route.dns.checkout(&mut resolver).await;
+                    let wire = resolver.query(&wire).await.map_err(io::Error::other)?;
+                    write_frame(&mut stream, &Ack::Dns { wire }).await
+                };
+                tokio::select! {
+                    biased;
+                    _ = disconnected => return Err(io::ErrorKind::ConnectionAborted.into()),
+                    result = query => result?,
+                }
+                drop(stream);
+                let _ = ready.send(Established::IdleDns);
+                route.dns.park(resolver).await;
+                return Ok(());
+            }
+            Data::Tcp { dst, .. } => dst,
+        };
+        // Any data or EOF before the positive acknowledgement cancels TCP setup.
+        let tunnel = tokio::select! {
+            biased;
+            _ = stream.read_u8() => return Err(io::ErrorKind::InvalidData.into()),
+            result = open(&self.transport, &route.entry, dst) => result.map_err(io::Error::other)?,
+        };
+        write_frame(&mut stream, &Ack::Tcp).await?;
+        let _ = ready.send(Established::Tcp);
+        forward::bridge(stream, tunnel, disconnected).await;
+        Ok(())
+    }
+}
+
+// One deadline covers the request, instance grant, TLS, CONNECT and acknowledgement.
+// Keep the same guarded future alive through relay. Do not detach its upstream.
+async fn session<F: Future<Output = io::Result<()>>>(
+    mut paused: watch::Receiver<()>,
+    start: impl FnOnce(oneshot::Sender<Established>) -> F,
+) {
+    let (ready, established) = oneshot::channel();
+    let mut work = std::pin::pin!(start(ready));
+    let setup = bounded(SETUP, async {
+        tokio::select! {
+            biased;
+            Ok(kind) = established => Ok(Some(kind)),
+            _ = paused.changed() => Ok(None),
+            _ = &mut work => Ok(None),
+        }
+    });
+    match setup.await {
+        Ok(Some(Established::Tcp)) => {
+            let _ = work.await;
+        }
+        Ok(Some(Established::IdleDns)) => tokio::select! {
+            biased;
+            _ = paused.changed() => {}
+            _ = work => {}
+        },
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct Admission {
+    listener_bound: bool,
+    period: u64,
+    active: Option<(Arc<Route>, watch::Sender<()>)>,
+    tasks: JoinSet<()>,
+}
+
+impl Admission {
+    fn admit(&mut self) -> Option<(Arc<Route>, watch::Receiver<()>)> {
+        while self.tasks.try_join_next().is_some() {}
+        let (entry, active) = self.active.as_ref()?;
+        // Bound even incomplete frames, before we know which allowance applies.
+        (self.tasks.len() < TCP_LIMIT + DNS_LIMIT).then(|| (entry.clone(), active.subscribe()))
+    }
+}
+
+async fn bind_data<T>(admission: &Mutex<Admission>, bind: impl Fn() -> io::Result<T>) -> T {
+    loop {
+        match bind() {
+            Ok(listener) => {
+                admission.lock().unwrap().listener_bound = true;
+                return listener;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+}
+
+async fn listen(admission: Arc<Mutex<Admission>>, gateway: Arc<Gateway>) {
+    let listener = bind_data(&admission, || Listener::bind(Role::Data)).await;
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok(stream) => stream,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let mut admission = admission.lock().unwrap();
+        let Some((entry, paused)) = admission.admit() else {
+            continue;
+        };
+        let gateway = gateway.clone();
+        admission
+            .tasks
+            .spawn(session(paused, move |ready| async move {
+                let request = read_request::<Data>(&mut stream).await?;
+                let (peer, _permit) = gateway.admit(&request)?;
+                guarded(peer, gateway.forward(entry, stream, request, ready)).await
+            }));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct VpnRoutes {
+    admission: Arc<Mutex<Admission>>,
+    listener: JoinSet<()>,
+}
+
+impl VpnRoutes {
+    pub fn new(transport: Transport, policy: Policy) -> Self {
+        let mut routes = Self::default();
+        let gateway = Arc::new(Gateway::new(transport, policy));
+        routes
+            .listener
+            .spawn(listen(routes.admission.clone(), gateway));
+        routes
+    }
+
+    pub(crate) fn check_route(&self, transport: &Transport, policy: &Policy) -> Option<CheckRoute> {
+        let (period, entry, paused) = {
+            let admission = self.admission.lock().unwrap();
+            if !admission.listener_bound {
+                return None;
+            }
+            let (route, active) = admission.active.as_ref()?;
+            (admission.period, route.entry.clone(), active.subscribe())
+        };
+        Some(CheckRoute {
+            id: period.to_string(),
+            entry,
+            paused,
+            transport: transport.clone(),
+            policy: policy.clone(),
+        })
+    }
+
+    pub fn pause(&mut self) {
+        self.admission.lock().unwrap().active = None;
+    }
+
+    pub async fn drain(&mut self) {
+        let mut retired = std::mem::take(&mut self.admission.lock().unwrap().tasks);
+        retired.shutdown().await;
+    }
+
+    pub fn resume(&mut self, entry: Arc<Entry>) {
+        let mut admission = self.admission.lock().unwrap();
+        if admission
+            .active
+            .as_ref()
+            .is_some_and(|(route, _)| route.entry == entry)
+        {
+            return;
+        }
+        // Panel sessions and admission periods both end on process restart.
+        admission.period += 1;
+        admission.active = Some((
+            Arc::new(Route {
+                entry,
+                dns: Pool::default(),
+            }),
+            watch::channel(()).0,
+        ));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use gateway_api::{read_frame, Ack};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{advance, Duration},
+    };
+
+    #[allow(dead_code)]
+    mod support {
+        use crate as proxy;
+        include!("../tests/support/mod.rs");
+    }
+
+    use support::{authenticated, head, within, Fixture};
+
+    const PEER: Instance = Instance {
+        id: 7,
+        nonce: [8; 16],
+    };
+
+    fn tcp(address: &str) -> Data {
+        Data::Tcp {
+            peer: PEER,
+            dst: address.parse().unwrap(),
+        }
+    }
+
+    fn gateway(transport: Transport) -> Arc<Gateway> {
+        let policy =
+            Policy::deployment("9.9.9.9:51821".parse().unwrap(), "9.9.9.9/32,8.8.4.0/24").unwrap();
+        Arc::new(Gateway::new(transport, policy))
+    }
+
+    #[tokio::test]
+    async fn forwarding_requires_a_bound_listener_and_the_same_route_can_recover() {
+        let f = Fixture::new().await;
+        let mut routes = VpnRoutes::default();
+        routes.resume(f.entry.clone());
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data");
+        let socket = dir.join("proxy.sock");
+        let admission = routes.admission.clone();
+        let retry = tokio::spawn(async move {
+            bind_data(&admission, || tokio::net::UnixListener::bind(&socket)).await
+        });
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        let gate = gateway(f.ca.transport());
+        let snapshot = |routes: &VpnRoutes| routes.check_route(&gate.transport, &gate.policy);
+        assert!(snapshot(&routes).is_none());
+        std::fs::create_dir(dir).unwrap();
+        advance(Duration::from_secs(1)).await;
+        let _listener = within(retry).await.unwrap();
+        let mut first = snapshot(&routes).unwrap();
+        assert!(!first.id.is_empty());
+        assert!(Arc::ptr_eq(&first.entry, &f.entry));
+        assert!(!format!("{first:?}").contains("fixture"));
+        routes.resume(f.entry.clone());
+        assert_eq!(first.id, snapshot(&routes).unwrap().id);
+        assert!(!first.paused.has_changed().unwrap());
+        routes.pause();
+        assert!(snapshot(&routes).is_none());
+        assert!(first.paused.changed().await.is_err());
+        routes.resume(f.entry.clone());
+        let mut resumed = snapshot(&routes).unwrap();
+        assert_ne!(first.id, resumed.id);
+        let replacement = Fixture::new().await;
+        routes.resume(replacement.entry.clone());
+        assert!(resumed.paused.changed().await.is_err());
+        let next = snapshot(&routes).unwrap();
+        assert_ne!(resumed.id, next.id);
+        assert!(Arc::ptr_eq(&next.entry, &replacement.entry));
+    }
+
+    #[tokio::test]
+    async fn admission_checks_deployment_and_has_separate_reusable_limits() {
+        let f = Fixture::new().await;
+        let gate = gateway(f.ca.transport());
+        for dst in [
+            "9.9.9.9:443",
+            "8.8.4.2:443",
+            "10.83.0.1:53",
+            "127.0.0.1:18890",
+            "1.1.1.1:53",
+        ] {
+            assert!(gate.admit(&tcp(dst)).is_err());
+        }
+        let allowed = tcp("1.1.1.1:443");
+        let dns = Data::Dns {
+            peer: PEER,
+            wire: QUERY.to_vec(),
+        };
+        let tcp_slots: Vec<_> = (0..256).map(|_| gate.admit(&allowed).unwrap()).collect();
+        assert!(gate.admit(&allowed).is_err());
+        let dns_slots: Vec<_> = (0..32).map(|_| gate.admit(&dns).unwrap()).collect();
+        assert!(gate.admit(&dns).is_err());
+        drop((tcp_slots, dns_slots));
+        assert_eq!(gate.admit(&allowed).unwrap().0, PEER);
+        assert!(gate.admit(&dns).is_ok());
+    }
+
+    // Exercise the post-authorization path with a private local stream pair.
+    pub(crate) fn authorized(routes: &VpnRoutes, transport: Transport, dst: &str) -> UnixStream {
+        let gate = gateway(transport);
+        let (client, stream) = UnixStream::pair().unwrap();
+        let request = tcp(dst);
+        let mut admission = routes.admission.lock().unwrap();
+        if let Some((entry, paused)) = admission.admit() {
+            admission
+                .tasks
+                .spawn(session(paused, move |ready| async move {
+                    let (_, _permit) = gate.admit(&request)?;
+                    gate.forward(entry, stream, request, ready).await
+                }));
+        }
+        client
+    }
+
+    async fn connect(
+        f: &Fixture,
+        client: &mut UnixStream,
+        target: &str,
+    ) -> tokio_rustls::server::TlsStream<TcpStream> {
+        let mut upstream = f.proxy().await;
+        let headers = head(&mut upstream).await;
+        assert!(headers.starts_with(&format!("CONNECT {target} HTTP/1.1\r\n")));
+        assert!(authenticated(&headers));
+        assert!(client.try_read(&mut [0]).is_err());
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\nfirst")
+            .await
+            .unwrap();
+        upstream.flush().await.unwrap();
+        assert_eq!(read_frame::<Ack>(client).await.unwrap(), Ack::Tcp);
+        let mut prefix = [0; 5];
+        client.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"first");
+        upstream
+    }
+
+    #[tokio::test]
+    async fn pause_rejects_pending_work_and_drain_joins_retired_streams() {
+        within(async {
+            let f = Fixture::new().await;
+            let next = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            let transport = f.ca.transport();
+            let mut off = authorized(&routes, transport.clone(), "1.1.1.1:443");
+            assert_eq!(off.read(&mut [0]).await.unwrap(), 0);
+            routes.resume(f.entry.clone());
+            let mut first = authorized(&routes, transport.clone(), "1.1.1.1:443");
+            let mut upstream = connect(&f, &mut first, "1.1.1.1:443").await;
+            let mut pending = authorized(&routes, transport.clone(), "1.1.1.2:443");
+            let mut waiting = f.upstream.accept().await.unwrap().0;
+            assert_eq!(waiting.read_u8().await.unwrap(), 22);
+            routes.pause();
+            let mut rejected = authorized(&routes, transport.clone(), "8.8.8.8:443");
+            assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(pending.read(&mut [0]).await.unwrap(), 0);
+            routes.resume(f.entry.clone());
+            first.write_u8(5).await.unwrap();
+            assert_eq!(upstream.read_u8().await.unwrap(), 5);
+            routes.pause();
+            routes.drain().await;
+            assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            assert!(upstream.read_u8().await.is_err());
+            routes.resume(next.entry.clone());
+            let mut second = authorized(&routes, next.ca.transport(), "8.8.8.8:443");
+            let mut new = connect(&next, &mut second, "8.8.8.8:443").await;
+            second.shutdown().await.unwrap();
+            assert_eq!(new.read(&mut [0]).await.unwrap(), 0);
+            new.write_u8(4).await.unwrap();
+            new.shutdown().await.unwrap();
+            assert_eq!(second.read_u8().await.unwrap(), 4);
+            routes.pause();
+            routes.drain().await;
+            f.no_extra_connections().await;
+            next.no_extra_connections().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn upstream_half_close_preserves_the_final_client_payload() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone());
+            let payload = vec![37u8; 65536];
+            // Exercise both wake orders when final data and HUP arrive together.
+            for _ in 0..8 {
+                let mut client = authorized(&routes, f.ca.transport(), "1.1.1.1:443");
+                let mut upstream = connect(&f, &mut client, "1.1.1.1:443").await;
+                upstream.shutdown().await.unwrap();
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                client.write_all(&payload).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut received = Vec::new();
+                upstream.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received.len(), payload.len());
+                assert_eq!(received, payload);
+            }
+            routes.pause();
+            routes.drain().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn full_data_disconnect_releases_the_slot_even_when_upstream_stays_silent() {
+        for half_close in [false, true] {
+            let f = Fixture::new().await;
+            let gate = gateway(f.ca.transport());
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            let entry = Arc::new(Route {
+                entry: f.entry.clone(),
+                dns: Pool::default(),
+            });
+            let (_active, paused) = watch::channel(());
+            let session_gate = gate.clone();
+            let work = tokio::spawn(session(paused, move |ready| async move {
+                let request = tcp("1.1.1.1:443");
+                let (_, _permit) = session_gate.admit(&request)?;
+                session_gate.forward(entry, stream, request, ready).await
+            }));
+            let mut upstream = within(connect(&f, &mut client, "1.1.1.1:443")).await;
+            if half_close {
+                client.shutdown().await.unwrap();
+                assert_eq!(within(upstream.read(&mut [0])).await.unwrap(), 0);
+                upstream.write_u8(42).await.unwrap();
+                upstream.flush().await.unwrap();
+                assert_eq!(within(client.read_u8()).await.unwrap(), 42);
+            }
+            assert_eq!(gate.tcp.available_permits(), 255);
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(1), work)
+                .await
+                .expect("full disconnect left the upstream and grant active")
+                .unwrap();
+            assert_eq!(gate.tcp.available_permits(), 256);
+            let mut raw = upstream.into_inner().0;
+            let _ = within(raw.read_to_end(&mut vec![])).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_deadline_and_idle_expiry_apply_to_different_phases() {
+        let f = Fixture::new().await;
+        let transport = f.ca.transport();
+        let mut routes = VpnRoutes::default();
+        routes.resume(f.entry.clone());
+        let mut first = authorized(&routes, transport.clone(), "1.1.1.1:443");
+        let mut upstream = within(connect(&f, &mut first, "1.1.1.1:443")).await;
+        let mut pending = authorized(&routes, transport, "8.8.8.8:443");
+        let mut stalled = within(f.proxy()).await;
+        within(head(&mut stalled)).await;
+        async fn elapse(seconds: u64) {
+            tokio::time::pause();
+            advance(Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+            tokio::task::yield_now().await;
+        }
+        elapse(16).await;
+        assert_eq!(within(pending.read(&mut [0])).await.unwrap(), 0);
+        assert!(within(stalled.read_u8()).await.is_err());
+        elapse(570).await;
+        upstream.write_u8(3).await.unwrap();
+        upstream.flush().await.unwrap();
+        assert_eq!(within(first.read_u8()).await.unwrap(), 3);
+        elapse(590).await;
+        first.write_u8(9).await.unwrap();
+        assert_eq!(within(upstream.read_u8()).await.unwrap(), 9);
+        elapse(590).await;
+        assert!(first.try_read(&mut [0]).is_err());
+        elapse(11).await;
+        assert_eq!(within(first.read(&mut [0])).await.unwrap(), 0);
+        routes.pause();
+        routes.drain().await;
+    }
+
+    const QUERY: &[u8] =
+        b"\x00\x17\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x00\x00\x01\x00\x01";
+    type DnsServer = tokio_rustls::server::TlsStream<tokio_rustls::server::TlsStream<TcpStream>>;
+
+    async fn dns_request(
+        routes: &VpnRoutes,
+        gate: Arc<Gateway>,
+    ) -> (UnixStream, oneshot::Sender<()>) {
+        let (mut client, mut stream) = UnixStream::pair().unwrap();
+        write_frame(
+            &mut client,
+            &Data::Dns {
+                peer: PEER,
+                wire: QUERY.to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        client.shutdown().await.unwrap();
+        let (cancel, revoked) = oneshot::channel();
+        let mut admission = routes.admission.lock().unwrap();
+        if let Some((entry, paused)) = admission.admit() {
+            admission
+                .tasks
+                .spawn(session(paused, move |ready| async move {
+                    let request = read_request::<Data>(&mut stream).await?;
+                    let (_, _permit) = gate.admit(&request)?;
+                    // Simulate cancellation after the gateway authorizes this instance.
+                    tokio::select! {
+                        biased;
+                        Ok(()) = revoked => Err(io::ErrorKind::PermissionDenied.into()),
+                        result = gate.forward(entry, stream, request, ready) => result,
+                    }
+                }));
+        }
+        (client, cancel)
+    }
+
+    async fn dns_server(f: &Fixture) -> DnsServer {
+        let mut upstream = f.proxy().await;
+        assert!(head(&mut upstream)
+            .await
+            .starts_with("CONNECT 1.1.1.1:443 HTTP/1.1\r\n"));
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .unwrap();
+        upstream.flush().await.unwrap();
+        f.ca.server("cloudflare-dns.com")
+            .accept(upstream)
+            .await
+            .unwrap()
+    }
+
+    async fn dns_query(server: &mut DnsServer) {
+        assert!(head(server)
+            .await
+            .starts_with("POST /dns-query HTTP/1.1\r\n"));
+        let mut payload = vec![0; QUERY.len()];
+        server.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload, QUERY);
+    }
+
+    async fn dns_reply(server: &mut DnsServer, client: &mut UnixStream) {
+        dns_query(server).await;
+        let mut answer = QUERY.to_vec();
+        answer[2] = 0x81;
+        answer[7] = 1;
+        answer
+            .extend_from_slice(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x01");
+        server.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 35\r\n\r\n").await.unwrap();
+        server.write_all(&answer).await.unwrap();
+        server.flush().await.unwrap();
+        assert_eq!(
+            read_frame::<Ack>(client).await.unwrap(),
+            Ack::Dns { wire: answer }
+        );
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn doh_reuse_and_cutover_close_the_idle_tunnel_before_recovery() {
+        within(async {
+            let f = Fixture::new().await;
+            let gate = gateway(f.ca.transport());
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone());
+            let (mut first, _grant) = dns_request(&routes, gate.clone()).await;
+            let mut server = dns_server(&f).await;
+            dns_reply(&mut server, &mut first).await;
+            assert!(gate.admit(&tcp("10.0.0.1:443")).is_err());
+            let (mut second, _grant) = dns_request(&routes, gate.clone()).await;
+            dns_reply(&mut server, &mut second).await;
+            routes.pause();
+            routes.drain().await;
+            assert!(server.read_u8().await.is_err());
+            let (mut pending, _) = dns_request(&routes, gate.clone()).await;
+            assert!(pending.read_u8().await.is_err());
+            let next = Fixture::new().await;
+            routes.resume(next.entry.clone());
+            let (mut third, _) = dns_request(&routes, gateway(next.ca.transport())).await;
+            let mut server = dns_server(&next).await;
+            dns_reply(&mut server, &mut third).await;
+            routes.pause();
+            routes.drain().await;
+            assert!(server.read_u8().await.is_err());
+            f.no_extra_connections().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn doh_revoke_disconnect_timeout_and_pause_drop_unfinished_work() {
+        let f = Fixture::new().await;
+        let gate = gateway(f.ca.transport());
+        let mut routes = VpnRoutes::default();
+        for reason in [
+            "revoke",
+            "disconnect",
+            "timeout",
+            "pause",
+            "idle revoke",
+            "idle timeout",
+        ] {
+            routes.resume(f.entry.clone());
+            let (mut client, cancel) = dns_request(&routes, gate.clone()).await;
+            let mut server = within(dns_server(&f)).await;
+            if reason.starts_with("idle") {
+                within(dns_reply(&mut server, &mut client)).await;
+            } else {
+                within(dns_query(&mut server)).await;
+            }
+            match reason {
+                "disconnect" => drop(client),
+                "pause" => routes.pause(),
+                "revoke" | "idle revoke" => cancel.send(()).unwrap(),
+                _ => {
+                    tokio::time::pause();
+                    advance(Duration::from_secs(if reason == "timeout" {
+                        16
+                    } else {
+                        601
+                    }))
+                    .await;
+                    tokio::time::resume();
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert!(within(server.read_u8()).await.is_err(), "{reason}");
+            assert_eq!(gate.dns.available_permits(), DNS_LIMIT);
+        }
+        routes.pause();
+        routes.drain().await;
+        f.no_extra_connections().await;
+    }
+}
