@@ -79,8 +79,28 @@ dialog h2 { margin-bottom: 1rem; }
 #wg-toggle[aria-checked="true"], #wg-forwarding.ready, #wg-devices .recent { color: var(--accent); }
 #wg-empty, #wg-help { display: block; margin-top: .75rem; color: var(--muted); }
 #wg-devices td { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-#wg-devices td:first-child { font-weight: 600; }
+#wg-devices td:first-child { min-width: 7rem; font-weight: 600; }
 #wg-devices small { display: block; font-weight: normal; }
+.wg-traffic { width: clamp(15rem, 26vw, 18rem); }
+.wg-rx, .wg-tx {
+  display: grid; align-items: center; grid-template-columns: 2rem 6.6rem minmax(4rem, 1fr);
+  gap: .05rem .5rem; color: var(--accent); line-height: 1.3;
+}
+.wg-tx { color: #355aab; margin-top: .55rem; }
+.wg-traffic span { grid-row: 1 / 3; font-size: .75rem; font-weight: 700; }
+.wg-traffic strong { grid-column: 2; font-size: .87rem; }
+.wg-traffic small { grid-column: 2; font-size: .76rem; }
+.wg-traffic svg {
+  grid-column: 3; grid-row: 1 / 3; width: 100%; height: 2rem;
+  background: repeating-linear-gradient(to left, #e1e9eb 0 1px, transparent 1px 20%);
+  border-bottom: 1px solid #dce4e5;
+}
+.wg-traffic path:first-of-type { fill: currentColor; fill-opacity: .14; }
+.wg-traffic path + path {
+  fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.wg-traffic path:last-of-type { stroke-width: 4; }
 #wg-devices button { padding: .4rem .55rem; }
 #wg-devices button[data-action="delete"] { color: #a33324; }
 #wg-submit.danger { background: #a33324; border-color: #a33324; }
@@ -103,6 +123,8 @@ dialog h2 { margin-bottom: 1rem; }
   #wg-devices td:first-child { display: flex; justify-content: space-between; gap: .5rem; align-items: baseline; }
   #wg-devices td[data-label] { display: grid; grid-template-columns: minmax(5rem, 38%) 1fr; gap: 0 .45rem; }
   #wg-devices td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: .83rem; grid-row: span 2; }
+  #wg-devices .wg-traffic[data-label] { display: block; width: auto; }
+  #wg-devices .wg-traffic::before { display: block; margin-bottom: .35rem; }
   #wg-devices td:last-child { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .25rem; }
   #wg-devices button { min-height: 2.6rem; margin: 0; }
 }

@@ -63,11 +63,12 @@
           <div id="wg-table" hidden>
             <table aria-label="WireGuard devices" aria-describedby="wg-help">
               <thead><tr><th scope="col">Device</th><th scope="col">Tunnel addresses</th>
-                <th scope="col">Last handshake</th><th scope="col">Gateway traffic</th><th scope="col">Actions</th></tr></thead>
+                <th scope="col">Last handshake</th><th scope="col">Gateway traffic · 5 min</th><th scope="col">Actions</th></tr></thead>
               <tbody id="wg-devices"></tbody>
             </table>
-            <small id="wg-help">A recent handshake is at most 3 minutes old. It does not confirm internet access.
-              Current peer RX and TX counters can reset after a restart or peer replacement.</small>
+            <small id="wg-help">RX comes from the device. TX goes to the device. Rates need a recent handshake and two readings about 10 seconds apart.
+              A dash means no rate yet. Each graph has its own scale. Totals can reset after a restart or key replacement.<br>
+              A recent handshake is at most 3 minutes old. It does not confirm internet access.</small>
           </div>
         </div>
       </section>

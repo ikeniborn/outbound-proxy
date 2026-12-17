@@ -8,12 +8,14 @@ window.wireguard = (() => {
   const checkButton = el("wg-check");
   const result = el("wg-result");
   const path = "/api/wireguard";
+  const pollMs = 10000, historyMs = 5 * 60 * 1000;
+  const traffic = new Map();
   const changed = "Route or settings changed. Not checked yet.";
   let status, draft, pendingSecret;
   let recovery = "";
   let saving = false, suspended = false;
   let generation = 0, reading = 0, deadline = 0;
-  let poll, expiry;
+  let poll, expiry, trafficExpiry;
   let routeId, selected, session;
   let checkNumber = 0, checking = false, revalidating = false;
 
@@ -208,7 +210,91 @@ window.wireguard = (() => {
     (add ? name : el("wg-close")).focus();
   }
 
-  function deviceRow(device) {
+  function clearTraffic() {
+    clearTimeout(trafficExpiry);
+    traffic.clear();
+    const rows = el("wg-devices");
+    for (const rate of rows.querySelectorAll(".wg-rate")) rate.textContent = "—";
+    for (const chart of rows.querySelectorAll(".wg-traffic svg")) chart.remove();
+  }
+
+  function sampleTraffic(device, recent, now) {
+    const {id, rx_bytes: rx, tx_bytes: tx} = device;
+    if (document.hidden || !status.enabled || !device.enabled || !recent
+        || !Number.isSafeInteger(rx) || !Number.isSafeInteger(tx) || rx < 0 || tx < 0) {
+      traffic.delete(id);
+      return [];
+    }
+    const last = traffic.get(id);
+    const elapsed = last ? now - last.time : 0;
+    if (!last || rx < last.rx || tx < last.tx || elapsed < 0 || elapsed >= 2 * pollMs) {
+      traffic.set(id, {time: now, rx, tx, points: []});
+      return [];
+    }
+    // A settings response and its immediate refresh can arrive almost together.
+    if (elapsed < 1000) return last.points;
+    const points = last.points;
+    points.push({
+      start: last.time, end: now,
+      rx: (rx - last.rx) * 1000 / elapsed, tx: (tx - last.tx) * 1000 / elapsed
+    });
+    while (points[0].end <= now - historyMs) points.shift();
+    traffic.set(id, {time: now, rx, tx, points});
+    return points;
+  }
+
+  function bytes(value) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit++;
+    }
+    return Number(value.toFixed(value < 10 ? 2 : 1)) + " " + units[unit];
+  }
+
+  function trafficChart(points, direction) {
+    const svg = tag => document.createElementNS("http://www.w3.org/2000/svg", tag);
+    const chart = svg("svg");
+    chart.setAttribute("viewBox", "0 0 120 32");
+    chart.setAttribute("preserveAspectRatio", "none");
+    chart.setAttribute("role", "img");
+    const peak = Math.max(...points.map(point => point[direction]));
+    const title = svg("title");
+    title.textContent = direction.toUpperCase() + " · Last 5 min · Peak " + bytes(peak) + "/s";
+    chart.setAttribute("aria-label", title.textContent);
+
+    // Each step spans its measured interval. Leave unsampled time blank.
+    const now = points.at(-1).end;
+    const x = time => (116 * Math.max(0, 1 - (now - time) / historyMs)).toFixed(2);
+    const y = point => peak ? (29 - 26 * point[direction] / peak).toFixed(2) : 29;
+    const start = x(points[0].start);
+    const path = "M" + start + " " + points.map(p => y(p) + " H" + x(p.end)).join(" V");
+    const area = svg("path"), line = svg("path"), latest = svg("path");
+    area.setAttribute("d", path + " V29 H" + start + " Z");
+    line.setAttribute("d", path);
+    latest.setAttribute("d", "M116 " + y(points.at(-1)) + " h0");
+    chart.append(title, area, line, latest);
+    return chart;
+  }
+
+  function trafficRow(direction, total, points) {
+    const row = document.createElement("div");
+    row.className = "wg-" + direction;
+    const label = document.createElement("span");
+    label.textContent = direction.toUpperCase();
+    const rate = document.createElement("strong");
+    rate.className = "wg-rate";
+    rate.textContent = points.length ? bytes(points.at(-1)[direction]) + "/s" : "—";
+    const volume = document.createElement("small");
+    volume.textContent = bytes(total) + " total";
+    if (Number.isSafeInteger(total)) volume.title = total + " B";
+    row.append(label, rate, volume);
+    if (points.length) row.append(trafficChart(points, direction));
+    return row;
+  }
+
+  function deviceRow(device, now) {
     const row = el("wg-devices").insertRow();
     row.dataset.id = device.id;
     function cell(label, main, detail) {
@@ -229,7 +315,10 @@ window.wireguard = (() => {
     const elapsed = age === null ? "Never" : recent ? age + " s ago" : Math.floor(age / 60) + " min ago";
     const handshake = cell("Last handshake", recent ? "Recent" : elapsed, recent ? elapsed : "");
     handshake.classList.toggle("recent", recent);
-    cell("Gateway traffic", "RX " + device.rx_bytes + " B", "TX " + device.tx_bytes + " B");
+    const points = sampleTraffic(device, recent, now);
+    const counters = cell("Gateway traffic · 5 min", "");
+    counters.className = "wg-traffic";
+    counters.append(trafficRow("rx", device.rx_bytes, points), trafficRow("tx", device.tx_bytes, points));
     const actions = row.insertCell();
     function button(kind, text, click) {
       const action = document.createElement("button");
@@ -247,6 +336,7 @@ window.wireguard = (() => {
   }
 
   function unavailable(text) {
+    clearTraffic();
     status = session = routeId = null;
     revalidating = false;
     resetCheck();
@@ -285,6 +375,8 @@ window.wireguard = (() => {
       else if ((checking || revalidating) && session === csrf) resetCheck(changed);
       else resetCheck("Not checked yet.");
     }
+    if (session !== csrf || status?.revision !== view.status.revision
+        || status?.server_public !== view.status.server_public) traffic.clear();
     routeId = route;
     session = csrf;
     status = view.status;
@@ -302,14 +394,17 @@ window.wireguard = (() => {
     const focus = document.activeElement;
     const id = focus.closest("#wg-devices tr")?.dataset.id;
     el("wg-devices").replaceChildren();
-    for (const row of status.devices) deviceRow(row);
+    const now = performance.now();
+    for (const row of status.devices) deviceRow(row, now);
+    clearTimeout(trafficExpiry);
+    if (traffic.size) trafficExpiry = setTimeout(clearTraffic, 2 * pollMs);
     controls();
     if (id) el("wg-devices").querySelector('tr[data-id="' + id + '"] button[data-action="' + focus.dataset.action + '"]')?.focus({preventScroll: true});
   }
 
   function schedule() {
     clearTimeout(poll);
-    if (csrf && !suspended && !document.hidden && !el("wireguard").hidden) poll = setTimeout(refresh, 10000);
+    if (csrf && !suspended && !document.hidden && !el("wireguard").hidden) poll = setTimeout(refresh, pollMs);
   }
 
   async function refresh(state, replaced) {
@@ -360,6 +455,7 @@ window.wireguard = (() => {
       const view = await request(path, {revision, action});
       if (!ready()) return;
       if (token !== generation) {
+        clearTraffic();
         revalidate(changed);
         if (issuing) enrollmentNotice("Profile closed before delivery. Replace the key to create a new profile.");
         return;
@@ -374,7 +470,10 @@ window.wireguard = (() => {
         message("wg-error", "This browser cannot create a profile. Use a browser with X25519 and QR support.");
       } else if (sent && ready()) {
         clearProfile();
-        if (error.status !== 400) revalidate(error.status === 409 ? changed : "Not checked yet.");
+        if (error.status !== 400) {
+          clearTraffic();
+          revalidate(error.status === 409 ? changed : "Not checked yet.");
+        }
         if (error.status === 409) message("wg-notice", "WireGuard settings changed. Review the updated list.");
         else if (error.status === 400) message("wg-notice", "Change rejected. Check the device name and available addresses.");
         else if (issuing) enrollmentNotice("Delivery uncertain. Check the device list. Replace the key if you need another profile.");
@@ -425,8 +524,10 @@ window.wireguard = (() => {
     }
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) clearTimeout(poll);
-    else {
+    if (document.hidden) {
+      clearTimeout(poll);
+      clearTraffic();
+    } else {
       if (Date.now() >= deadline) clearProfile();
       refresh();
     }

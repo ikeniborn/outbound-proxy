@@ -674,6 +674,133 @@ fn internet_check_revalidates_after_service_loss() -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn traffic_rates_follow_each_device_and_real_elapsed_time() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Use actual intervals and keep the two directions and devices independent",
+        r#"
+        const [, p2, p3] = qa.status.devices;
+        const row = id => $('#wg-devices tr[data-id="' + id + '"]');
+        const rate = (id, direction) => row(id).querySelector('.wg-' + direction + ' .wg-rate').textContent;
+
+        let now = 100000;
+        Object.defineProperty(performance, 'now', {value: () => now, configurable: true});
+
+        qa.status.enabled = true;
+        qa.status.revision += 1;
+        for (const p of [p2, p3]) Object.assign(p, {handshake_age_secs: 5, rx_bytes: 0, tx_bytes: 0});
+        await wireguard.refresh();
+        if ($('#wg-devices svg') || [1,2,3].some(id => rate(id, 'rx') !== '—' || rate(id, 'tx') !== '—')) return false;
+
+        now += 8000;
+        p2.rx_bytes = 16384; p2.tx_bytes = 4096;
+        p3.rx_bytes = 800;
+        await wireguard.refresh();
+        if (rate(2, 'rx') !== '2 KiB/s' || rate(2, 'tx') !== '512 B/s') return false;
+        if (rate(3, 'rx') !== '100 B/s' || rate(3, 'tx') !== '0 B/s') return false;
+        if (!row(2).innerText.includes('16 KiB total') || !row(2).innerText.includes('4 KiB total')) return false;
+        if (rate(1, 'rx') !== '—' || rate(1, 'tx') !== '—') return false;
+        if (document.querySelectorAll('#wg-devices svg[role="img"]').length !== 4) return false;
+
+        now += 4000;
+        p3.tx_bytes += 4096;
+        await wireguard.refresh();
+        if (rate(2, 'rx') !== '0 B/s' || rate(2, 'tx') !== '0 B/s') return false;
+        if (rate(3, 'rx') !== '0 B/s' || rate(3, 'tx') !== '1 KiB/s') return false;
+
+        const chart = () => row(2).querySelector('.wg-rx svg');
+        if (!chart().getAttribute('aria-label').includes('2 KiB/s') || !chart().getBBox().height) return false;
+        for (let i=0; i<30; i++) {
+          now += 10000;
+          await wireguard.refresh();
+        }
+        return chart().getAttribute('aria-label').includes('0 B/s') && chart().getBBox().height === 0
+          && !posts.length && !checks.length;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn traffic_history_stops_at_discontinuities() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Discard a broken interval, a changed identity or a hidden page without inventing zero or a spike",
+        r#"
+        let now = 100000;
+        Object.defineProperty(performance, 'now', {value: () => now, configurable: true});
+        qa.status.enabled = true;
+        const peer = qa.status.devices[2];
+        const card = '#wg-devices tr[data-id="3"] ';
+        const rx = () => $(card + '.wg-rx .wg-rate').textContent;
+        const empty = () => rx() === '—' && !$(card + 'svg');
+        const tick = async (ms=10000) => {
+          now += ms;
+          peer.rx_bytes += 1000;
+          await wireguard.refresh();
+        };
+        await wireguard.refresh();
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        await wireguard.refresh();
+        if (rx() !== '100 B/s') return false;
+        peer.tx_bytes = 0;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        qa.status.revision++;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        await tick(20000);
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        peer.handshake_age_secs = 181;
+        await tick();
+        if (!empty()) return false;
+        peer.handshake_age_secs = 0;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+
+        Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+        document.dispatchEvent(new Event('visibilitychange'));
+        if (!empty()) return false;
+        await tick();
+        delete document.hidden;
+        document.dispatchEvent(new Event('visibilitychange'));
+        await wireguard.refresh();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        peer.rx_bytes = Number.MAX_SAFE_INTEGER;
+        await tick();
+        if (!empty()) return false;
+        peer.rx_bytes = 0;
+        await tick();
+        if (!empty()) return false;
+        await tick();
+        if (rx() !== '100 B/s') return false;
+        failGet = 503;
+        await tick();
+        if ($('#wg-devices tr')) return false;
+        failGet = 0;
+        await tick();
+        return empty() && !checks.length && !posts.length;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn panel_states_actions_and_one_time_delivery() -> Result {
     let browser = fixture()?;
     check(

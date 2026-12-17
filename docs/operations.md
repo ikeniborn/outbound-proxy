@@ -72,6 +72,22 @@ If delivery was interrupted, refresh the list before trying again. Treat a captu
 | **Delete** | Confirm the name to revoke the device. Other devices keep their sessions. |
 | Gateway **Off** | End all VPN sessions. Ordinary proxy forwarding keeps its own setting. Turning the gateway back on respects each device's enabled state. |
 
+### Read WireGuard traffic
+
+Read each device from the gateway's perspective. **RX** comes from the device. **TX** goes to the device.
+The bold value is the average speed over the latest interval. The smaller value is the current peer's byte total.
+Hover over a total for its exact byte count when the browser can represent it precisely. One KiB is 1,024 bytes.
+
+Keep the tab visible for two status readings, normally about ten seconds apart.
+Each graph shows up to five minutes of rates, with the newest reading on the right. Hover over the graph for its peak.
+Each direction uses its own vertical scale. Compare the numbers when comparing speeds.
+
+- **0 B/s** means the counter did not increase between two valid readings. A dash means no reliable rate is available.
+- Speeds require an enabled gateway, an enabled device and a handshake within three minutes.
+- A counter decrease or a gap of at least 20 seconds starts a new measurement. Rapid refreshes under one second do not produce new points.
+- The panel clears the history when the tab is hidden or reloaded, the session ends, a status read fails or the gateway configuration changes.
+- History stays in the tab's memory. Graphs reuse existing status requests. They never start an internet check or generate test traffic.
+
 ### Check internet from the WireGuard card
 
 This check measures the server route to Cloudflare. Test each device separately.
