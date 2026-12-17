@@ -129,7 +129,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$REVISION"
           test -z "$(git status --porcelain)"
           sudo -n apt-get update -qq
-          sudo -n apt-get install -y --no-install-recommends bubblewrap build-essential llvm-18 xz-utils nftables skopeo
+          sudo -n apt-get install -y --no-install-recommends apparmor-profiles bubblewrap build-essential llvm-18 xz-utils nftables skopeo
+          # Allow Bubblewrap to configure its private loopback while keeping the build unprivileged.
+          sudo -n apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           driver=$(command -v chromedriver)
           if ! PATH=/usr/local/bin:/usr/bin command -v chromedriver; then
             sudo -n install -m 0755 "$driver" /usr/local/bin/chromedriver

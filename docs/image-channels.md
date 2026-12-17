@@ -37,6 +37,8 @@ Use a new, disposable Ubuntu 24.04 AMD64 builder. Set `REVISION` to the reviewed
 Reserve the disposable marker and lab account for a dedicated [smoke guest](container-acceptance.md). Skip that provisioning for a build without smoke.
 
 1. Provide Bubblewrap, GCC, G++, binutils, llvm-ar-18, GNU tar, xz and dpkg-deb. Install the five target components listed in the workflow.
+   On the disposable Ubuntu builder, install `apparmor-profiles` and load `bwrap-userns-restrict` as shown in the verify job.
+   This profile lets Bubblewrap configure its private loopback interface. Keep user namespace restrictions enabled and run the build as an unprivileged user.
 2. Fetch the 32 named archives in [build-inputs.txt](../crates/xtask/build-inputs.txt). Preserve their relative paths. Verify each SHA-256 before use.
 3. Use the workflow's isolated builder function. Mount the exported revision at `/src`, toolchain at `/rust` and archives at `/inputs` read-only. Expose no sockets or network.
 4. Give each builder an independently populated Cargo home at `/home/build` and empty writable `/src/target` and `/src/dist` directories.
