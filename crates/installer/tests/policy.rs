@@ -33,6 +33,18 @@ fn lan(name: &str) -> Config {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn journal_rejects_a_symlink_above_the_state_directory() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let state = dir.path().join("state");
+    drop(Journal::open(&state).unwrap());
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    assert!(Journal::open(&alias.join("state")).is_err());
+    Journal::open(&state).unwrap();
+}
+
 #[test]
 fn full_lowercase_local_ids_and_reviewed_references_only() {
     assert!(local_id(IMAGE));

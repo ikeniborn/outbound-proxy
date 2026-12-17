@@ -108,6 +108,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$REVISION"
+          # The journal rejects symlinked ancestors. Use the physical test root on macOS.
+          TMPDIR=$(cd -P "${TMPDIR:-/tmp}" && pwd -P)
+          export TMPDIR
           cargo test --locked -p installer --lib --test policy
           cargo test --locked -p xtask --test bootstrap
 

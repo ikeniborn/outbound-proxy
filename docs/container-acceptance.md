@@ -253,6 +253,15 @@ cargo deny --locked check
 On native Desktop runners exercise the installer policy and wrapper with synthetic host responses.
 For live checks use the [host procedures](container-install.md) and [Windows acceptance steps](windows-lan.md).
 
+On macOS, resolve the temporary directory first. The journal rejects symbolic links in any parent directory.
+
+```bash
+TMPDIR=$(cd -P "${TMPDIR:-/tmp}" && pwd -P)
+export TMPDIR
+```
+
+Run the Desktop checks in the same shell.
+
 ```bash
 cargo test --locked -p installer --lib --test policy
 cargo test --locked -p xtask --test bootstrap
@@ -474,7 +483,7 @@ The historical workflow helpers had additional acceptance responsibilities.
 
 | Previous helper or boundary | Replacement evidence |
 |---|---|
-| OCI archive and filesystem verification | `shared_layer_is_verified_before_publishing_the_layout`, `tampering_is_rejected_without_exposing_a_partial_layout`, `both_platforms_require_the_reviewed_trust_roots`, `platforms_must_be_exactly_the_two_linux_targets`, `positional_objects_and_duplicate_keys_are_rejected` |
+| OCI archive and filesystem verification | `complete_single_layer_images_are_verified_before_publishing_the_layout`, `tampering_is_rejected_without_exposing_a_partial_layout`, `both_platforms_require_the_reviewed_trust_roots`, `platforms_must_be_exactly_the_two_linux_targets`, `positional_objects_and_duplicate_keys_are_rejected` |
 | OCI installation smoke | Native `xtask smoke`, `rejects_nonempty_docker_even_with_a_guest_marker`, `rejects_another_image_or_architecture_after_loading`, `rejects_partial_removal_and_missing_catalog` |
 | Event and release eligibility | `publisher_entry_only_runs_the_checked_master_qualifier`, `only_eligible_channels_receive_the_qualified_index`, `documentation_only_pull_has_no_publication_outputs`, `provenance_failures_stop_before_transfer` |
 | Archive and immutable tag rules | `matching_zip_checksum_does_not_authorize_untrusted_content`, `publishing_checks_qualification_again_and_rejects_collisions`, `destination_index_and_each_tag_are_checked_after_copy` |
