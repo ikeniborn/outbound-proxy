@@ -1,7 +1,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use gateway_api::{Device, Mutation, Rejection, Status};
+use gateway_api::{Device, Limits, Mutation, Rejection, Status};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     io,
@@ -41,6 +42,9 @@ pub(crate) struct Record {
     pub(crate) ipv4: Ipv4Addr,
     ipv6: Ipv6Addr,
     pub(crate) enabled: bool,
+    // Preserve the canonical v1 bytes whenever no limit is set.
+    #[serde(default, skip_serializing_if = "Limits::unlimited")]
+    pub(crate) limits: Limits,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -122,6 +126,7 @@ impl State {
         for device in &self.devices {
             let slot = device.ipv4.octets()[3];
             if device.id <= previous
+                || !device.limits.valid()
                 || device.id > self.last_id
                 || !valid_name(&device.name)
                 || device.name.trim() != device.name
@@ -152,6 +157,10 @@ impl State {
                 .map(|d| Device {
                     id: d.id,
                     name: d.name.clone(),
+                    key_fingerprint: STANDARD.encode(Sha256::digest(
+                        decode_key(&d.public).expect("validated peer").as_bytes(),
+                    )),
+                    limits: d.limits,
                     ipv4: d.ipv4,
                     ipv6: d.ipv6,
                     enabled: d.enabled,
@@ -213,9 +222,16 @@ impl State {
                     ipv4,
                     ipv6,
                     enabled: true,
+                    limits: Limits::default(),
                 });
             }
             Mutation::Enable { id, enabled } => next.devices[index(id)?].enabled = enabled,
+            Mutation::Limits { id, limits } => {
+                if !limits.valid() {
+                    return Err(Rejection::Invalid);
+                }
+                next.devices[index(id)?].limits = limits;
+            }
             Mutation::Rekey { id, public } => {
                 let record = &mut next.devices[index(id)?];
                 next.retired.insert(record.ipv4.octets()[3]);

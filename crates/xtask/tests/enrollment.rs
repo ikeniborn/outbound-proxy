@@ -160,12 +160,17 @@ window.fetch = async (path, opts) => {
   let id = action.id, item = rows.find(row=>row.id === id);
   if (action.kind === "gateway") qa.status.enabled = action.enabled;
   if (action.kind === "enable") item.enabled = action.enabled;
+  if (action.kind === "limits") item.limits = action.limits;
   if (action.kind === "delete") rows.splice(rows.indexOf(item), 1);
   if (action.kind === "add") {
     id = qa.status.revision;
     rows.push({id, name: action.name, enabled:true, ipv4:"10.83.0.5", ipv6:"fd00::5", handshake_age_secs:null, rx_bytes:0, tx_bytes:0});
   }
   if (action.kind === "rekey") Object.assign(item, {ipv4:"10.83.0.6", ipv6:"fd00::6"});
+  if (action.public) {
+    const raw = Uint8Array.from(atob(action.public), c => c.charCodeAt(0));
+    rows.find(row=>row.id === id).key_fingerprint = base64(await crypto.subtle.digest("SHA-256", raw));
+  }
   if (lostReply) return Response.json({}, {status:503});
   return Response.json({...qa, id});
 };
@@ -176,6 +181,12 @@ const observation = () => $('#wg-result').textContent;
 const passed = () => observation().includes('11.22.33.44');
 const recoveryVisible = () => shown('#wg-notice') && $('#wg-notice').innerText.includes('Replace the key');
 const addDevice = () => { click('#wg-add'); $('#wg-name').value = 'Test'; click('#wg-submit'); };
+const chooseProfile = text => {
+  const transfer = new DataTransfer();
+  transfer.items.add(new File([text], 'outbound.conf'));
+  $('#wg-profile-file').files = transfer.files;
+  click('#wg-submit');
+};
 const cleared = () => !$('#wg-dialog').open && !$('#wg-qr').width && !$('#wg-download').hasAttribute('href') && !$('#wg-name').value;
 const clean = async () => ![document.documentElement.outerHTML, ...requests].some(s=>s.includes(generated)
   || s.includes(generated.replace(/\+/g,"-").replace(/\//g,"_").replace("=","")))
@@ -801,6 +812,142 @@ fn traffic_history_stops_at_discontinuities() -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn limits_apply_per_device_and_clear_without_key_changes() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Edit and clear one device without issuing a new profile",
+        r#"
+        const row = '#wg-devices tr[data-id="3"] ';
+        const edit = () => click(row + '[data-action=limits]');
+        const [down,up] = [$('#wg-down'),$('#wg-up')];
+        edit();
+        if (down.value || up.value || !shown('#wg-limits')) return false;
+        click('#wg-submit');
+        if (!cleared() || posts.length) return false;
+        edit();
+        down.value='0'; up.value='2'; click('#wg-submit');
+        down.value='10001'; click('#wg-submit');
+        down.value='1.5'; click('#wg-submit');
+        if (posts.length || !$('#wg-dialog').open) return false;
+        down.value='30'; click('#wg-submit');
+        if (!await until(()=>cleared() && !$('#wg-add').disabled)) return false;
+        if (posts.length!==1 || posts[0].kind!=='limits' || posts[0].id!==3
+            || posts[0].limits.download_mbps!==30 || posts[0].limits.upload_mbps!==2
+            || generated || !$(row).innerText.includes('30 Mbps')) return false;
+        edit();
+        if (down.value!=='30'||up.value!=='2') return false;
+        up.value=''; click('#wg-submit');
+        if (!await until(()=>cleared() && !$('#wg-add').disabled)) return false;
+        if (posts[1].limits.download_mbps!==30 || posts[1].limits.upload_mbps!==0) return false;
+        edit(); click('#wg-unlimit');
+        if (down.value || up.value || posts.length !== 2) return false;
+        click('#wg-submit');
+        if (!await until(()=>cleared() && !$('#wg-add').disabled)) return false;
+        if (posts[2].limits.download_mbps || posts[2].limits.upload_mbps || generated) return false;
+        edit(); up.value='10000'; click('#wg-submit');
+        if (!await until(()=>cleared() && !$('#wg-add').disabled)) return false;
+        if (posts[3].limits.download_mbps!==0 || posts[3].limits.upload_mbps!==10000) return false;
+        edit(); down.value='5'; qa.status.revision++; click('#wg-submit');
+        return await until(()=>cleared() && $('#wg-notice').innerText.includes('changed'))
+          && posts.length===5 && !qa.status.devices[2].limits.download_mbps;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn existing_profile_is_verified_locally_and_reissued_without_a_mutation() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Reopen only a matching configuration using current settings",
+        r#"
+        addDevice();
+        if (!await until(()=>shown('#wg-download') && !$('#wg-add').disabled)) return false;
+        const text = await blob.text(), old = $('#wg-qr').toDataURL(), key = generated;
+        const profile = () => click('#wg-devices tr:last-child [data-action=profile]');
+        click('#wg-close'); profile(); chooseProfile(text);
+        if (!await until(()=>shown('#wg-download'))) return false;
+        if (await blob.text()!==text || $('#wg-qr').toDataURL()!==old || posts.length!==1 || !await clean()) return false;
+        click('#wg-close');
+        if (!cleared() || $('#wg-profile-file').files.length || revoked.length!==2) return false;
+        qa.status.endpoint='192.0.2.7:51821';
+        await wireguard.refresh();
+        const edited = text.replace('DNS = 10.83.0.1', 'DNS = 192.0.2.2\nPostUp = unwanted');
+        profile(); chooseProfile(edited.replaceAll('\n','\r\n'));
+        if (!await until(()=>shown('#wg-download'))) return false;
+        if (await blob.text()!==text.replace('192.0.2.1:51821', qa.status.endpoint) || generated!==key) return false;
+        click('#wg-close');
+        const other = btoa('k'.repeat(32));
+        for (const bad of [text.replace(key,other), text.replace(qa.status.server_public,other),
+              text + 'PrivateKey = '+key, text + '[Peer]', text + 'PublicKey = '+other,
+              'no key', text.repeat(100)]) {
+          profile(); chooseProfile(bad);
+          if (!await until(()=>shown('#wg-error')) || shown('#wg-download') || $('#wg-qr').width) return false;
+          click('#wg-close');
+        }
+        if (posts.length!==1 || !await clean()) return false;
+        profile(); click('#wg-replace');
+        if (posts.length!==1 || !$('#wg-description').innerText.includes('stop working')) return false;
+        click('#wg-submit');
+        if (!await until(()=>shown('#wg-download') && !$('#wg-add').disabled)) return false;
+        if (generated===key || posts.length!==2 || posts[1].kind!=='rekey') return false;
+        click('#wg-close'); profile(); chooseProfile(text);
+        return await until(()=>shown('#wg-error')) && !shown('#wg-download') && await clean()
+          && !requests.some(s=>s.includes(key)) && posts.length===2;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn profile_recovery_never_delivers_after_close_stale_read_or_session_loss() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Never reveal a stale or cancelled profile",
+        r#"
+        addDevice();
+        if (!await until(()=>shown('#wg-download') && !$('#wg-add').disabled)) return false;
+        const text = await blob.text();
+        click('#wg-close');
+        const start = () => {
+          click('#wg-devices tr:last-child [data-action=profile]');
+          chooseProfile(text);
+        };
+        holdReads = true;
+        start();
+        if (!await until(()=>pendingReads.length===1)) return false;
+        click('#wg-close');
+        pendingReads.shift()();
+        await pause(40);
+        if (!cleared()) return false;
+        start();
+        if (!await until(()=>pendingReads.length===1)) return false;
+        qa.status.revision++;
+        const fresh = wireguard.refresh();
+        if (pendingReads.length!==2) return false;
+        pendingReads.shift()();
+        await pause(40);
+        if (shown('#wg-download') || $('#wg-qr').width) return false;
+        pendingReads.shift()();
+        await fresh;
+        if (!cleared()) return false;
+        holdReads=false;
+        failGet=403;
+        start();
+        return await until(()=>cleared() && $('#panel').hidden) && posts.length===1 &&
+          revoked.length===1 && await clean();
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn panel_states_actions_and_one_time_delivery() -> Result {
     let browser = fixture()?;
     check(
@@ -1025,14 +1172,31 @@ fn downloaded_profile_matches_qr_and_wireguard_public_key() -> Result {
         "return [qa.status, qa.status.devices.at(-1), posts.at(-1).public]",
         json!([]),
     )?;
-    let dir = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    verify_enrollment(
+    let verify = || -> Result<Vec<u8>> {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        verify_enrollment(
+            &browser,
+            dir.path(),
+            &args[0],
+            &args[1],
+            args[2].as_str().ok_or("Missing public key")?,
+        )?;
+        Ok(std::fs::read(dir.path().join("outbound.conf"))?)
+    };
+    let original = verify()?;
+    check(
         &browser,
-        dir.path(),
-        &args[0],
-        &args[1],
-        args[2].as_str().ok_or("Missing public key")?,
-    )
+        "Open the saved profile again",
+        r#"
+        const text = await blob.text();
+        click('#wg-close');
+        click('#wg-devices tr:last-child [data-action=profile]');
+        chooseProfile(text);
+        return await until(()=>shown('#wg-download')) && posts.length === 1;
+    "#,
+    )?;
+    assert!(verify()? == original, "Reissued profile differs");
+    Ok(())
 }

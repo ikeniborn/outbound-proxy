@@ -7,6 +7,9 @@ For remote access, the optional [WireGuard gateway](docs/container-install.md#in
 The selected upstream carries supported public IPv4 TCP and protected DNS. IPv6 and general UDP, including QUIC, are blocked.
 Forward only the gateway's UDP port at the router. Keep the proxy and panel private.
 
+In the WireGuard card, [limit download and upload speeds per device](docs/operations.md#set-device-speed-limits) without changing its profile.
+Keep a private copy of `outbound.conf` to [display the QR code or download the profile again](docs/operations.md#reopen-a-saved-profile).
+
 ## Who it is for
 
 - **Developers** can send requests from a browser, CLI tool or other proxy-aware application through a chosen upstream without copying its credentials into each tool.

@@ -1,5 +1,8 @@
-use crate::device::PacketEvent;
-use gateway_api::{grant, write_frame, Ack, Instance, Rejection};
+use crate::{
+    device::{PacketEvent, Queue},
+    pacing::Pacer,
+};
+use gateway_api::{grant, write_frame, Ack, Instance, Limits, Rejection};
 use std::{
     collections::HashMap,
     io,
@@ -17,6 +20,8 @@ use tokio::{
 pub(crate) struct Lifetime {
     instance: Instance,
     replies: mpsc::Sender<PacketEvent>,
+    upload: Option<Pacer>,
+    download: Option<Pacer>,
     revoked: watch::Sender<bool>,
     failed: Arc<AtomicBool>,
 }
@@ -37,9 +42,30 @@ impl Lifetime {
         Self {
             instance,
             replies,
+            upload: None,
+            download: None,
             revoked: watch::Sender::new(false),
             failed: Arc::default(),
         }
+    }
+
+    pub(crate) fn set_limits(&mut self, ip: Ipv4Addr, limits: Limits, packets: &Queue) {
+        let incoming = packets.clone();
+        let outgoing = self.replies.clone();
+        Pacer::configure(
+            &mut self.upload,
+            limits.upload_mbps,
+            self.revoked.subscribe(),
+            move |packet| incoming.enqueue(ip, packet),
+        );
+        Pacer::configure(
+            &mut self.download,
+            limits.download_mbps,
+            self.revoked.subscribe(),
+            move |packet| {
+                let _ = outgoing.try_send(packet);
+            },
+        );
     }
 
     pub(crate) async fn drain(self) -> Result<(), Rejection> {
@@ -99,9 +125,39 @@ impl Peers {
         self.0.lock().unwrap().clear();
     }
 
+    pub(crate) fn set_limits(
+        &self,
+        ip: Ipv4Addr,
+        limits: Limits,
+        packets: &Queue,
+    ) -> Result<(), Rejection> {
+        let mut peers = self.0.lock().unwrap();
+        let live = peers.get_mut(&ip).ok_or(Rejection::Unavailable)?;
+        live.set_limits(ip, limits, packets);
+        Ok(())
+    }
+
+    pub(crate) fn receive(&self, ip: Ipv4Addr, packets: &Queue, bytes: &[u8]) {
+        if let Some(live) = self.0.lock().unwrap().get(&ip) {
+            let packet = PacketEvent {
+                peer: live.instance,
+                bytes: bytes.to_vec(),
+            };
+            if let Some(pacer) = Pacer::active(&live.upload) {
+                pacer.push(packet);
+            } else {
+                packets.enqueue(ip, packet);
+            }
+        }
+    }
+
     pub(crate) fn reply(&self, ip: Ipv4Addr, packet: PacketEvent) -> bool {
         self.0.lock().unwrap().get(&ip).is_some_and(|live| {
-            live.instance == packet.peer && live.replies.try_send(packet).is_ok()
+            live.instance == packet.peer
+                && match Pacer::active(&live.download) {
+                    Some(pacer) => pacer.push(packet),
+                    None => live.replies.try_send(packet).is_ok(),
+                }
         })
     }
 
@@ -147,6 +203,85 @@ mod tests {
 
     thread_local! {
         pub(super) static FAIL_ID: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_flows_share_each_direction_but_not_other_devices() {
+        let peers = Peers::default();
+        let (packets, mut received) = Queue::new();
+        let (replies, mut sent) = mpsc::channel(256);
+        let first = Ipv4Addr::new(10, 83, 0, 2);
+        let second = Ipv4Addr::new(10, 83, 0, 3);
+        let phone = Lifetime::prepare(1).unwrap();
+        let tablet = Lifetime::prepare(2).unwrap();
+        peers.admit(first, Lifetime::new(phone, replies.clone()));
+        peers.admit(second, Lifetime::new(tablet, replies));
+        let limits = Limits {
+            download_mbps: 2,
+            upload_mbps: 1,
+        };
+        peers.set_limits(first, limits, &packets).unwrap();
+        let push = |ip, peer, tag| {
+            let mut bytes = vec![0; 1250];
+            // Alternate two ports, with a sequence number to check FIFO order.
+            bytes[21] = tag % 2;
+            bytes[24] = tag;
+            peers.receive(ip, &packets, &bytes);
+            peers.reply(ip, PacketEvent { peer, bytes })
+        };
+        for n in 0..50 {
+            assert!(push(first, phone, n));
+        }
+        assert!(push(second, tablet, 0));
+        assert_eq!(sent.try_recv().unwrap().peer, tablet);
+        assert_eq!(received.try_recv().unwrap().packet.peer, tablet);
+        let start = tokio::time::Instant::now();
+        for n in 0..50 {
+            assert_eq!(sent.recv().await.unwrap().bytes[24], n);
+        }
+        let elapsed = start.elapsed().as_millis();
+        assert!((238..=245).contains(&elapsed), "down: {elapsed} ms");
+        for n in 0..50 {
+            assert_eq!(received.recv().await.unwrap().packet.bytes[24], n);
+        }
+        let elapsed = start.elapsed().as_millis();
+        assert!((477..=500).contains(&elapsed), "up: {elapsed} ms");
+        // Lift the caps while packets are waiting. Preserve order and peer identity.
+        for n in 50..60 {
+            assert!(push(first, phone, n));
+        }
+        tokio::task::yield_now().await;
+        assert!(sent.len() < 10 && received.len() < 10);
+        peers
+            .set_limits(first, Limits::default(), &packets)
+            .unwrap();
+        let cleared = tokio::time::Instant::now();
+        for n in 50..60 {
+            assert_eq!(sent.recv().await.unwrap().bytes[24], n);
+            assert_eq!(received.recv().await.unwrap().packet.bytes[24], n);
+        }
+        assert!(cleared.elapsed().is_zero());
+        assert_eq!(peers.owner(first), Some(phone));
+        // After the FIFO drains, unlimited peers regain the full shared capacity.
+        for n in 0..=255 {
+            assert!(push(first, phone, n));
+        }
+        for n in 0..=255 {
+            assert_eq!(sent.try_recv().unwrap().bytes[24], n);
+            assert_eq!(received.try_recv().unwrap().packet.bytes[24], n);
+        }
+        peers.set_limits(first, limits, &packets).unwrap();
+        for n in 0..64 {
+            assert!(push(first, phone, n));
+        }
+        assert!(!push(first, phone, 64));
+        assert!(push(second, tablet, 1));
+        assert_eq!(sent.try_recv().unwrap().peer, tablet);
+        assert_eq!(received.try_recv().unwrap().packet.peer, tablet);
+        peers.revoke(first).unwrap().drain().await.unwrap();
+        assert!(sent.try_recv().is_err() && received.try_recv().is_err());
+        assert!(push(second, tablet, 1));
+        assert_eq!(sent.try_recv().unwrap().peer, tablet);
     }
 
     #[tokio::test]

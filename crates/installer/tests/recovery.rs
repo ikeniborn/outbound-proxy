@@ -859,6 +859,7 @@ impl Runner for Fixture {
                     d["tx_bytes"]=0.into();
                     d["rx_bytes"]=0.into();
                     if failure=="stale-device" {d["enabled"]=true.into();}
+                    if failure=="stale-limits" {d.as_object_mut().unwrap().remove("limits");}
                 }
                 let forwarding = match failure {
                     "gateway-no-data" => json!(false),
@@ -1873,6 +1874,8 @@ fn revoke(f: &Fixture) {
 fn gateway_refuses_foreign_layout_before_changing_a_verified_service() {
     let f = deployed_gateway();
     revoke(&f);
+    f.gateway_state.borrow_mut()["devices"][0]["limits"] =
+        json!({"download_mbps":20,"upload_mbps":5});
     f.action(&["status"]).unwrap();
     for failure in [
         "gateway-writer",
@@ -1884,6 +1887,7 @@ fn gateway_refuses_foreign_layout_before_changing_a_verified_service() {
         "gateway-extra",
         "gateway-peer",
         "stale-device",
+        "stale-limits",
     ] {
         f.failure.set(failure);
         f.action(&["status"]).expect_err(failure);

@@ -52,17 +52,25 @@ impl Queue {
         )
     }
 
-    pub(crate) fn push(&self, source: Ipv4Addr, peer: Instance, bytes: &[u8]) {
+    pub(crate) fn enqueue(&self, source: Ipv4Addr, packet: PacketEvent) {
         if let Ok(ticket) = self.budget.clone().try_acquire_owned() {
             let _ = self.tx.try_send(Queued {
                 source,
-                packet: PacketEvent {
-                    peer,
-                    bytes: bytes.to_vec(),
-                },
+                packet,
                 _ticket: ticket,
             });
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(&self, source: Ipv4Addr, peer: Instance, bytes: &[u8]) {
+        self.enqueue(
+            source,
+            PacketEvent {
+                peer,
+                bytes: bytes.to_vec(),
+            },
+        );
     }
 }
 
@@ -115,11 +123,9 @@ impl IpSend for Incoming {
         // GotaTun checks the authenticated peer against its unique /32 before
         // calling this adapter. Reject addresses revoked since that check.
         if let Some(IpAddr::V4(src)) = packet.source() {
-            if let Some(peer) = self.peers.owner(src) {
-                let bytes = packet.into_bytes();
-                if bytes.len() <= usize::from(MTU) {
-                    self.packets.push(src, peer, &bytes);
-                }
+            let bytes = packet.into_bytes();
+            if bytes.len() <= usize::from(MTU) {
+                self.peers.receive(src, &self.packets, &bytes);
             }
         }
         Ok(())

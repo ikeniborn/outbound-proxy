@@ -116,8 +116,9 @@ impl Gateway {
                 if !starting {
                     wire.add(record).await?;
                 }
-                self.peers
-                    .admit(record.ipv4, Lifetime::new(instance, wire.replies.clone()));
+                let mut live = Lifetime::new(instance, wire.replies.clone());
+                live.set_limits(record.ipv4, record.limits, &self.packets);
+                self.peers.admit(record.ipv4, live);
             }
         }
         Ok(())
@@ -160,6 +161,16 @@ impl Gateway {
         if !self.available {
             return Err(Rejection::Unavailable);
         }
+        let live_edit = match action {
+            Mutation::Limits { id, limits } if self.store.state.enabled => self
+                .store
+                .state
+                .devices
+                .iter()
+                .find(|d| d.id == id && d.enabled)
+                .map(|d| (d.ipv4, limits)),
+            _ => None,
+        };
         let next = self.store.state.changed(revision, action)?;
         let prepared = self.prepare(&next)?;
         let socket = if next.enabled && !self.store.state.enabled {
@@ -171,8 +182,18 @@ impl Gateway {
         // expose the stale durable view as a successful live status.
         self.available = false;
         let drain = self.revoke(&next).await;
-        self.store.commit(next)?;
+        if let Err(error) = self.store.commit(next) {
+            // A limit edit normally preserves the live peer. On ambiguous storage
+            // it must not keep sending at a potentially obsolete rate.
+            if let Some(live) = live_edit.and_then(|(ip, _)| self.peers.revoke(ip)) {
+                live.drain().await?;
+            }
+            return Err(error);
+        }
         drain?;
+        if let Some((ip, limits)) = live_edit {
+            self.peers.set_limits(ip, limits, &self.packets)?;
+        }
         self.activate(socket, prepared).await?;
         self.available = true;
         self.status().await
@@ -186,6 +207,7 @@ impl Gateway {
                 let id = match &change.action {
                     Mutation::Gateway { .. } | Mutation::Add { .. } => None,
                     Mutation::Enable { id, .. }
+                    | Mutation::Limits { id, .. }
                     | Mutation::Rekey { id, .. }
                     | Mutation::Delete { id } => Some(*id),
                 };

@@ -2,8 +2,9 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use gateway::Store;
-use gateway_api::{Mutation, Rejection};
+use gateway_api::{Limits, Mutation, Rejection};
 use gotatun::x25519::{PublicKey, StaticSecret};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     net::Ipv4Addr,
@@ -24,6 +25,119 @@ fn key() -> String {
 
 fn open(root: &Path) -> Store {
     Store::open(root, &Store::provision(root).unwrap()).unwrap()
+}
+
+#[test]
+fn limits_follow_the_device_and_preserve_unlimited_state_compatibility() {
+    let dir = private_dir();
+    let root = dir.path();
+    let path = root.join("state.json");
+    let mut store = open(root);
+    let server = store.status().server_public;
+    let public = key();
+    store.change(0, add("phone", &public)).unwrap();
+    store.change(1, add("tablet", &key())).unwrap();
+    let original = store.status();
+    let legacy = fs::read_to_string(&path).unwrap();
+    assert!(!legacy.contains("limits"));
+    drop(store);
+    let mut store = Store::open(root, &server).unwrap();
+    let limits = |id, download_mbps, upload_mbps| Mutation::Limits {
+        id,
+        limits: Limits {
+            download_mbps,
+            upload_mbps,
+        },
+    };
+    assert_eq!(store.change(1, limits(1, 5, 1)), Err(Rejection::Conflict));
+    for bad in [limits(3, 10, 0), limits(1, 10001, 0), limits(1, 0, 10001)] {
+        assert_eq!(store.change(2, bad), Err(Rejection::Invalid));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    store.change(2, limits(1, 5, 1)).unwrap();
+    let changed = store.status();
+    assert_eq!(changed.devices[0].ipv4, original.devices[0].ipv4);
+    assert_eq!(changed.devices[0].ipv6, original.devices[0].ipv6);
+    assert_eq!(changed.devices[1], original.devices[1]);
+    let settings = Limits {
+        download_mbps: 5,
+        upload_mbps: 1,
+    };
+    assert_eq!(changed.devices[0].limits, settings);
+    assert_eq!(
+        changed.devices[0].key_fingerprint,
+        STANDARD.encode(Sha256::digest(STANDARD.decode(&public).unwrap()))
+    );
+    assert!(fs::read_to_string(&path).unwrap().contains(&public));
+    assert!(!serde_json::to_string(&changed).unwrap().contains(&public));
+    drop(store);
+    assert_eq!(Store::verify(root).unwrap(), server);
+    let mut store = Store::open(root, &server).unwrap();
+    assert_eq!(store.status(), changed);
+    store.change(3, limits(1, 0, 0)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        legacy.replacen("\"revision\":2", "\"revision\":4", 1)
+    );
+    store
+        .change(
+            4,
+            Mutation::Enable {
+                id: 1,
+                enabled: false,
+            },
+        )
+        .unwrap();
+    store.change(5, limits(1, 5, 1)).unwrap();
+    store
+        .change(
+            6,
+            Mutation::Rekey {
+                id: 1,
+                public: key(),
+            },
+        )
+        .unwrap();
+    let row = &store.status().devices[0];
+    assert_eq!(row.limits, settings);
+    assert!(!row.enabled);
+    assert_ne!(row.key_fingerprint, changed.devices[0].key_fingerprint);
+    store.change(7, Mutation::Delete { id: 1 }).unwrap();
+    store.change(8, add("phone", &key())).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("limits"));
+}
+
+#[test]
+fn offline_verification_rejects_malformed_or_noncanonical_limits() {
+    let dir = private_dir();
+    let root = dir.path();
+    let path = root.join("state.json");
+    let mut store = open(root);
+    store.change(0, add("phone", &key())).unwrap();
+    store
+        .change(
+            1,
+            Mutation::Limits {
+                id: 1,
+                limits: Limits {
+                    download_mbps: 10000,
+                    upload_mbps: 0,
+                },
+            },
+        )
+        .unwrap();
+    drop(store);
+    Store::verify(root).unwrap();
+    let valid = fs::read_to_string(&path).unwrap();
+    for bad in [
+        valid.replace("10000", "10001"),
+        valid.replace("10000", "0"),
+        valid.replace(",\"upload_mbps\":0", ""),
+        valid.replace("\"upload_mbps\":0", "\"upload_mbps\":0,\"upload_mbps\":1"),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(Store::verify(root).is_err());
+    }
 }
 
 #[test]

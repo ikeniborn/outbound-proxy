@@ -2,7 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use gateway::{Gateway, PacketEvent, Packets, Store};
-use gateway_api::{read_frame, Ack, Instance, Mutation, Rejection};
+use gateway_api::{read_frame, Ack, Instance, Limits, Mutation, Rejection};
 use gotatun::{
     noise::{index_table::IndexTable, rate_limiter::RateLimiter, Tunn, TunnResult},
     packet::Packet,
@@ -117,6 +117,93 @@ async fn admit(client: &mut Client, queue: &mut Packets, slot: u8) -> Instance {
     let event = timeout(WAIT, queue.recv()).await.unwrap().unwrap();
     assert_eq!(event.bytes, packet(slot, 1));
     event.peer
+}
+
+#[tokio::test]
+async fn live_limits_pace_both_directions_without_replacing_the_tunnel() {
+    let (_dir, mut store, server, port) = fixture();
+    let mut phone = Client::new(server, port).await;
+    let mut tablet = Client::new(server, port).await;
+    store.change(0, phone.add("phone")).unwrap();
+    store.change(1, tablet.add("tablet")).unwrap();
+    store
+        .change(2, Mutation::Gateway { enabled: true })
+        .unwrap();
+    let (mut owner, mut packets) = Gateway::new(store, LOCAL).await.unwrap();
+    timeout(WAIT, phone.handshake()).await.unwrap();
+    timeout(WAIT, tablet.handshake()).await.unwrap();
+    let peer = admit(&mut phone, &mut packets, 2).await;
+    let other = admit(&mut tablet, &mut packets, 3).await;
+    let (a, mut proxy) = UnixStream::pair().unwrap();
+    let grants = owner.peers();
+    let grant = tokio::spawn(async move { grants.grant(peer, a).await });
+    assert_eq!(read_frame::<Ack>(&mut proxy).await.unwrap(), Ack::Active);
+    let limits = Limits {
+        download_mbps: 1,
+        upload_mbps: 1,
+    };
+    let result = owner
+        .apply(
+            3,
+            Mutation::Limits {
+                id: peer.id,
+                limits,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.devices[0].limits, limits);
+    assert!(result.devices[0].handshake_age_secs.is_some());
+    assert_eq!(admit(&mut phone, &mut packets, 2).await, peer);
+    assert_eq!(admit(&mut tablet, &mut packets, 3).await, other);
+    let large = |src, dst| {
+        let mut bytes = packet(src, dst);
+        bytes.resize(1250, 0);
+        bytes[2..4].copy_from_slice(&1250u16.to_be_bytes());
+        bytes
+    };
+    // At 1 Mbps, 12 packets take 120 ms less the initial burst.
+    let start = tokio::time::Instant::now();
+    for _ in 0..12 {
+        phone.send(&large(2, 1)).await;
+    }
+    for _ in 0..12 {
+        assert_eq!(
+            timeout(WAIT, packets.recv()).await.unwrap().unwrap().peer,
+            peer
+        );
+    }
+    assert!(start.elapsed() >= Duration::from_millis(95));
+    let start = tokio::time::Instant::now();
+    for _ in 0..12 {
+        assert!(packets.try_send(PacketEvent {
+            peer,
+            bytes: large(1, 2)
+        }));
+    }
+    for _ in 0..12 {
+        let TunnResult::WriteToTunnel(bytes) = timeout(WAIT, phone.receive()).await.unwrap() else {
+            panic!("missing paced reply");
+        };
+        assert_eq!(&bytes[..1250], large(1, 2));
+    }
+    assert!(start.elapsed() >= Duration::from_millis(95));
+    owner
+        .apply(
+            4,
+            Mutation::Limits {
+                id: peer.id,
+                limits: Limits::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(admit(&mut phone, &mut packets, 2).await, peer);
+    assert_eq!(admit(&mut tablet, &mut packets, 3).await, other);
+    // The same proxy work grant remains open across applying and lifting the cap.
+    assert!(matches!(proxy.try_read(&mut [0]), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    proxy.write_u8(1).await.unwrap();
+    timeout(WAIT, grant).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]

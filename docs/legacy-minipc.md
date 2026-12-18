@@ -106,6 +106,10 @@ sudo -n -H /usr/bin/docker compose up -d --no-deps --pull never proxy gateway
 
 ### Recover the site pair
 
+Before a planned downgrade to v0.2.0, [clear both speed limits](operations.md#set-device-speed-limits) on every device, including disabled devices.
+The older gateway rejects records that contain limits. Verify the stopped volume with the target gateway before starting it.
+If verification fails, keep ingress closed and use a compatible gateway to inspect the current state. Never edit the private state file by hand.
+
 On failure or interruption, acquire the same locks and restore maintenance isolation first.
 Check the private pending record, saved file hashes and exact container ownership. Stop and remove only the owned gateway publisher.
 Check UDP 51821 is free before returning to proxy-only operation.
