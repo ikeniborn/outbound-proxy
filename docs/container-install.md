@@ -15,6 +15,8 @@ Reserve host loopback port 18890 for management and 18888 for forwarding, or sel
 
 ## Install a pinned revision
 
+For a first installation, the [quick start](../README.md#docker-quick-start) pairs the v0.5.0 source archive with its verified image. The [architecture guide](architecture.md#listeners-and-management) lists the default listeners and optional networks.
+
 Copy the complete image reference from the passing PR or release check, including the registry name and index digest. Private images require Docker registry read access. Run the following commands from the reviewed checkout. An explicit channel tag is also accepted. The installer pulls that tag and records its immutable digest before replacing the current container.
 
 On Linux, use the administrative Docker context. Set the image value in the shell before running the command.
@@ -112,6 +114,8 @@ A verified automatic failover can change the selection.
 ## Recover or roll back offline
 
 Keep the same operator, Docker endpoint and private state directory for every action.
+
+**Before returning to an HTTPS-only build**, make a private catalog backup. Use the current version to select a working HTTPS route and remove all VLESS entries with the operator's approval. An older reader rejects a catalog containing even an inactive VLESS entry. If you cannot verify compatibility, keep the current version.
 
 **Before a downgrade to v0.3.0 or earlier**, check every upstream under [Configure DNS](operations.md#configure-vpn-dns).
 Older readers reject nondefault DNS settings in the proxy catalog. Keep a verified private backup with the current tools.
