@@ -1,119 +1,111 @@
-# Standalone outbound proxy
+# Outbound Proxy
 
-Outbound Proxy gives applications on one host a single HTTP proxy address. It forwards their requests through an authenticated HTTPS proxy or [VLESS over TCP](docs/operations.md#use-vless-over-tcp). Configure the upstream credentials once, then point each application at `http://127.0.0.1:18888`. When you switch upstreams, the applications keep the same settings.
+Give your browser, CLI tools and other applications one HTTP proxy address. Save your provider links in the local panel, then switch providers without changing each application. You can use an authenticated HTTPS proxy or a VLESS link over TCP.
 
-For remote access, the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) runs alongside the proxy on Linux Docker Engine.
-[Add a device](docs/operations.md#connect-one-wireguard-device) in the host panel and import one QR code or file in WireGuard. No application proxy setting is required.
-The selected upstream carries supported public IPv4 TCP and protected DNS. IPv6 and general UDP, including QUIC, are blocked.
-Forward only the gateway's UDP port at the router. Keep the proxy and panel private.
+| On the Docker host | Default address | Purpose |
+| --- | --- | --- |
+| Application proxy | `http://127.0.0.1:18888` | Send HTTP and HTTPS requests through the selected upstream. |
+| [Management panel](http://127.0.0.1:18890/) | `http://127.0.0.1:18890/` | Manage links, check availability and see live traffic. |
 
-In the WireGuard card, [configure VPN DNS per upstream](docs/operations.md#configure-vpn-dns).
-Keep Cloudflare or choose an encrypted provider for all names or selected domains. Test the server route and phone separately.
-HTTP proxy clients keep their existing name resolution behavior.
-
-In the same card, [limit download and upload speeds per device](docs/operations.md#set-device-speed-limits) without changing its profile.
-Keep a private copy of `outbound.conf` to [display the QR code or download the profile again](docs/operations.md#reopen-a-saved-profile).
-
-## Who it is for
-
-- **Developers** can send requests from a browser, CLI tool or other proxy-aware application through a chosen upstream without copying its credentials into each tool.
-- **Host administrators** can check several named upstreams, monitor traffic, rename entries and [set failover priority](docs/operations.md#automatic-failover) in the local panel.
-- **Operators of shared development hosts** can grant selected Docker containers or a permitted LAN subnet access to forwarding. With the default Docker installation, both forwarding and management are local to the host.
-
-## How a request reaches its destination
-
-On the Docker host, applications use the loopback forwarding address. Other PCs can use the host's LAN address when LAN forwarding is enabled. For Docker clients, the diagram shows two alternative deployments. Each client uses the proxy address on its own bridge. The management panel stays on host loopback.
-
-```mermaid
-flowchart TD
-    remote["Remote device"] -->|"WireGuard over UDP"| gateway["Optional Linux gateway"]
-    gateway -->|"Private socket for TCP and DNS"| proxy
-    app["Application on the Docker host"] -->|"127.0.0.1:18888"| proxy
-    pc["Other PC in the allowed LAN subnet"] -->|"Host LAN IP and forwarding port"| lan["Host LAN rule"]
-    lan --> proxy
-    subgraph clients["Docker client access by deployment"]
-        standard["Client on installer bridge"] --> bridge["outbound-proxy-clients (172.29.241.0/28)"]
-        minipc["Client on MiniPC bridge"] --> miniBridge["MiniPC client network"]
-    end
-    bridge -->|"172.29.241.2:18888"| proxy
-    miniBridge -->|"Configured client address, port 18888"| proxy
-    operator["Operator's browser on the host"] -->|"127.0.0.1:18890"| panel
-    subgraph service["Outbound Proxy container"]
-        panel["Management panel"] -. enables forwarding .-> proxy["Rust HTTP and CONNECT proxy"]
-    end
-    proxy -->|"HTTPS or VLESS over TCP"| upstream["Selected upstream"]
-    upstream --> site["Destination site"]
-```
-
-HTTPS verifies the upstream certificate and hostname before sending credentials. VLESS uses TLS or REALITY.
-If that path fails, the request fails. The proxy never connects directly to the destination or retries the request.
-Automatic failover can change the route for later requests.
+Both addresses stay local by default. Anyone who can reach the panel locally can change routes. Keep it private.
+If you already have the service running, [add your first upstream](#enable-forwarding).
 
 ## Docker quick start
 
-Use a reviewed release with a successful **Publish verified image** run, or a separately verified local build.
-The [image guide](docs/image-channels.md) explains how to select a matching source revision and immutable image.
-Older releases can contain a different runtime. A moving tag such as `stable` can still point to an older release.
+For a new installation, use a local Docker Engine 28+ or Docker Desktop with Linux containers and Compose 2.33.1+.
+Reserve TCP ports 18888 and 18890 and Docker subnet `172.29.240.0/28`. Check the [host tools and permissions](docs/container-install.md).
+For the existing managed MiniPC, use the [site runbook](docs/legacy-minipc.md) instead.
 
-1. Extract the matching trusted source archive. Open a terminal in the directory containing `compose.yaml`.
-2. Select a local Docker Engine 28+ or Docker Desktop with Linux containers and Compose 2.33.1+.
-3. Reserve ports 18888 and 18890 and subnet `172.29.240.0/28`. Check [host tools and permissions](docs/container-install.md) first.
-4. Sign in to GHCR in the installing account's Docker context if the package is private.
-5. Copy the full image reference ending in `@sha256:` and 64 hexadecimal digits from the publisher summary.
+1. Download and extract the [v0.5.0 source archive](https://github.com/ikeniborn/outbound-proxy/archive/refs/tags/v0.5.0.zip). Open a terminal in the folder containing `compose.yaml`.
+2. Run the commands for your platform below. They use the [verified v0.5.0 image](https://github.com/ikeniborn/outbound-proxy/actions/runs/50321626662). The wrapper checks the installer against the source archive. No Rust toolchain is required.
+3. Keep the matching source folder and image for updates and [offline recovery](docs/container-install.md#recover-or-roll-back-offline).
 
-The image provides the Rust installer. The wrapper checks its digest against `scripts/installer.sha256` before running it.
-No language toolchain is required on the Docker host. Keep each reviewed checkout and image available for offline recovery.
-Existing native installations are outside this workflow. Leave their services and data intact.
-For a site-owned deployment, follow [MiniPC operations](docs/legacy-minipc.md) instead of the quick start.
+The `stable` tag can point to an older release. For a different version, use its matching [source revision and image digest](docs/image-channels.md).
 
 ### Linux Engine
 
 ```bash
-read -r -p 'Reviewed image reference: ' IMAGE
+IMAGE='ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0dc32486cd189e1ccd7d20e89606b03fd87'
 sudo sh scripts/docker-proxy.sh install --image "$IMAGE"
 sudo sh scripts/docker-proxy.sh status
 ```
 
 ### macOS Desktop
 
-Run as the signed-in Desktop user.
+Run as the signed-in Docker Desktop user.
 
 ```bash
-read -r -p 'Reviewed image reference: ' IMAGE
+IMAGE='ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0dc32486cd189e1ccd7d20e89606b03fd87'
 sh scripts/docker-proxy.sh install --image "$IMAGE"
 sh scripts/docker-proxy.sh status
 ```
 
 ### Windows Desktop
 
-Use Windows PowerShell 5.1 or later under the Desktop account. Local-only installation uses a regular session.
+Use Windows PowerShell 5.1 or later under the Docker Desktop account. Local-only installation uses a regular session.
 
 ```powershell
-$Image = Read-Host 'Reviewed image reference'
+$Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0dc32486cd189e1ccd7d20e89606b03fd87'
 .\scripts\docker-proxy.ps1 install -Image $Image
 .\scripts\docker-proxy.ps1 status
 ```
 
-### Enable forwarding
+## Enable forwarding
 
-Open [the local panel](http://127.0.0.1:18890/). Add an HTTPS or VLESS upstream, check it, select it and enable forwarding.
-The browser opens a local session without pairing. Disable forwarding to stop new connections while keeping the panel available.
+1. Open the [local panel](http://127.0.0.1:18890/) on the Docker host. It opens a local session without pairing.
+2. Choose **Add upstream**. Enter a short name such as `office` and paste the complete provider link. Choose **Save upstream**.
+   - **HTTPS** uses a link like `https://user:password@proxy.example:443`. Replace the example with your provider's actual URI.
+   - **VLESS** supports TCP with TLS, REALITY or REALITY with Vision. Check the [required link parameters](docs/operations.md#use-vless-over-tcp).
+3. Click **Check** in the new row. Wait for **Available**, then choose **Select** and **Enable forwarding**.
+4. Set the application's HTTP proxy to `http://127.0.0.1:18888`. Use the same address for HTTPS traffic. Keep your existing bypass settings.
 
-Test from the host. A successful request prints `200 200` for CONNECT and the HTTPS response.
-Set your application's HTTP proxy to `http://127.0.0.1:18888` and preserve its bypass settings.
+Treat provider links as passwords. Keep them out of terminal arguments, logs and screenshots.
+
+### Test from the host
+
+On Linux or macOS, run the following command.
 
 ```bash
 curl -q --noproxy unused.invalid --proxy http://127.0.0.1:18888 --max-time 15 -sS -o /dev/null -w '%{http_connect} %{http_code}\n' https://example.com/
 ```
 
+On Windows, run this command in PowerShell.
+
 ```powershell
 curl.exe -q --noproxy unused.invalid --proxy http://127.0.0.1:18888 --max-time 15 -sS -o NUL -w '%{http_connect} %{http_code}\n' https://example.com/
 ```
 
-## Operator guides
+Expect `200 200`. The first status confirms the CONNECT tunnel. The second confirms the HTTPS response.
+If the test fails, check **Selected upstream**, **Forwarding** and the published port. [Availability](docs/operations.md#read-upstream-availability) and forwarding are separate checks.
+**Disable forwarding** stops forwarding and leaves the panel available.
 
-- [Manage the catalog, CLI, panel and availability measurements](docs/operations.md)
-- [Install, change host access, recover an interrupted update or roll back offline](docs/container-install.md)
-- [Check Windows LAN policy](docs/windows-lan.md)
-- [Select an image, maintain installer pins or review a build](docs/image-channels.md)
-- [Review platform coverage, historical evidence and pending qualification](docs/container-acceptance.md)
+## Manage upstreams
+
+| Goal | What to do in the panel |
+| --- | --- |
+| Rename a link | Choose **Edit**, change the name and leave the URI blank. Save to keep the credentials, priority and VPN DNS policy. |
+| Set the backup order | Use the **Priority** arrows. Position 1 comes first. Moving an entry leaves the current connection in place. |
+| Switch immediately | Choose **Select**. A route change can close existing connections. |
+| Switch after an outage | Enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
+| Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
+
+For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. When `office` recovers, choose **Select** to return.
+With WireGuard installed, [automatic failover](docs/operations.md#automatic-failover) skips entries with different VPN DNS settings.
+
+## Connect other clients
+
+- **Docker containers** use the [dedicated client bridge](docs/container-install.md#docker-clients-and-inventory). The standard address is `http://172.29.241.2:18888`. Inside a client container, `127.0.0.1` points to that container.
+- **Other computers** can use a permitted LAN address after you configure forwarding on [Linux](docs/container-install.md#lan-forwarding-on-linux-engine), [Windows](docs/windows-lan.md) or [macOS](docs/container-install.md#lan-forwarding-on-macos-desktop).
+- **Remote devices** can use the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) on Linux Engine. [Enroll each device](docs/operations.md#connect-one-wireguard-device) with a QR code or profile. Forward only the gateway's UDP port at the router. Keep TCP 18888 and 18890 private.
+
+WireGuard carries permitted public IPv4 TCP and protected DNS. IPv6, ICMP and other UDP traffic, including QUIC, are blocked.
+[VPN DNS policies](docs/operations.md#configure-vpn-dns) apply to WireGuard clients. Ordinary HTTP proxy applications can still resolve names locally.
+
+## How a request reaches its destination
+
+The proxy forwards each request through the selected provider. If that path fails, the request fails. The proxy never retries it or connects directly to the destination. A later request can use a new route after failover.
+
+- [Architecture and data flow](docs/architecture.md) covers the components, routing decisions and recovery boundaries.
+- [Operations](docs/operations.md) covers the CLI, [traffic counters](docs/operations.md#read-upstream-traffic), [device speed limits](docs/operations.md#set-device-speed-limits) and [saved profiles](docs/operations.md#reopen-a-saved-profile).
+- [Installation and recovery](docs/container-install.md) covers updates, backups and rollback. Before returning to an HTTPS-only version, select HTTPS and remove VLESS entries.
+- [Image verification](docs/image-channels.md) and [acceptance results](docs/container-acceptance.md) describe the checks and platform limitations.

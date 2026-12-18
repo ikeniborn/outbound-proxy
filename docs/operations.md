@@ -7,6 +7,7 @@ Local access can change routes. Do not expose the panel through a reverse proxy 
 ## Add an upstream and verify the route
 
 Use a distinct name and an authenticated HTTPS URI or a [VLESS link](#use-vless-over-tcp).
+Start the name with an ASCII letter or digit. Use up to 64 characters from `A–Z`, `a–z`, `0–9`, `_`, `.` and `-`.
 The HTTPS port defaults to 443. Supply a nondefault port explicitly.
 Use the editor or the CLI's hidden prompt. For automation, pass one line on protected standard input.
 Keep the URI out of arguments, logs and shell history.
@@ -53,6 +54,8 @@ Select **Edit** to rename an entry. Leave the URI blank to preserve the link.
 The saved selection, priority and VPN DNS policy follow the new name. An active VPN route refresh can reconnect device flows.
 A duplicate name rejects the entire edit. Replacing the active URI while forwarding requires a successful check.
 
+After a change from the CLI or another tab, choose **Refresh status** before editing. The automatic measurements refresh independently of the saved list order.
+
 ## Use VLESS over TCP
 
 Paste the complete provider link into **HTTPS or VLESS URI**. Treat the link as a password.
@@ -66,6 +69,7 @@ The optional fragment after `#` does not set the panel name.
 | REALITY with Vision | Add `flow=xtls-rprx-vision` to the REALITY parameters. |
 
 Use `type=tcp` or `type=raw` and `encryption=none`. The default fingerprint is `chrome`.
+Custom ALPN values apply to TLS only. The REALITY adapter does not forward them to Xray.
 The panel rejects unencrypted transport, disabled certificate verification and unsupported options.
 VLESS carries the existing HTTP, CONNECT and gateway TCP paths. It adds no UDP listener or system VPN interface.
 
@@ -293,6 +297,8 @@ After a failure it waits three seconds and probes again. Two failures trigger a 
 With WireGuard installed, the search skips entries whose saved VPN DNS settings differ from the active entry, even when the gateway is off.
 The first compatible verified alternate becomes active. If none qualify, the saved selection remains. A recovered higher-priority entry never preempts a healthy route. Use **Select** to switch back manually.
 Disabling forwarding suspends automatic checks. Hourly measurements and manual checks remain independent.
+
+For example, arrange `office`, `backup` and `travel` in that order. If `travel` is selected and fails twice, the search starts at `office`. A healthy `backup` wins if `office` fails or has incompatible VPN DNS settings. See the [selection diagram](architecture.md#selection-and-failover).
 
 ```bash
 sudo docker exec outbound-proxy-proxy-1 outbound-proxy failover on
