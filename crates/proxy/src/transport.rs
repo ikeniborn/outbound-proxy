@@ -1,8 +1,9 @@
-//! Single-use HTTPS proxy connections. No request pooling or retries.
+//! Single-use proxy connections. No request pooling or retries.
 
 use crate::{
     catalog::{parse_uri, Endpoint, Entry},
     forward::tunnel_ready,
+    upstream::{Channels, Stream},
     Error,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -34,7 +35,10 @@ pub(crate) const SETUP: Duration = Duration::from_secs(15);
 pub(crate) const HEAD_LIMIT: usize = 32768;
 
 #[derive(Clone)]
-pub struct Transport(TlsConnector);
+pub struct Transport {
+    tls_connector: TlsConnector,
+    pub(crate) channels: Arc<Channels>,
+}
 
 pub async fn connect(entry: &Entry) -> Result<TlsStream<TcpStream>, Error> {
     Transport::system()?.connect(entry).await
@@ -75,7 +79,10 @@ impl Transport {
         .map_err(|_| Error::TrustRoots)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        Ok(Self(TlsConnector::from(Arc::new(config))))
+        Ok(Self {
+            tls_connector: TlsConnector::from(Arc::new(config)),
+            channels: Arc::default(),
+        })
     }
 
     pub(crate) async fn tls<S: AsyncRead + AsyncWrite + Unpin>(
@@ -84,10 +91,16 @@ impl Transport {
         io: S,
     ) -> Result<TlsStream<S>, Error> {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::InvalidUri)?;
-        self.0.connect(name, io).await.map_err(|_| Error::Upstream)
+        self.tls_connector
+            .connect(name, io)
+            .await
+            .map_err(|_| Error::Upstream)
     }
 
     async fn dial(&self, endpoint: &Endpoint) -> Result<TlsStream<TcpStream>, Error> {
+        if endpoint.vless.is_some() {
+            return Err(Error::InvalidUri);
+        }
         let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
             .await
             .map_err(|_| Error::Upstream)?;
@@ -101,15 +114,27 @@ impl Transport {
     pub(crate) async fn authenticated(
         &self,
         entry: &Entry,
-    ) -> Result<(TlsStream<TcpStream>, HeaderValue), Error> {
+    ) -> Result<(Stream, Option<HeaderValue>), Error> {
         let endpoint = parse_uri(&entry.uri)?;
+        let channel = self.channels.get(entry);
+        if let Some(vless) = &endpoint.vless {
+            let stream = bounded(SETUP, channel.vless(vless)).await?;
+            return Ok((stream, None));
+        }
         let tls = bounded(SETUP, self.dial(&endpoint)).await?;
-        Ok((tls, authorization(&endpoint)?))
+        Ok((Stream::https(tls, channel), Some(authorization(&endpoint)?)))
     }
 
     /// The caller resolves DNS and times the TCP dial separately.
     pub async fn measure_connect(&self, entry: &Entry, tcp: TcpStream) -> Result<Duration, Error> {
         let endpoint = parse_uri(&entry.uri)?;
+        if endpoint.vless.is_some() {
+            // Local HTTP CONNECT alone cannot prove VLESS authentication.
+            drop(tcp);
+            let start = Instant::now();
+            bounded(MEASURE, self.probe(entry)).await?;
+            return Ok(start.elapsed());
+        }
         let tls = bounded(MEASURE, self.tls(&endpoint.host, tcp)).await?;
         let auth = authorization(&endpoint)?;
         let start = Instant::now();
@@ -123,7 +148,7 @@ impl Transport {
     pub async fn probe(&self, entry: &Entry) -> Result<(), Error> {
         bounded(SETUP, async {
             let (tls, auth) = self.authenticated(entry).await?;
-            self.check_tunnel(tls, Some(auth)).await
+            self.check_tunnel(tls, auth).await
         })
         .await
     }

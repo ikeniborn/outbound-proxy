@@ -13,6 +13,7 @@ pub mod panel;
 pub mod runtime;
 pub mod store;
 pub mod transport;
+mod upstream;
 pub mod vpn;
 mod wireguard;
 
@@ -66,7 +67,7 @@ impl std::fmt::Display for Error {
             Self::ReservedPanelPort => "Forwarding port 18890 is reserved for the browser panel",
             Self::InvalidPort => "Invalid or reserved forwarding port",
             Self::InvalidName => "Invalid upstream name",
-            Self::InvalidUri => "Invalid upstream HTTPS URI",
+            Self::InvalidUri => "Invalid HTTPS or VLESS URI",
             Self::Duplicate => "Duplicate upstream name or endpoint",
             Self::UnknownSelection => "Selected upstream must be in the catalog",
             Self::MissingSelection => "Select an upstream before enabling forwarding",

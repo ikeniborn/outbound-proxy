@@ -31,6 +31,7 @@ pub struct Endpoint {
     pub port: u16,
     pub username: String,
     pub password: String,
+    pub(crate) vless: Option<gateway_api::Vless>,
 }
 
 impl std::fmt::Debug for State {
@@ -126,6 +127,16 @@ fn credential(raw: &str) -> Result<String, Error> {
 
 /// Decode only for endpoint comparison and use. Preserve the stored URI verbatim.
 pub fn parse_uri(uri: &str) -> Result<Endpoint, Error> {
+    if uri.starts_with("vless://") {
+        let v = gateway_api::Vless::parse(uri).ok_or(Error::InvalidUri)?;
+        return Ok(Endpoint {
+            host: v.host.clone(),
+            port: v.port,
+            username: String::new(),
+            password: String::new(),
+            vless: Some(v),
+        });
+    }
     let (scheme, authority) = uri.split_once("://").ok_or(Error::InvalidUri)?;
     if !scheme.eq_ignore_ascii_case("https")
         || !uri.bytes().all(|c| c.is_ascii_graphic())
@@ -158,6 +169,7 @@ pub fn parse_uri(uri: &str) -> Result<Endpoint, Error> {
         port,
         username: credential(username)?,
         password: credential(password)?,
+        vless: None,
     })
 }
 

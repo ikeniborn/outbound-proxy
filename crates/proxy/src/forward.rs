@@ -1,5 +1,6 @@
 //! One HTTP transaction or one full-duplex CONNECT tunnel per admitted socket.
 
+use crate::upstream::Stream;
 use crate::{
     catalog::Entry,
     transport::{self, bounded, Transport, HEAD_LIMIT, SETUP},
@@ -33,11 +34,10 @@ use tokio::{
     sync::{mpsc, oneshot, Semaphore},
     time::{timeout, timeout_at, Instant},
 };
-use tokio_rustls::client::TlsStream;
 
 const IDLE: Duration = Duration::from_secs(600);
 type Reply = Response<BoxBody<Bytes, hyper::Error>>;
-type Upstream = TokioIo<TlsStream<TcpStream>>;
+type Upstream = TokioIo<Stream>;
 type Tunnel = hyper::client::conn::http1::Parts<Upstream>;
 type Driver = hyper::client::conn::http1::Connection<TokioIo<HttpUpstream>, Upload>;
 
@@ -229,7 +229,7 @@ impl Body for Upload {
     }
 }
 
-struct HttpUpstream<S = TlsStream<TcpStream>> {
+struct HttpUpstream<S = Stream> {
     tls: S,
     head: Option<HeadCheck>,
     ended: Arc<AtomicBool>,
@@ -527,16 +527,18 @@ async fn relay(
     if request.method() == Method::CONNECT {
         let target = request.uri().authority().ok_or(Error::InvalidUri)?;
         let (status, upstream) =
-            bounded(SETUP, transport::tunnel(tls, target.as_str(), Some(auth))).await?;
+            bounded(SETUP, transport::tunnel(tls, target.as_str(), auth)).await?;
         if tunnel_ready(status.as_u16()) {
             tunnel.set(upstream).map_err(|_| Error::Upstream)?;
         }
         return Ok(empty(status));
     }
 
-    request
-        .headers_mut()
-        .insert(header::PROXY_AUTHORIZATION, auth);
+    if let Some(auth) = auth {
+        request
+            .headers_mut()
+            .insert(header::PROXY_AUTHORIZATION, auth);
+    }
     let ended = Arc::new(AtomicBool::new(request.body().is_end_stream()));
     let (flushed, uploaded) = oneshot::channel();
     let stream = HttpUpstream {

@@ -44,7 +44,11 @@ pub fn assets() -> Result<BTreeMap<String, Vec<u8>>> {
         (
             "docs/security",
             "licenses",
-            &["qr-encoder-license.txt", "rust-notices.txt"][..],
+            &[
+                "xray-license.txt",
+                "qr-encoder-license.txt",
+                "rust-notices.txt",
+            ][..],
         ),
     ] {
         for name in files {
@@ -82,6 +86,19 @@ pub fn sha256(bytes: &[u8]) -> String {
         write!(hash, "{b:02x}").unwrap();
     }
     hash
+}
+
+pub fn xray_pin(arch: &str) -> Result<String> {
+    let manifest = fs::read_to_string("scripts/xray.sha256")?;
+    let suffix = format!("  {arch}");
+    let mut hashes = manifest
+        .lines()
+        .filter_map(|line| line.strip_suffix(&suffix));
+    let digest = hashes.next().ok_or("Missing Xray pin")?;
+    if hashes.next().is_some() || !hex(digest, 64) {
+        return Err("Invalid Xray pin".into());
+    }
+    Ok(digest.into())
 }
 
 pub fn ca_pin(manifest: &str) -> Result<&str> {
@@ -277,7 +294,9 @@ impl Layout<'_> {
         }
         let config = self.blob(&manifest.config, CONFIG)?;
         let assets = assets()?;
+        let xray = xray_pin(arch)?;
         let mut files = runtime(arch, pins, ca, &assets)?;
+        files.insert("usr/local/bin/xray".into(), File::Pinned(0o755, &xray));
         let compressed = self.blob(&manifest.layers[0], LAYER)?;
         let mut decoder = GzDecoder::new(compressed.as_slice());
         let mut raw = Vec::new();
