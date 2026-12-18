@@ -53,6 +53,10 @@ table { border-collapse: collapse; width: 100%; margin-top: 1rem; text-align: le
 th, td { padding: .65rem .55rem; border-top: 1px solid #dce4e5; }
 thead th { background: #f4f7f7; color: var(--muted); font-size: .82rem; }
 .health { min-width: 13rem; font-variant-numeric: tabular-nums; }
+#upstreams td:first-child { white-space: nowrap; }
+#upstreams td:first-child button { padding: .35rem .5rem; }
+#upstreams small { display: block; }
+#upstreams .wg-traffic { min-width: 14rem; }
 .health strong { display: block; }
 .health .available { color: var(--accent); }
 .health .unavailable { color: #a33324; }

@@ -149,6 +149,9 @@ pub struct Row {
     host: String,
     port: u16,
     checking: bool,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub protocol: &'static str,
     health: Option<Health>,
 }
 
@@ -168,6 +171,13 @@ impl Slot {
                 host: endpoint.host.clone(),
                 port: endpoint.port,
                 checking: false,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                protocol: if endpoint.vless.is_some() {
+                    "VLESS"
+                } else {
+                    "HTTPS"
+                },
                 health: None,
             },
             due: 0,
@@ -239,7 +249,14 @@ impl Monitor {
     }
 
     pub fn snapshot(&self) -> Vec<Row> {
-        self.slots().iter().map(|slot| slot.row.clone()).collect()
+        self.slots()
+            .iter()
+            .map(|slot| {
+                let mut row = slot.row.clone();
+                (row.rx_bytes, row.tx_bytes) = self.transport.channels.get(&slot.entry).totals();
+                row
+            })
+            .collect()
     }
 
     /// Spawn once after boot. Aborting this task cancels the active measurement.

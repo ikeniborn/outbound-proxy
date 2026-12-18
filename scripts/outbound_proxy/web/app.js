@@ -9,6 +9,97 @@ let healthTimer;
 let healthRows = [];
 let dockerEnabled;
 
+const historyMs = 5 * 60 * 1000;
+const upstreamTraffic = new Map();
+const healthInterval = 15000;
+let upstreamExpiry;
+
+function sampleTraffic(traffic, device, enabled, now, pollMs) {
+  const {id, rx_bytes: rx, tx_bytes: tx} = device;
+  if (document.hidden || !enabled
+      || !Number.isSafeInteger(rx) || !Number.isSafeInteger(tx) || rx < 0 || tx < 0) {
+    traffic.delete(id);
+    return [];
+  }
+  const last = traffic.get(id);
+  const elapsed = last ? now - last.time : 0;
+  if (!last || rx < last.rx || tx < last.tx || elapsed < 0 || elapsed >= 2 * pollMs) {
+    traffic.set(id, {time: now, rx, tx, points: []});
+    return [];
+  }
+  // A settings response and its immediate refresh can arrive almost together.
+  if (elapsed < 1000) return last.points;
+  const points = last.points;
+  points.push({
+    start: last.time, end: now,
+    rx: (rx - last.rx) * 1000 / elapsed, tx: (tx - last.tx) * 1000 / elapsed
+  });
+  while (points[0].end <= now - historyMs) points.shift();
+  traffic.set(id, {time: now, rx, tx, points});
+  return points;
+}
+
+function bytes(value) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return Number(value.toFixed(value < 10 ? 2 : 1)) + " " + units[unit];
+}
+
+function trafficChart(points, direction) {
+  const svg = tag => document.createElementNS("http://www.w3.org/2000/svg", tag);
+  const chart = svg("svg");
+  chart.setAttribute("viewBox", "0 0 120 32");
+  chart.setAttribute("preserveAspectRatio", "none");
+  chart.setAttribute("role", "img");
+  const peak = Math.max(...points.map(point => point[direction]));
+  const title = svg("title");
+  title.textContent = direction.toUpperCase() + " · Last 5 min · Peak " + bytes(peak) + "/s";
+  chart.setAttribute("aria-label", title.textContent);
+
+  // Each step spans its measured interval. Leave unsampled time blank.
+  const now = points.at(-1).end;
+  const x = time => (116 * Math.max(0, 1 - (now - time) / historyMs)).toFixed(2);
+  const y = point => peak ? (29 - 26 * point[direction] / peak).toFixed(2) : 29;
+  const start = x(points[0].start);
+  const path = "M" + start + " " + points.map(p => y(p) + " H" + x(p.end)).join(" V");
+  const area = svg("path"), line = svg("path"), latest = svg("path");
+  area.setAttribute("d", path + " V29 H" + start + " Z");
+  line.setAttribute("d", path);
+  latest.setAttribute("d", "M116 " + y(points.at(-1)) + " h0");
+  chart.append(title, area, line, latest);
+  return chart;
+}
+
+function trafficRow(direction, total, points) {
+  const row = document.createElement("div");
+  row.className = "wg-" + direction;
+  const label = document.createElement("span");
+  label.textContent = direction.toUpperCase();
+  const rate = document.createElement("strong");
+  rate.className = "wg-rate";
+  rate.textContent = points.length ? bytes(points.at(-1)[direction]) + "/s" : "—";
+  const volume = document.createElement("small");
+  volume.textContent = bytes(total) + " total";
+  if (Number.isSafeInteger(total)) volume.title = total + " B";
+  row.append(label, rate, volume);
+  if (points.length) row.append(trafficChart(points, direction));
+  return row;
+}
+
+function clearUpstreamRates() {
+  clearTimeout(upstreamExpiry);
+  upstreamTraffic.clear();
+  for (const {traffic} of healthRows) traffic.textContent = "—";
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearUpstreamRates();
+});
+
 function notice(text, failed = false) {
   el("notice").textContent = text;
   el("notice").classList.toggle("error", failed);
@@ -29,6 +120,7 @@ async function request(path, data) {
   if (response.status === 403) {
     const wasSignedIn = Boolean(csrf);
     csrf = "";
+    clearUpstreamRates();
     window.wireguard?.reset();
     el("panel").hidden = true;
     el("login").hidden = localSession;
@@ -73,7 +165,7 @@ async function refreshHealth() {
   clearTimeout(healthTimer);
   if (!csrf || !rows.length) return;
   if (document.hidden || el("editor").open) {
-    healthTimer = setTimeout(refreshHealth, 15000);
+    healthTimer = setTimeout(refreshHealth, healthInterval);
     return;
   }
   try {
@@ -81,15 +173,27 @@ async function refreshHealth() {
     if (rows !== healthRows) return;
     checking(state.rows.some(item => item.checking), state.rows.every(item => item.checking));
     const results = new Map(state.rows.map(item => [item.name, item]));
-    for (const {entry, cell, button} of rows) {
+    clearTimeout(upstreamExpiry);
+    upstreamExpiry = setTimeout(clearUpstreamRates, 2 * healthInterval);
+    const now = performance.now();
+    for (const {entry, cell, button, traffic, protocol} of rows) {
       const current = results.get(entry.name);
       const matches = current && current.host === entry.host && current.port === entry.port;
+      if (matches && !document.hidden) {
+        protocol.textContent = current.protocol;
+        const points = sampleTraffic(upstreamTraffic, {...current, id: entry.name}, true, now, healthInterval);
+        traffic.replaceChildren(trafficRow("rx", current.rx_bytes, points), trafficRow("tx", current.tx_bytes, points));
+      } else {
+        upstreamTraffic.delete(entry.name);
+        traffic.textContent = "—";
+      }
       button.disabled = Boolean(matches && current.checking);
       if (button.disabled) cell.textContent = "Checking…";
       else showHealth(cell, matches ? current.health : null);
     }
   } catch (error) {
     if (rows !== healthRows) return;
+    clearUpstreamRates();
     if (!csrf) {
       // Sessions expire before the next hourly measurement. Repeat the normal sign-in.
       await reopen();
@@ -101,7 +205,7 @@ async function refreshHealth() {
       cell.textContent = "No data";
     }
   }
-  if (rows === healthRows) healthTimer = setTimeout(refreshHealth, el("check-all").disabled ? 1000 : 15000);
+  if (rows === healthRows) healthTimer = setTimeout(refreshHealth, el("check-all").disabled ? 1000 : healthInterval);
 }
 
 function checkHealth(action) {
@@ -113,7 +217,7 @@ function checkHealth(action) {
   });
 }
 
-function rowFor(entry) {
+function rowFor(entry, index, entries) {
   const row = document.createElement("tr");
   const name = document.createElement("th");
   name.scope = "row";
@@ -121,6 +225,13 @@ function rowFor(entry) {
   const host = entry.host.includes(":") ? "[" + entry.host + "]" : entry.host;
   const endpoint = document.createElement("td");
   endpoint.textContent = host + ":" + entry.port;
+  const protocol = document.createElement("small");
+  endpoint.append(protocol);
+  const traffic = document.createElement("td");
+  traffic.className = "wg-traffic";
+  traffic.textContent = "—";
+  const priority = document.createElement("td");
+  priority.textContent = index + 1;
   const actions = document.createElement("td");
   function addButton(label, click) {
     const button = document.createElement("button");
@@ -130,6 +241,13 @@ function rowFor(entry) {
     button.addEventListener("click", click);
     actions.append(button);
     return button;
+  }
+  for (const [label, delta] of [["↑", -1], ["↓", 1]]) {
+    const position = index + 1 + delta;
+    const move = addButton(label, () => mutate({action: "priority", name: entry.name, position}));
+    move.disabled = position < 1 || position > entries.length;
+    move.setAttribute("aria-label", "Move " + entry.name + (delta < 0 ? " up" : " down"));
+    priority.append(move);
   }
   const button = addButton("Check", () => checkHealth({action: "check", name: entry.name}));
   const select = addButton("Select", () => mutate({action: "use", name: entry.name}));
@@ -142,8 +260,8 @@ function rowFor(entry) {
   const cell = document.createElement("td");
   cell.className = "health";
   showHealth(cell, null);
-  healthRows.push({entry, cell, button, select, remove});
-  row.append(name, endpoint, cell, actions);
+  healthRows.push({entry, cell, button, select, remove, traffic, protocol});
+  row.append(priority, name, endpoint, cell, traffic, actions);
   return row;
 }
 
@@ -209,6 +327,9 @@ function draw(state, updatedUpstream) {
   const replaced = updatedUpstream === state.selected || dockerEnabled !== state.docker
     || previous?.host !== current?.host || previous?.port !== current?.port;
   dockerEnabled = state.docker;
+  for (const key of upstreamTraffic.keys()) {
+    if (key === updatedUpstream || !state.upstreams.some(entry => entry.name === key)) upstreamTraffic.delete(key);
+  }
   healthRows = [];
   el("upstreams").replaceChildren(...state.upstreams.map(rowFor));
   showSelection(state.selected);
@@ -244,7 +365,7 @@ async function mutate(action) {
     try {
       const state = await request("/api/action", action);
       // The public endpoint cannot reveal a change to the saved credentials.
-      draw(state, action.action === "update" && action.uri ? action.name : undefined);
+      draw(state, action.action === "update" && action.uri ? (action.new_name || action.name) : undefined);
     } catch (failure) {
       if (csrf) {
         try {
@@ -263,10 +384,9 @@ function openEditor(name) {
   const update = name !== null;
   el("editor-title").textContent = update ? "Edit upstream" : "Add upstream";
   el("name").value = name || "";
-  el("name").readOnly = update;
   el("uri").value = "";
   el("uri").required = !update;
-  el("uri-help").textContent = update ? "Leave blank to keep the saved URI." : "Include the username, password and host. The HTTPS port defaults to 443.";
+  el("uri-help").textContent = update ? "Leave blank to keep the saved URI." : "Use authenticated https:// or vless:// with TCP and TLS or REALITY.";
   el("editor").showModal();
   el(update ? "uri" : "name").focus();
 }
@@ -364,7 +484,8 @@ el("editor").addEventListener("close", () => {
 });
 el("editor-form").addEventListener("submit", event => {
   event.preventDefault();
-  const action = {action: editing === null ? "add" : "update", name: el("name").value};
+  const action = {action: editing === null ? "add" : "update", name: editing ?? el("name").value};
+  if (editing !== null && editing !== el("name").value) action.new_name = el("name").value;
   if (el("uri").value) action.uri = el("uri").value;
   el("uri").value = "";
   el("editor").close();

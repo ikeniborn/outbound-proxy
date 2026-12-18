@@ -127,8 +127,9 @@
           </div>
         </div>
         <p id="empty">No upstreams configured.</p>
+        <small>Priority 1 is checked first after a failure. Reordering keeps the current route.</small>
         <div class="table-scroll" id="catalog" hidden><table aria-label="Configured upstreams">
-          <thead><tr><th scope="col">Name</th><th scope="col">Endpoint</th><th scope="col">Availability <small>· hourly</small></th><th scope="col">Actions</th></tr></thead>
+          <thead><tr><th scope="col">Priority</th><th scope="col">Name</th><th scope="col">Endpoint</th><th scope="col">Availability <small>· hourly</small></th><th scope="col">Traffic · 5 min</th><th scope="col">Actions</th></tr></thead>
           <tbody id="upstreams"></tbody>
         </table></div>
       </section>
@@ -215,7 +216,7 @@
     <form id="editor-form" method="post" autocomplete="off">
       <h2 id="editor-title">Add upstream</h2>
       <label for="name">Upstream name</label><input id="name" required spellcheck="false" autocomplete="off">
-      <label for="uri">Authenticated HTTPS URI</label>
+      <label for="uri">HTTPS or VLESS URI</label>
       <input id="uri" type="password" spellcheck="false" autocomplete="off" aria-describedby="uri-help">
       <small id="uri-help"></small>
       <div class="dialog-actions"><button type="button" id="cancel">Cancel</button>

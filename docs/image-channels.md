@@ -23,7 +23,7 @@ docker pull "ghcr.io/ikeniborn/outbound-proxy@$image_digest"
 ## Build and check the image
 
 Maintainer and verification tools run on Linux AMD64. Use a clean, trusted checkout with the pinned Rust 1.96.1 toolchain, Cargo, a native compiler and build tools.
-Build the standalone verifier and snapshot tool at the repository root. Keep the checkout and its reviewed `scripts/installer.sha256` and `scripts/ca-certificates.sha256` intact.
+Build the standalone verifier and snapshot tool at the repository root. Keep the checkout and its reviewed `scripts/installer.sha256`, `scripts/ca-certificates.sha256` and `scripts/xray.sha256` intact.
 
 ```bash
 export AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_SYS_CMAKE_BUILDER=0
@@ -36,10 +36,10 @@ For reproducible release builds, follow the two preparation and build steps in t
 Use a new, disposable Ubuntu 24.04 AMD64 builder. Set `REVISION` to the reviewed full Git commit and `RUNNER_TEMP` to an empty private directory.
 Reserve the disposable marker and lab account for a dedicated [smoke guest](container-acceptance.md). Skip that provisioning for a build without smoke.
 
-1. Provide Bubblewrap, GCC, G++, binutils, llvm-ar-18, GNU tar, xz and dpkg-deb. Install the five target components listed in the workflow.
+1. Provide Bubblewrap, GCC, G++, binutils, llvm-ar-18, GNU tar, xz, unzip and dpkg-deb. Install the five target components listed in the workflow.
    On the disposable Ubuntu builder, install `apparmor-profiles` and load `bwrap-userns-restrict` as shown in the verify job.
    This profile lets Bubblewrap configure its private loopback interface. Keep user namespace restrictions enabled and run the build as an unprivileged user.
-2. Fetch the 32 named archives in [build-inputs.txt](../crates/xtask/build-inputs.txt). Preserve their relative paths. Verify each SHA-256 before use.
+2. Fetch the 34 named archives in [build-inputs.txt](../crates/xtask/build-inputs.txt). Preserve their relative paths. Verify each SHA-256 before use.
 3. Use the workflow's isolated builder function. Mount the exported revision at `/src`, toolchain at `/rust` and archives at `/inputs` read-only. Expose no sockets or network.
 4. Give each builder an independently populated Cargo home at `/home/build` and empty writable `/src/target` and `/src/dist` directories.
 5. In both builders run the following from `/src` under the workflow's cleared environment. Use the same reviewed revision for both.
@@ -211,3 +211,10 @@ From the repository root, run Trivy for the platform you use. For ARM64, change 
 ```bash
 trivy image --platform linux/amd64 --vex docs/security/v0.1.0-minizip.openvex.json ghcr.io/ikeniborn/outbound-proxy@sha256:987aab84e76395c9c7456529a68b21885331bcc0d0afcf2a08aaf45f417c79fc
 ```
+
+## VLESS runtime
+
+The builder extracts only the Xray executable from each pinned [v26.11.9 archive](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9).
+The builder and OCI verifier both check the executable against `scripts/xray.sha256`.
+The image includes the [MPL 2.0 license](security/xray-license.txt). The [matching source](https://github.com/XTLS/Xray-core/tree/v26.11.9) is available upstream.
+Update both archive and executable digests together when changing Xray versions. Repeat the VLESS interoperability checks before promotion.

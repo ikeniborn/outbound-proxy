@@ -41,7 +41,9 @@ fn check_inputs(runtime: bool) -> Result<Vec<PathBuf>> {
         let [digest, name, _] = fields.as_slice() else {
             return Err("Malformed build-inputs.txt".into());
         };
-        if *name != "zig.tar.xz" && name.starts_with("debian/") != runtime {
+        if *name != "zig.tar.xz"
+            && (name.starts_with("debian/") || name.starts_with("xray/")) != runtime
+        {
             continue;
         }
         let path = Path::new(&source).join(name);
@@ -107,6 +109,13 @@ impl Build {
                 run(command("tar")
                     .args(["-C", BUILD, "--strip-components=1", "-xJf"])
                     .arg(path))?;
+            } else if path.ends_with("xray.zip") {
+                let folder = Path::new(BUILD).join(path.parent().unwrap().file_name().unwrap());
+                run(command("unzip")
+                    .arg("-q")
+                    .arg(path)
+                    .args(["xray", "-d"])
+                    .arg(folder))?;
             } else {
                 let folder = if runtime {
                     path.parent().unwrap().file_name().unwrap()
@@ -283,6 +292,11 @@ fn runtime(arch: &str, bin: &Path, installers: &Payloads) -> Result<Vec<u8>> {
     for (path, bytes) in xtask::oci::assets()? {
         add(&mut layer, &path, 0o644, &bytes)?;
     }
+    let xray = fs::read(Path::new(BUILD).join(arch).join("xray"))?;
+    if sha256(&xray) != xtask::oci::xray_pin(arch)? {
+        return Err("Unexpected Xray binary".into());
+    }
+    add(&mut layer, "usr/local/bin/xray", 0o755, &xray)?;
     let usr = Path::new(BUILD).join(arch).join("usr");
     for (name, dest) in [
         ("dash", "bin/sh"),

@@ -2389,3 +2389,16 @@ fn private_dns_rules_survive_backup_and_invalid_rules_preserve_the_last_snapshot
     assert!(f.backup().is_err());
     assert_eq!(fs::read(f.file()).unwrap(), good);
 }
+
+#[test]
+fn backup_validates_vless_transport_and_preserves_last_good_archive() {
+    let f = Fixture::new();
+    let link =
+        "vless://12345678-1234-1234-1234-123456789abc@proxy.invalid:443?security=tls&type=tcp";
+    f.live.borrow_mut()["upstreams"][0]["uri"] = json!(link);
+    f.backup().unwrap();
+    let good = fs::read(f.file()).unwrap();
+    f.live.borrow_mut()["upstreams"][0]["uri"] = json!(format!("{link}&allowInsecure=1"));
+    assert!(f.backup().is_err());
+    assert!(fs::read(f.file()).unwrap() == good);
+}

@@ -128,8 +128,8 @@ async fn disabled_boot_manual_and_hourly_checks_preserve_route_and_row_order() {
     assert_eq!(
         json!(monitor.snapshot()),
         json!([
-            {"name":"west","host":"127.0.0.1","port":first.local_addr().unwrap().port(),"checking":false,"health":null},
-            {"name":"east","host":"127.0.0.1","port":second.local_addr().unwrap().port(),"checking":false,"health":null}
+            {"name":"west","host":"127.0.0.1","port":first.local_addr().unwrap().port(),"checking":false,"health":null,"protocol":"HTTPS","rx_bytes":0,"tx_bytes":0},
+            {"name":"east","host":"127.0.0.1","port":second.local_addr().unwrap().port(),"checking":false,"health":null,"protocol":"HTTPS","rx_bytes":0,"tx_bytes":0}
         ])
     );
     let worker = tokio::spawn(monitor.clone().run());

@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 const INVALID: &str = "Invalid proxy command";
 const FAILED: &str = "Container command failed. Check the local supervisor and input.";
 const ACTIONS: &str =
-    "{status,list,enable,disable,recover,tick,ui,add,update,use,remove,check,port,docker,failover}";
+    "{status,list,enable,disable,recover,tick,ui,add,update,priority,use,remove,check,port,docker,failover}";
 
 fn toggle(raw: &str) -> Result<bool, &'static str> {
     match raw {
@@ -56,8 +56,15 @@ pub(crate) enum Command {
         #[arg(skip)]
         uri: String,
     },
+    Priority {
+        name: String,
+        position: usize,
+    },
     Update {
         name: String,
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        new_name: Option<String>,
         #[arg(skip)]
         #[serde(skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
@@ -95,7 +102,7 @@ impl Command {
             Self::CheckAll {} => panel,
             Self::Ui {} => false,
             Self::Add { name, uri } => !name.is_empty() && !uri.is_empty(),
-            Self::Update { name, uri } => {
+            Self::Update { name, uri, .. } => {
                 !name.is_empty() && uri.as_ref().is_none_or(|s| !s.is_empty())
             }
             Self::Use { name } | Self::Remove { name } | Self::Check { name } => !name.is_empty(),
@@ -118,7 +125,16 @@ impl Command {
                 uri,
                 dns: Default::default(),
             }),
-            Self::Update { name, uri } => Action::Update { name, uri },
+            Self::Update {
+                name,
+                new_name,
+                uri,
+            } => Action::Update {
+                name,
+                new_name,
+                uri,
+            },
+            Self::Priority { name, position } => Action::Priority { name, position },
             Self::Use { name } => Action::Use(name),
             Self::Remove { name } => Action::Remove(name),
             Self::Check { name } => Action::Check(name),
@@ -178,7 +194,7 @@ impl Service {
 
 fn credential(input: impl Read + AsFd + IsTerminal) -> io::Result<String> {
     if input.is_terminal() {
-        return rpassword::prompt_password("Authenticated HTTPS URI: ");
+        return rpassword::prompt_password("HTTPS or VLESS URI: ");
     }
     let file = File::from(input.as_fd().try_clone_to_owned()?).metadata()?;
     if file.is_file() {
@@ -235,7 +251,9 @@ fn usage(action: &str, help: bool) -> String {
     let field = match action {
         "docker" | "failover" => "{on,off}",
         "port" => "value",
-        "add" | "update" | "use" | "remove" | "check" => "name",
+        "priority" => "name position",
+        "update" => "name [--new-name NEW_NAME]",
+        "add" | "use" | "remove" | "check" => "name",
         "status" | "list" | "enable" | "disable" | "recover" | "tick" | "ui" => "",
         _ => ACTIONS,
     };

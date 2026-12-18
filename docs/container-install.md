@@ -40,7 +40,7 @@ $Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:REPLACE_WITH_INDEX_DIGEST'
 
 For offline use, [load the verified platform image](image-channels.md#review-an-offline-image) first. Pass its full local ID as `--image sha256:<64 hex digits>` or `-Image sha256:<64 hex digits>` on Windows. The installer verifies that exact ID locally and skips registry pulls. A local image ID identifies one platform. A registry index digest identifies the release across platforms.
 
-Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add an HTTPS upstream, check it, select it, and enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover requires separate operator opt-in.
+Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add an HTTPS or [VLESS](operations.md#use-vless-over-tcp) upstream, check it, select it, and enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover requires separate operator opt-in.
 
 ## Install the optional WireGuard gateway
 

@@ -1,5 +1,6 @@
-//! Route-bound gateway requests. Only the selected HTTPS upstream can open a tunnel.
+//! Route-bound gateway requests. Only the selected upstream can open a tunnel.
 
+use crate::upstream::Stream;
 use crate::{
     catalog::Entry,
     doh::{Pool, Resolver},
@@ -23,15 +24,14 @@ use std::{
 };
 use tokio::{
     io::{unix::AsyncFd, AsyncRead, AsyncReadExt, AsyncWrite, Interest, ReadBuf, Ready},
-    net::{TcpStream, UnixStream},
+    net::UnixStream,
     sync::{oneshot, watch, Semaphore, SemaphorePermit},
     task::JoinSet,
 };
-use tokio_rustls::client::TlsStream;
 
 pub struct TunnelIo {
     prefix: Bytes,
-    io: TlsStream<TcpStream>,
+    io: Stream,
 }
 
 impl AsyncRead for TunnelIo {
@@ -76,7 +76,7 @@ pub async fn open(
 ) -> Result<TunnelIo, Error> {
     bounded(SETUP, async {
         let (tls, auth) = transport.authenticated(entry).await?;
-        let (status, parts) = transport::tunnel(tls, &target.to_string(), Some(auth)).await?;
+        let (status, parts) = transport::tunnel(tls, &target.to_string(), auth).await?;
         if !forward::tunnel_ready(status.as_u16()) {
             return Err(Error::Upstream);
         }
@@ -358,6 +358,7 @@ impl VpnRoutes {
 pub(crate) mod tests {
     use super::*;
     use gateway_api::{read_frame, Ack};
+    use tokio::net::TcpStream;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         time::{advance, Duration},

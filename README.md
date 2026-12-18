@@ -1,6 +1,6 @@
 # Standalone outbound proxy
 
-Outbound Proxy gives applications on one host a single HTTP proxy address. It forwards their requests through an authenticated HTTPS proxy that you supply. Configure the upstream credentials once, then point each application at `http://127.0.0.1:18888`. When you switch upstreams, the applications keep the same settings.
+Outbound Proxy gives applications on one host a single HTTP proxy address. It forwards their requests through an authenticated HTTPS proxy or [VLESS over TCP](docs/operations.md#use-vless-over-tcp). Configure the upstream credentials once, then point each application at `http://127.0.0.1:18888`. When you switch upstreams, the applications keep the same settings.
 
 For remote access, the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) runs alongside the proxy on Linux Docker Engine.
 [Add a device](docs/operations.md#connect-one-wireguard-device) in the host panel and import one QR code or file in WireGuard. No application proxy setting is required.
@@ -17,7 +17,7 @@ Keep a private copy of `outbound.conf` to [display the QR code or download the p
 ## Who it is for
 
 - **Developers** can send requests from a browser, CLI tool or other proxy-aware application through a chosen upstream without copying its credentials into each tool.
-- **Host administrators** can check several named upstreams, select one in the local web panel and enable automatic failover if needed.
+- **Host administrators** can check several named upstreams, monitor traffic, rename entries and [set failover priority](docs/operations.md#automatic-failover) in the local panel.
 - **Operators of shared development hosts** can grant selected Docker containers or a permitted LAN subnet access to forwarding. With the default Docker installation, both forwarding and management are local to the host.
 
 ## How a request reaches its destination
@@ -41,11 +41,11 @@ flowchart TD
     subgraph service["Outbound Proxy container"]
         panel["Management panel"] -. enables forwarding .-> proxy["Rust HTTP and CONNECT proxy"]
     end
-    proxy -->|"Verified TLS and authentication"| upstream["Selected HTTPS upstream proxy"]
+    proxy -->|"HTTPS or VLESS over TCP"| upstream["Selected upstream"]
     upstream --> site["Destination site"]
 ```
 
-The proxy verifies the upstream certificate and hostname before sending credentials.
+HTTPS verifies the upstream certificate and hostname before sending credentials. VLESS uses TLS or REALITY.
 If that path fails, the request fails. The proxy never connects directly to the destination or retries the request.
 Automatic failover can change the route for later requests.
 
@@ -96,7 +96,7 @@ $Image = Read-Host 'Reviewed image reference'
 
 ### Enable forwarding
 
-Open [the local panel](http://127.0.0.1:18890/). Add an authenticated HTTPS upstream, check it, select it and enable forwarding.
+Open [the local panel](http://127.0.0.1:18890/). Add an HTTPS or VLESS upstream, check it, select it and enable forwarding.
 The browser opens a local session without pairing. Disable forwarding to stop new connections while keeping the panel available.
 
 Test from the host. A successful request prints `200 200` for CONNECT and the HTTPS response.

@@ -29,7 +29,15 @@ pub enum Action {
     Check(String),
     Use(String),
     Add(Entry),
-    Update { name: String, uri: Option<String> },
+    Update {
+        name: String,
+        new_name: Option<String>,
+        uri: Option<String>,
+    },
+    Priority {
+        name: String,
+        position: usize,
+    },
     Remove(String),
     Docker(bool),
     Failover(bool),
@@ -260,6 +268,7 @@ impl Owner {
                 {
                     return false;
                 }
+                inner.transport.channels.sync(&state.upstreams);
                 // A watch receiver may skip intermediate edits. Preserve identity
                 // only for unchanged entries that survived every commit.
                 let old: HashMap<_, _> = entries
@@ -429,18 +438,44 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
             state.docker &= routes.network.docker_supported();
         }
         Action::Add(entry) => state.upstreams.push(entry),
-        Action::Update { name, uri } => {
+        Action::Priority { name, position } => {
             let item = index(&state, &name)?;
-            let Some(uri) = uri.filter(|uri| !uri.is_empty() && *uri != state.upstreams[item].uri)
-            else {
+            if !(1..=state.upstreams.len()).contains(&position) {
+                return Err(Error::InvalidSettings);
+            }
+            if item + 1 == position {
                 return Ok(None);
-            };
-            verify = state.enabled && state.selected.as_ref() == Some(&name);
-            state.upstreams[item] = Entry {
-                name,
-                uri,
-                dns: state.upstreams[item].dns.clone(),
-            };
+            }
+            let entry = state.upstreams.remove(item);
+            state.upstreams.insert(position - 1, entry);
+        }
+        Action::Update {
+            name,
+            new_name,
+            uri,
+        } => {
+            let item = index(&state, &name)?;
+            let selected = state.selected.as_ref() == Some(&name);
+            let entry = &mut state.upstreams[item];
+            let changed = uri.filter(|u| !u.is_empty() && *u != entry.uri);
+            let renamed = new_name.filter(|n| *n != name);
+            if changed.is_none() && renamed.is_none() {
+                return Ok(None);
+            }
+            if let Some(uri) = changed {
+                verify = state.enabled && selected;
+                *entry = Entry {
+                    name,
+                    uri,
+                    dns: entry.dns.clone(),
+                };
+            }
+            if let Some(next) = renamed {
+                if selected {
+                    state.selected = Some(next.clone());
+                }
+                entry.name = next;
+            }
         }
         Action::Remove(name) => {
             let item = index(&state, &name)?;

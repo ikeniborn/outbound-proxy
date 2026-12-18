@@ -6,8 +6,8 @@ Local access can change routes. Do not expose the panel through a reverse proxy 
 
 ## Add an upstream and verify the route
 
-Use a short, distinct name and an authenticated HTTPS URI with a DNS hostname.
-The upstream port defaults to 443. Supply a nondefault port explicitly.
+Use a distinct name and an authenticated HTTPS URI or a [VLESS link](#use-vless-over-tcp).
+The HTTPS port defaults to 443. Supply a nondefault port explicitly.
 Use the editor or the CLI's hidden prompt. For automation, pass one line on protected standard input.
 Keep the URI out of arguments, logs and shell history.
 
@@ -31,6 +31,8 @@ A rejected selection leaves the previous route intact. A successful switch can c
 | --- | --- |
 | `list`, `status`, `ui` | Read the redacted view or print the local panel URL. |
 | `add NAME`, `update NAME` | Enter the URI interactively. Leave an update blank to keep the saved URI. |
+| `update NAME --new-name NEW_NAME` | Rename the entry. Submit a blank line at the URI prompt to keep credentials. |
+| `priority NAME POSITION` | Move an entry to a one-based position in the saved order. |
 | `check NAME`, `use NAME`, `remove NAME` | Validate a route, select it or remove a nonselected entry. Select a replacement before removing the current entry. |
 | `enable`, `disable` | Start or stop forwarding and save the boot preference. Preserve the selection and failover preference. |
 | `docker on`, `docker off` | Set the runtime preference for an authorized [client bridge](container-install.md#docker-clients-and-inventory). |
@@ -46,6 +48,44 @@ A new session can evict an older one at the 256-session limit.
 The panel remains available when forwarding is disabled. The upstream list's **Check** buttons queue health measurements without selecting a route.
 
 The separate [WireGuard internet check](#check-internet-from-the-wireguard-card) requires an active route.
+
+Select **Edit** to rename an entry. Leave the URI blank to preserve the link.
+The saved selection, priority and VPN DNS policy follow the new name. An active VPN route refresh can reconnect device flows.
+A duplicate name rejects the entire edit. Replacing the active URI while forwarding requires a successful check.
+
+## Use VLESS over TCP
+
+Paste the complete provider link into **HTTPS or VLESS URI**. Treat the link as a password.
+The link must include a UUID, a DNS hostname or IPv4 address, an explicit port, and a security mode.
+The optional fragment after `#` does not set the panel name.
+
+| Mode | Link parameters |
+| --- | --- |
+| TLS | Use `security=tls`. Set `sni` to the certificate hostname when it differs from the endpoint. |
+| REALITY | Use `security=reality` with `pbk`, the provider's `sni` and its short ID in `sid` if configured. |
+| REALITY with Vision | Add `flow=xtls-rprx-vision` to the REALITY parameters. |
+
+Use `type=tcp` or `type=raw` and `encryption=none`. The default fingerprint is `chrome`.
+The panel rejects unencrypted transport, disabled certificate verification and unsupported options.
+VLESS carries the existing HTTP, CONNECT and gateway TCP paths. It adds no UDP listener or system VPN interface.
+
+Xray receives the settings on standard input. Concurrent streams for one link share a private Unix socket and process.
+The process ends after its last stream closes. A new process adds setup time to the next connection.
+If the helper fails, the request fails. No direct route is configured.
+
+Before downgrading to an HTTPS-only build, select an HTTPS route and remove VLESS entries.
+Keep a private pre-change catalog backup. Older builds reject catalogs containing VLESS links.
+
+## Read upstream traffic
+
+The **Traffic** column shows incoming **RX** and outgoing **TX** rates and totals per link.
+Keep the panel visible for two readings, normally 15 seconds apart. Each graph covers up to five minutes.
+A dash means the panel lacks two reliable samples. Zero means no bytes moved during the interval.
+Hiding the tab, a failed read, a counter decrease or a 30-second gap resets the rate history.
+
+Counters include proxy headers, tunnel data and route checks that use the forwarding stream.
+They exclude outer transport overhead. They measure actual use, including gateway traffic.
+The graphs generate no speed-test traffic. Totals reset after restart, removal or link replacement.
 
 ## Connect one WireGuard device
 
@@ -232,22 +272,26 @@ The **Availability** column shows three measurements in milliseconds.
 
 | Measurement | Meaning |
 | --- | --- |
-| CONNECT | Time from sending an authenticated HTTP CONNECT request through the verified TLS connection to receiving the response headers for `example.com:443`. |
+| CONNECT | For HTTPS, time from sending an authenticated HTTP CONNECT request through the verified TLS connection to receiving the response headers for `example.com:443`. |
 | ICMP | Echo round-trip time to the proxy host. |
 | TCP | Time to establish the connection to the proxy port, excluding DNS resolution and TLS negotiation. |
 
-A successful CONNECT response marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
+For VLESS, CONNECT measures a complete HTTPS probe through the route to `example.com`. A local socket response alone cannot verify the remote route.
+
+For HTTPS, a successful CONNECT response marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
 
 The image supplies unprivileged ping where the kernel permits it. A blocked or missing echo result does not invalidate CONNECT.
 Monitoring never changes the selected route. Results stay in memory and disappear at restart.
 
 ## Automatic failover
 
+Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
+New entries go last. Reordering preserves the current connection and selection.
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.
 With WireGuard installed, the search skips entries whose saved VPN DNS settings differ from the active entry, even when the gateway is off.
-The first compatible verified alternate becomes active. If none qualify, the saved selection remains.
+The first compatible verified alternate becomes active. If none qualify, the saved selection remains. A recovered higher-priority entry never preempts a healthy route. Use **Select** to switch back manually.
 Disabling forwarding suspends automatic checks. Hourly measurements and manual checks remain independent.
 
 ```bash

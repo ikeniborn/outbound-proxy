@@ -33,7 +33,11 @@ fn add(tar: &mut Tar, path: &str, mode: u32, kind: EntryType, data: &[u8]) {
     tar.append_data(&mut header, path, data).unwrap();
 }
 
-const ASSETS: [(&str, &str); 7] = [
+const ASSETS: [(&str, &str); 8] = [
+    (
+        "licenses/xray-license.txt",
+        "docs/security/xray-license.txt",
+    ),
     ("web/index.html", "scripts/outbound_proxy/web/index.html"),
     ("web/style.css", "scripts/outbound_proxy/web/style.css"),
     ("web/app.js", "scripts/outbound_proxy/web/app.js"),
@@ -169,6 +173,17 @@ fn runtime(mut layer: Tar, arm: bool, bad: &str) -> Vec<u8> {
             &elf,
         );
     }
+    add(
+        &mut layer,
+        "usr/local/bin/xray",
+        0o755,
+        EntryType::Regular,
+        if bad == "changed xray" {
+            b"changed"
+        } else {
+            b"pinned"
+        },
+    );
     let ca = if bad == "untrusted CA" {
         &b"changed trust roots"[..]
     } else {
@@ -263,6 +278,11 @@ fn fixture(dir: &Path, bad: &str) -> String {
     fs::write(
         dir.join("scripts/ca-certificates.sha256"),
         format!("{}  ca-certificates.crt\n", hash(b"fixture trust roots")),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("scripts/xray.sha256"),
+        format!("{0}  amd64\n{0}  arm64\n", hash(b"pinned")),
     )
     .unwrap();
     let mut blobs = Blobs::new();
@@ -441,7 +461,7 @@ fn positional_objects_and_duplicate_keys_are_rejected() {
 #[test]
 fn both_platforms_require_the_reviewed_trust_roots() {
     let mut accepted = vec![];
-    for case in ["AMD64 CA", "ARM64 CA"] {
+    for case in ["AMD64 CA", "ARM64 CA", "changed xray"] {
         let dir = tempfile::tempdir().unwrap();
         fixture(dir.path(), case);
         let output = verify(dir.path());

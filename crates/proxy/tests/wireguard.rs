@@ -407,6 +407,7 @@ async fn dns_settings_require_a_current_authenticated_catalog_and_preserve_legac
     assert!(!public.contains("example.org") && !public.contains("generation-"));
     f.owner
         .run(Action::Update {
+            new_name: None,
             name: "selected".into(),
             uri: None,
         })
