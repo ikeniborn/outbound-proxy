@@ -33,6 +33,7 @@
           <div><dt>Configured forwarding</dt><dd id="enabled"></dd></div>
           <div><dt>Boot startup</dt><dd id="boot"></dd></div>
         </dl>
+        <small class="proxy-dns">HTTP proxy · The upstream resolves hostnames it receives. Apps can also resolve names locally.</small>
         <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
         <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
           <button type="button" id="disable">Disable forwarding</button></div>
@@ -48,13 +49,27 @@
             <div><dt>Public endpoint</dt><dd id="wg-endpoint"></dd></div>
             <div><dt>Proxy forwarding</dt><dd id="wg-forwarding"></dd></div>
             <div>
-              <dt id="wg-scope">The server checks Cloudflare. Test each device separately.</dt>
+              <dt id="wg-scope">Checks server DNS and Cloudflare HTTPS. Test each device separately.</dt>
               <dd class="wg-check">
                 <button type="button" id="wg-check" aria-describedby="wg-scope" disabled>Check internet</button>
                 <small id="wg-result" role="status" aria-live="polite"></small>
               </dd>
             </div>
           </dl>
+          <div id="wg-dns" hidden>
+            <div class="section-head">
+              <div><h3>VPN DNS</h3><span id="dns-summary"></span></div>
+              <button type="button" id="dns-edit" disabled>Configure DNS</button>
+            </div>
+            <small id="dns-note"></small>
+            <details>
+              <summary>How to check a phone for DNS leaks</summary>
+              <small>Use mobile data with the tunnel on. Check the browser and the system separately.
+                App DNS over HTTPS can bypass these rules inside the tunnel. Compare fresh test names against a domain you control
+                and check for queries outside the tunnel. A different resolver IP alone does not prove a leak.</small>
+            </details>
+            <small id="dns-message" role="status" hidden></small>
+          </div>
           <div class="section-head">
             <h3 id="wg-count">Devices</h3>
             <button type="button" id="wg-add" class="primary" disabled>Add device</button>
@@ -119,6 +134,45 @@
       </section>
     </fieldset>
   </main>
+  <dialog id="dns-dialog" aria-labelledby="dns-title">
+    <form id="dns-form" method="post" autocomplete="off">
+      <h2 id="dns-title">VPN DNS</h2>
+      <label for="dns-route">Configure upstream</label>
+      <select id="dns-route"></select>
+      <label for="dns-mode">Resolver policy</label>
+      <select id="dns-mode">
+        <option value="default">Default · Cloudflare DoH</option>
+        <option value="custom">Custom · All domains</option>
+        <option value="smart">Smart DNS · All domains</option>
+        <option value="split">Split · Listed domains</option>
+      </select>
+      <div id="dns-provider" hidden>
+        <label for="dns-protocol">Encrypted transport</label>
+        <select id="dns-protocol">
+          <option value="doh">HTTPS · 443 · /dns-query</option>
+          <option value="dot">TLS · 853</option>
+        </select>
+        <label for="dns-host">Provider TLS hostname</label>
+        <input id="dns-host" placeholder="resolver.example.org" maxlength="253" spellcheck="false" autocapitalize="off">
+        <label for="dns-ips">Public IPv4 addresses · 1 to 3</label>
+        <input id="dns-ips" placeholder="Comma-separated addresses" spellcheck="false" maxlength="64">
+        <div id="dns-split" hidden>
+          <label for="dns-domains">Smart domains · Include subdomains</label>
+          <textarea id="dns-domains" rows="4" placeholder="One domain per line, up to 128" autocapitalize="off" spellcheck="false"></textarea>
+          <small>Other names use Cloudflare. A failed group never falls back to the other group.</small>
+        </div>
+      </div>
+      <label class="dns-block"><input id="dns-block" type="checkbox">Block device connections to TCP port 853</label>
+      <small>Apps can still use DNS over HTTPS. The upstream may resolve destinations again.</small>
+      <small>Changing the active policy reconnects VPN traffic without changing profiles. Automatic failover requires matching DNS settings.
+        Selecting another upstream manually switches to its saved policy.</small>
+      <p class="warning" id="dns-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="dns-cancel">Cancel</button>
+        <button type="submit" class="primary" id="dns-save">Save DNS</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="wg-dialog" aria-labelledby="wg-heading" aria-describedby="wg-description">
     <form id="wg-form" method="post" autocomplete="off">
       <h2 id="wg-heading"></h2>

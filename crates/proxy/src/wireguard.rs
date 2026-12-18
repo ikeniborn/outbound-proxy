@@ -217,6 +217,7 @@ where
     };
     let mut retired = route.paused.clone();
     let upstream = route.entry.name.clone();
+    let split = route.entry.dns.mode == gateway_api::DnsMode::Split;
     let outcome = tokio::select! {
         biased;
         _ = retired.changed() => return changed(),
@@ -239,12 +240,20 @@ where
         "upstream": upstream,
         "elapsed_ms": start.elapsed().as_millis(),
     });
+    if split {
+        let (ordinary, smart) = match &outcome {
+            Err(Failure::Groups { ordinary, smart }) => (*ordinary, *smart),
+            Err(Failure::Dns) => (false, false),
+            _ => (true, true),
+        };
+        body["groups"] = json!({"ordinary":ordinary, "smart":smart});
+    }
     body["result"] = match outcome {
         Ok(ip) => {
             body["exit_ip"] = json!(ip);
             json!("passed")
         }
-        Err(Failure::Dns) => json!("dns"),
+        Err(Failure::Dns | Failure::Groups { .. }) => json!("dns"),
         Err(Failure::Https) => json!("https"),
         Err(Failure::ExitIp) => json!("exit_ip"),
     };
@@ -279,6 +288,7 @@ pub(crate) async fn request(
         "available": result.is_ok(),
         "forwarding": forwarding,
         "route_id": route_id,
+        "dns_settings": view.as_ref().map(|v| &v.dns),
         "selected": view.and_then(|v| v.selected),
         "session_remaining_secs": remaining.as_secs(),
         "status": null,
@@ -557,6 +567,7 @@ mod check_tests {
         CheckRoute {
             id: id.into(),
             entry: Entry {
+                dns: Default::default(),
                 name: "first".into(),
                 uri: "https://user:secret@localhost:29999".into(),
             }

@@ -1,11 +1,11 @@
-//! DNS over verified HTTPS inside the route's authenticated CONNECT tunnel.
+//! DNS over verified HTTPS or TLS inside the route's authenticated CONNECT tunnel.
 use crate::{
     catalog::Entry,
     transport::{self, Transport},
     vpn::{open, TunnelIo},
     Error,
 };
-use gateway_api::{dns_question, matches_question, Policy};
+use gateway_api::{dns_question, matches_question, DnsMode, DnsRules, Policy, Protocol};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::Bytes,
@@ -19,7 +19,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::oneshot,
+};
 use tokio_rustls::client::TlsStream;
 
 const ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443);
@@ -31,6 +34,42 @@ struct Connection {
     driver: http1::Connection<TokioIo<TlsStream<TunnelIo>>, Full<Bytes>>,
 }
 
+// Compare complete wire labels. A literal dot inside one label is not a separator.
+pub(crate) fn uses_provider(rules: &DnsRules, wire: &[u8]) -> Result<bool, Error> {
+    let question = dns_question(wire).ok_or(Error::Upstream)?;
+    match rules.mode {
+        DnsMode::Default => Ok(false),
+        DnsMode::Custom | DnsMode::Smart => Ok(true),
+        DnsMode::Split => {
+            let mut labels = Vec::new();
+            let mut name = question;
+            while name[0] != 0 {
+                let end = 1 + usize::from(name[0]);
+                labels.push(&name[1..end]);
+                name = &name[end..];
+            }
+            Ok(rules.domains.iter().any(|suffix| {
+                let mut actual = labels.iter().rev();
+                suffix.rsplit('.').all(|label| {
+                    actual
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(label.as_bytes()))
+                })
+            }))
+        }
+    }
+}
+
+pub(crate) fn allowed(rules: &DnsRules, policy: &Policy) -> bool {
+    rules.valid()
+        && (!matches!(rules.mode, DnsMode::Default | DnsMode::Split) || policy.allows_tcp(ADDRESS))
+        && rules.provider.as_ref().is_none_or(|p| {
+            p.addresses
+                .iter()
+                .all(|ip| policy.allows_tcp(SocketAddrV4::new(*ip, p.protocol.port())))
+        })
+}
+
 pub struct Resolver {
     transport: Transport,
     entry: Arc<Entry>,
@@ -39,7 +78,7 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(transport: Transport, entry: Arc<Entry>, policy: &Policy) -> Result<Self, Error> {
-        if !policy.allows_tcp(ADDRESS) {
+        if !allowed(&entry.dns, policy) {
             return Err(Error::Upstream);
         }
         Ok(Self {
@@ -49,9 +88,27 @@ impl Resolver {
         })
     }
 
-    async fn connect(&self) -> Result<Box<Connection>, Error> {
-        let tunnel = open(&self.transport, &self.entry, ADDRESS).await?;
-        let tls = self.transport.tls(HOSTNAME, tunnel).await?;
+    async fn tls(&self, address: SocketAddrV4, host: &str) -> Result<TlsStream<TunnelIo>, Error> {
+        let tunnel = open(&self.transport, &self.entry, address).await?;
+        self.transport.tls(host, tunnel).await
+    }
+
+    async fn dot(&self, address: SocketAddrV4, host: &str, wire: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut tls = self.tls(address, host).await?;
+        let io = |_| Error::Upstream;
+        tls.write_u16(wire.len() as u16).await.map_err(io)?;
+        tls.write_all(wire).await.map_err(io)?;
+        tls.flush().await.map_err(io)?;
+        let size = tls.read_u16().await.map_err(io)?;
+        let mut reply = vec![0; usize::from(size)];
+        tls.read_exact(&mut reply).await.map_err(io)?;
+        matches_question(wire, &reply)
+            .then_some(reply)
+            .ok_or(Error::Upstream)
+    }
+
+    async fn connect(&self, address: SocketAddrV4, host: &str) -> Result<Box<Connection>, Error> {
+        let tls = self.tls(address, host).await?;
         let (sender, driver) = transport::client()
             .handshake(TokioIo::new(tls))
             .await
@@ -61,9 +118,50 @@ impl Resolver {
 
     /// The VPN session owns the setup deadline and the peer grant.
     pub async fn query(&mut self, wire: &[u8]) -> Result<Vec<u8>, Error> {
-        dns_question(wire).ok_or(Error::Upstream)?;
+        self.query_with_pool(wire, None).await
+    }
+
+    pub(crate) async fn query_with_pool(
+        &mut self,
+        wire: &[u8],
+        pool: Option<&Pool>,
+    ) -> Result<Vec<u8>, Error> {
+        if !uses_provider(&self.entry.dns, wire)? {
+            if let Some(pool) = pool {
+                pool.checkout(self).await;
+            }
+            return self.https(ADDRESS, HOSTNAME, wire).await;
+        }
+        let entry = self.entry.clone();
+        let p = entry.dns.provider.as_ref().ok_or(Error::Upstream)?;
+        // The idle pool is exclusively for the built-in resolver.
+        self.connection = None;
+        for ip in &p.addresses {
+            let address = SocketAddrV4::new(*ip, p.protocol.port());
+            let attempt = async {
+                match p.protocol {
+                    Protocol::Doh => self.https(address, &p.tls_name, wire).await,
+                    Protocol::Dot => self.dot(address, &p.tls_name, wire).await,
+                }
+            };
+            let result =
+                transport::bounded(transport::SETUP / p.addresses.len() as u32, attempt).await;
+            self.connection = None;
+            if result.is_ok() {
+                return result;
+            }
+        }
+        Err(Error::Upstream)
+    }
+
+    async fn https(
+        &mut self,
+        address: SocketAddrV4,
+        host: &str,
+        wire: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let request = Request::post("/dns-query")
-            .header(HOST, HOSTNAME)
+            .header(HOST, host)
             .header(ACCEPT, MEDIA)
             .header(CONTENT_TYPE, MEDIA)
             .body(Full::new(Bytes::copy_from_slice(wire)))
@@ -72,7 +170,7 @@ impl Resolver {
         // Cancellation drops both halves, including during a reused exchange.
         let mut connection = match self.connection.take() {
             Some(connection) => connection,
-            None => self.connect().await?,
+            None => self.connect(address, host).await?,
         };
         let response = connection.sender.send_request(request);
         let receive = async {

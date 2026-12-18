@@ -78,7 +78,7 @@ Cargo-audit 0.23.0 reported no vulnerabilities or warnings against
 
 For the [qualified gateway release](../container-acceptance.md#wireguard-release-on-2026-12-17), the locked audit and dependency policy checks passed with the same advisory snapshot.
 Cargo-deny reported nine duplicate-version warnings. Review them again when refreshing the lockfile.
-The proxy uses the verified TLS provider for both the HTTPS upstream and the inner Cloudflare DNS connection.
+The proxy uses the verified TLS provider for both the HTTPS upstream and the inner DNS over HTTPS or DNS over TLS connection.
 
 The Linux x86_64 and aarch64 feature trees retain the existing AWS-LC native build.
 New build scripts use Rust compiler and target probes, conditional compilation and generated configuration.

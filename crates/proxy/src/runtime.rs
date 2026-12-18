@@ -45,7 +45,7 @@ pub struct Network {
     pub(crate) lan: Option<Ipv4Addr>,
     pub(crate) image: String,
     pub(crate) inventory_network: String,
-    vpn: Option<gateway_api::Policy>,
+    pub(crate) vpn: Option<gateway_api::Policy>,
 }
 
 fn concrete(addr: &Ipv4Addr) -> bool {
@@ -405,7 +405,21 @@ impl Routes {
     pub(crate) fn refresh_vpn(&mut self, committed: Option<&State>) {
         let running = self.running();
         let Some(vpn) = &mut self.vpn else { return };
-        if let (Some(route), Some(state)) = (&self.live, committed) {
+        if let (Some(route), Some(state)) = (&mut self.live, committed) {
+            // HTTP sessions depend only on the endpoint. A DNS-only commit
+            // replaces the VPN snapshot without rebinding the HTTP listener.
+            if let Some(selected) = state
+                .upstreams
+                .iter()
+                .find(|e| Some(&e.name) == state.selected.as_ref())
+            {
+                if route.entry.name == selected.name
+                    && route.entry.uri == selected.uri
+                    && route.entry.dns != selected.dns
+                {
+                    route.entry = Arc::new(selected.clone());
+                }
+            }
             if running && route.matches(state, &self.network) {
                 vpn.resume(route.entry.clone());
                 return;
@@ -496,6 +510,7 @@ mod tests {
             enabled: true,
             selected: Some("selected".into()),
             upstreams: vec![Entry {
+                dns: Default::default(),
                 name: "selected".into(),
                 uri: format!("https://test:synthetic@{}", listener.local_addr().unwrap()),
             }],

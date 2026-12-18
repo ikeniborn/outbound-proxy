@@ -116,6 +116,7 @@ struct Lab {
 
 fn entry(name: &str, server: &TcpListener) -> Entry {
     Entry {
+        dns: Default::default(),
         name: name.into(),
         uri: format!(
             "https://fixture:fixture-pass@{}",
@@ -126,8 +127,16 @@ fn entry(name: &str, server: &TcpListener) -> Entry {
 
 impl Lab {
     async fn new(clients: bool) -> Self {
+        Self::configured(clients, false).await
+    }
+
+    async fn configured(clients: bool, vpn: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut env = settings();
+        if vpn {
+            env.insert("OP_WG_ENDPOINT".into(), "192.0.2.1:51821".into());
+            env.insert("OP_WG_EXCLUDED".into(), "192.0.2.1/32".into());
+        }
         if clients {
             env.insert("OP_CLIENT_IP".into(), "127.0.1.2".into());
             env.insert("OP_CLIENT_SUBNET".into(), "127.0.1.0/28".into());
@@ -807,4 +816,26 @@ async fn opting_back_in_starts_a_full_saved_interval_after_idle_time() {
     lab.reply(within(lab.receive(&active)).await, 200).await;
     lab.owner.shutdown().await;
     within(task).await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_failover_skips_different_vpn_dns_even_if_that_candidate_comes_first() {
+    let lab = Lab::configured(false, true).await;
+    let active = listener().await;
+    let other = listener().await;
+    let matching = listener().await;
+    let mut a = entry("active", &active);
+    a.dns.block_dot = true;
+    let mut b = entry("matching", &matching);
+    b.dns = a.dns.clone();
+    lab.boot(vec![a, entry("other", &other), b]).await;
+    let owner = lab.owner.clone();
+    let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
+    lab.reject_active_twice(&active).await;
+    lab.reply(within(lab.receive(&matching)).await, 200).await;
+    assert_eq!(
+        within(tick).await.unwrap().unwrap().selected.as_deref(),
+        Some("matching")
+    );
+    quiet(&other).await;
 }

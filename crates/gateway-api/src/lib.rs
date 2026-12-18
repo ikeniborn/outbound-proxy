@@ -1,5 +1,7 @@
 //! Private contracts shared by the gateway and the proxy.
 
+mod dns;
+pub use dns::{DnsMode, DnsRules, Protocol, Provider};
 mod policy;
 
 pub use policy::Policy;

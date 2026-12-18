@@ -29,6 +29,7 @@ fn manual_checks_preserve_the_original_deadline() {
 
 fn entry(name: &str, server: &TcpListener) -> Entry {
     Entry {
+        dns: Default::default(),
         name: name.into(),
         uri: format!(
             "https://fixture:fixture-pass@{}",

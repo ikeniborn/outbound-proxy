@@ -113,7 +113,11 @@ impl Command {
             Self::Disable {} => Action::Disable,
             Self::Recover {} => Action::Recover,
             Self::Tick {} => Action::Tick,
-            Self::Add { name, uri } => Action::Add(Entry { name, uri }),
+            Self::Add { name, uri } => Action::Add(Entry {
+                name,
+                uri,
+                dns: Default::default(),
+            }),
             Self::Update { name, uri } => Action::Update { name, uri },
             Self::Use { name } => Action::Use(name),
             Self::Remove { name } => Action::Remove(name),

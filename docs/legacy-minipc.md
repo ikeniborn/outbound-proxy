@@ -55,6 +55,10 @@ If baseline probes fail, defer the change.
 ## Operate the WireGuard deployment
 
 The site uses the existing `minipc-outbound` project. Run ordinary Compose from the site directory as the deployment owner.
+Before an upgrade, verify both readers against the current catalog. During the rollback window keep the prior DNS policy unchanged.
+Before returning to an older image after any DNS edits, follow the [catalog compatibility procedure](container-install.md#recover-or-roll-back-offline).
+A downgrade that needs a DNS reset requires operator approval. Preserve current keys and revocations.
+
 Keep the original `compose.yaml` and `.env` as the proxy-only rollback base.
 The root-owned `compose.override.yaml` (0600) pins the same local ID for both services and the proxy's `OP_IMAGE`.
 An explicit base file alone omits the override. Never use it to update the running pair.

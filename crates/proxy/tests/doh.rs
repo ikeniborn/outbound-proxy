@@ -295,3 +295,146 @@ async fn reject_redirect_wrong_type_wrong_question_and_bad_framing_without_retry
         .await;
     }
 }
+
+fn configure(f: &mut Fixture, mode: &str, protocol: &str, addresses: &[&str]) {
+    let domains = if mode == "split" {
+        vec!["example.org"]
+    } else {
+        vec![]
+    };
+    std::sync::Arc::make_mut(&mut f.entry).dns = serde_json::from_value(serde_json::json!({
+        "mode":mode,"block_dot":true, "domains":domains,
+        "provider":{"protocol":protocol,"tls_name":"resolver.example.org","addresses":addresses}
+    }))
+    .unwrap();
+}
+
+fn question(labels: &[u8]) -> Vec<u8> {
+    [&QUERY[..12], labels, &QUERY[14..]].concat()
+}
+
+async fn custom_tunnel(f: &Fixture, target: &str) -> Tunnel {
+    let mut tls = f.proxy().await;
+    let headers = head(&mut tls).await;
+    assert!(authenticated(&headers));
+    assert!(headers.starts_with(&format!("CONNECT {target} HTTP/1.1\r\n")));
+    tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+    tls.flush().await.unwrap();
+    tls
+}
+
+#[tokio::test]
+async fn split_dns_routes_wire_labels_and_never_uses_cloudflare_after_a_provider_failure() {
+    within(async {
+        let mut f = Fixture::new().await;
+        configure(&mut f, "split", "dot", &["8.8.8.8", "8.8.4.4"]);
+        let mut dns = resolver(&f);
+        for labels in [b"\x07example\x03org".as_slice(), b"\x01x\x07ExAmPlE\x03ORG"] {
+            let wire = question(labels);
+            let mut answer = wire.clone();
+            answer[2] = 0x81;
+            let server = async {
+                for ip in ["8.8.8.8:853", "8.8.4.4:853"] {
+                    let stream = custom_tunnel(&f, ip).await;
+                    let mut tls =
+                        f.ca.server("resolver.example.org")
+                            .accept(stream)
+                            .await
+                            .unwrap();
+                    assert_eq!(tls.get_ref().1.server_name(), Some("resolver.example.org"));
+                    assert_eq!(tls.read_u16().await.unwrap() as usize, wire.len());
+                    let mut data = vec![0; wire.len()];
+                    tls.read_exact(&mut data).await.unwrap();
+                    assert_eq!(data, wire);
+                    let mut response = answer.clone();
+                    if ip.starts_with("8.8.8.") || labels[0] == 1 {
+                        response[1] ^= 1;
+                    }
+                    tls.write_u16(response.len() as u16).await.unwrap();
+                    tls.write_all(&response).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(dns.query(&wire), server);
+            if labels[0] == 1 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result, Ok(answer));
+            }
+            f.no_extra_connections().await;
+        }
+        for labels in [
+            b"\x0anotexample\x03org".as_slice(),
+            b"\x0bexample.org",
+            b"\x07example\x03org\x01x",
+        ] {
+            let wire = question(labels);
+            let mut reply = wire.clone();
+            reply[2] = 0x81;
+            let server = async {
+                let mut tls = accept(&f).await;
+                assert!(head(&mut tls).await.starts_with("POST /dns-query "));
+                let mut actual = vec![0; wire.len()];
+                tls.read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, wire);
+                send(
+                    &mut tls,
+                    200,
+                    MEDIA,
+                    &format!("Content-Length: {}\r\nConnection: close", reply.len()),
+                    &reply,
+                )
+                .await;
+            };
+            let (result, ()) = tokio::join!(dns.query(&wire), server);
+            assert_eq!(result, Ok(reply));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn custom_dns_requires_the_configured_tls_name_and_an_allowed_numeric_target() {
+    within(async {
+        let mut f = Fixture::new().await;
+        configure(&mut f, "custom", "doh", &["9.9.9.9"]);
+        let policy = Policy::deployment("9.9.9.9:51821".parse().unwrap(), "9.9.9.9/32").unwrap();
+        assert!(Resolver::new(f.ca.transport(), f.entry.clone(), &policy).is_err());
+        for mode in ["smart", "custom"] {
+            configure(&mut f, mode, "doh", &["8.8.8.8"]);
+            let mut dns = resolver(&f);
+            let server = async {
+                let stream = custom_tunnel(&f, "8.8.8.8:443").await;
+                if mode == "smart" {
+                    assert!(f
+                        .ca
+                        .server("wrong.example.org")
+                        .accept(stream)
+                        .await
+                        .is_err());
+                    return;
+                }
+                let mut tls =
+                    f.ca.server("resolver.example.org")
+                        .accept(stream)
+                        .await
+                        .unwrap();
+                let headers = head(&mut tls).await.to_ascii_lowercase();
+                assert!(headers.contains("host: resolver.example.org\r\n"));
+                assert!(!headers.contains("authorization"));
+                let mut wire = [0; 19];
+                tls.read_exact(&mut wire).await.unwrap();
+                assert_eq!(wire, QUERY);
+                send(&mut tls, 200, MEDIA, "Content-Length: 35", &answer()).await;
+            };
+            let (result, ()) = tokio::join!(dns.query(QUERY), server);
+            if mode == "smart" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result, Ok(answer()));
+            }
+            f.no_extra_connections().await;
+        }
+    })
+    .await;
+}

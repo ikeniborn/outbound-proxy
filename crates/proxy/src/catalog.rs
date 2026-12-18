@@ -9,6 +9,8 @@ use zeroize::Zeroize;
 pub struct Entry {
     pub name: String,
     pub uri: String,
+    #[serde(default, skip_serializing_if = "gateway_api::DnsRules::is_default")]
+    pub dns: gateway_api::DnsRules,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,9 @@ impl State {
         let mut names = HashSet::new();
         let mut endpoints = HashSet::new();
         for entry in &self.upstreams {
+            if !entry.dns.valid() {
+                return Err(Error::InvalidSettings);
+            }
             let name = &entry.name;
             if name.len() > 64
                 || !name.starts_with(|c: char| c.is_ascii_alphanumeric())

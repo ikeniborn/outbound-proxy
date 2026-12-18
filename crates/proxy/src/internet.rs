@@ -1,10 +1,10 @@
-//! One manual check over two tunnels through a single committed VPN route.
+//! Manual DNS group and HTTPS checks through a single committed VPN route.
 use crate::{
-    doh::Resolver,
+    doh::{uses_provider, Resolver},
     forward, transport,
     vpn::{open, CheckRoute},
 };
-use gateway_api::{has_ipv4_answer, Policy};
+use gateway_api::{has_ipv4_answer, DnsMode, Policy};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{
     body::Bytes,
@@ -20,6 +20,7 @@ const TARGET: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Dns,
+    Groups { ordinary: bool, smart: bool },
     Https,
     ExitIp,
 }
@@ -33,12 +34,52 @@ fn exit_ip(body: &[u8]) -> Option<Ipv4Addr> {
     (fields.next().is_none() && Policy::is_public(ip)).then_some(ip)
 }
 
+// No resolver override for diagnostics. Both questions use the same matcher as a device.
+fn split_questions(rules: &gateway_api::DnsRules) -> Result<(Vec<u8>, Vec<u8>), Failure> {
+    if uses_provider(rules, QUERY).map_err(|_| Failure::Dns)? {
+        // A protected Cloudflare name must never go to the ordinary group.
+        // The root NS question cannot match a configured domain.
+        let root = [&QUERY[..12], b"\0\0\x02\0\x01"].concat();
+        return Ok((root, QUERY.to_vec()));
+    }
+    let mut protected = QUERY[..12].to_vec();
+    for label in rules.domains.first().ok_or(Failure::Dns)?.split('.') {
+        protected.push(label.len() as u8);
+        protected.extend_from_slice(label.as_bytes());
+    }
+    protected.extend_from_slice(b"\0\0\x01\0\x01");
+    Ok((QUERY.to_vec(), protected))
+}
+
+async fn lookup(route: &CheckRoute, question: &[u8]) -> bool {
+    let Ok(mut dns) = Resolver::new(route.transport.clone(), route.entry.clone(), &route.policy)
+    else {
+        return false;
+    };
+    let Ok(reply) = Box::pin(dns.query(question)).await else {
+        return false;
+    };
+    if question == QUERY {
+        return has_ipv4_answer(&reply, *TARGET.ip());
+    }
+    // A matched, complete reply with an answer. This is not a DNS leak test.
+    reply[2] & 2 == 0 && reply[3] & 15 == 0 && reply[6..8] != [0, 0]
+}
+
 pub(crate) async fn probe(route: &CheckRoute) -> Result<Ipv4Addr, Failure> {
-    let mut dns = Resolver::new(route.transport.clone(), route.entry.clone(), &route.policy)
-        .map_err(|_| Failure::Dns)?;
-    let reply = dns.query(QUERY).await.map_err(|_| Failure::Dns)?;
-    drop(dns);
-    if !has_ipv4_answer(&reply, *TARGET.ip()) {
+    if route.entry.dns.mode == DnsMode::Split {
+        let (normal, protected) = split_questions(&route.entry.dns)?;
+        // Leave time for the trace and the final admission check.
+        let check = async |wire: &[u8]| {
+            tokio::time::timeout(std::time::Duration::from_secs(8), lookup(route, wire))
+                .await
+                .unwrap_or(false)
+        };
+        let (ordinary, smart) = tokio::join!(check(&normal), check(&protected));
+        if !ordinary || !smart {
+            return Err(Failure::Groups { ordinary, smart });
+        }
+    } else if !lookup(route, QUERY).await {
         return Err(Failure::Dns);
     }
     trace(route).await
@@ -154,9 +195,13 @@ mod tests {
     }
 
     async fn serve_dns(f: &Fixture, reply: &[u8]) {
+        dns_reply(f, connect(f).await, reply).await;
+    }
+
+    async fn dns_reply(f: &Fixture, outer: TlsStream<TcpStream>, reply: &[u8]) {
         let mut dns =
             f.ca.server("cloudflare-dns.com")
-                .accept(connect(f).await)
+                .accept(outer)
                 .await
                 .unwrap();
         assert_eq!(dns.get_ref().1.server_name(), Some("cloudflare-dns.com"));
@@ -299,5 +344,53 @@ mod tests {
             exchange(&answer(), Trace::Reply(private)).await,
             Err(Failure::ExitIp)
         );
+    }
+
+    #[tokio::test]
+    async fn split_dns_check_distinguishes_smart_failure_without_trace_or_fallback() {
+        within(async {
+            let mut f = Fixture::new().await;
+            std::sync::Arc::make_mut(&mut f.entry).dns = serde_json::from_value(serde_json::json!({
+                "mode":"split", "domains":["example.org"], "block_dot":true,
+                "provider":{"protocol":"dot","addresses":["8.8.8.8"],"tls_name":"resolver.example.org"}
+            })).unwrap();
+            let (_active,paused) = watch::channel(());
+            let route = CheckRoute {
+                id:"1".into(),entry:f.entry.clone(),transport:f.ca.transport(),
+                policy:Policy::deployment("9.9.9.9:51821".parse().unwrap(),"9.9.9.9/32").unwrap(),paused,
+            };
+            let serve = async || {
+                let mut outer=f.proxy().await;
+                let request=head(&mut outer).await;
+                assert!(authenticated(&request));
+                if request.starts_with("CONNECT 1.1.1.1:443 ") {
+                    outer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                    outer.flush().await.unwrap();
+                    dns_reply(&f,outer,&answer()).await;
+                } else {
+                    assert!(request.starts_with("CONNECT 8.8.8.8:853 "));
+                    outer.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                    outer.flush().await.unwrap();
+                }
+            };
+            let (outcome,(),())=tokio::join!(probe(&route),serve(),serve());
+            assert_eq!(outcome,Err(Failure::Groups{ordinary:true,smart:false}));
+            f.no_extra_connections().await;
+        }).await;
+    }
+
+    #[test]
+    fn split_dns_diagnostics_follow_the_policy_even_when_the_check_name_is_protected() {
+        for suffix in ["example.org", "one.one.one", "one.one.one.one"] {
+            let rules = gateway_api::DnsRules {
+                mode: DnsMode::Split,
+                domains: vec![suffix.into()],
+                ..Default::default()
+            };
+            let (ordinary, smart) = split_questions(&rules).unwrap();
+            assert!(!uses_provider(&rules, &ordinary).unwrap());
+            assert!(uses_provider(&rules, &smart).unwrap());
+            assert!(ordinary == QUERY || smart == QUERY);
+        }
     }
 }

@@ -86,6 +86,7 @@ impl Fixture {
                 selected: Some("selected".into()),
                 enabled: true,
                 upstreams: vec![Entry {
+                    dns: Default::default(),
                     name: "selected".into(),
                     uri: "https://fixture:fixture-password@127.0.0.1:29999".into(),
                 }],
@@ -349,4 +350,76 @@ async fn slow_post(path: &str, body: &str) {
     };
     tokio::join!(f.panel.serve(server), send);
     f.get(403).await;
+}
+
+#[tokio::test]
+async fn dns_settings_require_a_current_authenticated_catalog_and_preserve_legacy_defaults() {
+    use serde_json::json;
+    let f = Fixture::new(true).await;
+    let original = f.get(503).await["dns_settings"][0].clone();
+    assert_eq!(
+        original["rules"],
+        json!({"mode":"default","provider":null,"domains":[],"block_dot":false})
+    );
+    let mut edit = original.clone();
+    edit["rules"] = json!({"mode":"split","provider":{"protocol":"dot","tls_name":"dns.example.org","addresses":["8.8.8.8"]},"domains":["example.org"],"block_dot":true});
+    let save = |value: &Value| post("wireguard/dns", &f.auth, &value.to_string());
+    raw(&f.panel, &post("wireguard/dns", "", &edit.to_string()), 403).await;
+    for (field, bad) in [
+        ("/upstream", json!("other")),
+        ("/generation", json!("stale")),
+        ("/rules/domains", json!([])),
+        ("/rules/domains", json!(["*.example.org"])),
+        ("/rules/domains", json!(["example.org", "example.org"])),
+        ("/rules/provider/protocol", json!("udp")),
+        ("/rules/provider/tls_name", json!("https://example.org/key")),
+        ("/rules/provider/tls_name", json!("1.1.1.1")),
+        ("/rules/provider/addresses", json!(["127.0.0.1"])),
+        ("/rules/provider/addresses", json!(["8.8.8.8", "8.8.8.8"])),
+        (
+            "/rules/provider/addresses",
+            json!(["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]),
+        ),
+        ("/rules/provider", json!(null)),
+    ] {
+        let mut invalid = edit.clone();
+        *invalid.pointer_mut(field).unwrap() = bad;
+        raw(
+            &f.panel,
+            &save(&invalid),
+            if field.starts_with("/rules") {
+                400
+            } else {
+                409
+            },
+        )
+        .await;
+    }
+    assert_eq!(f.get(503).await["dns_settings"][0], original);
+    raw(&f.panel, &save(&edit), 200).await;
+    raw(&f.panel, &save(&original), 409).await;
+    let mut current = f.get(503).await["dns_settings"][0].clone();
+    assert_ne!(current["generation"], original["generation"]);
+    assert_eq!(current["rules"], edit["rules"]);
+    let state = f.owner.run(Action::Status).await.unwrap();
+    assert!(state.running);
+    let public = serde_json::to_string(&state).unwrap();
+    assert!(!public.contains("example.org") && !public.contains("generation-"));
+    f.owner
+        .run(Action::Update {
+            name: "selected".into(),
+            uri: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.get(503).await["dns_settings"][0], current);
+    current["rules"] = original["rules"].clone();
+    raw(&f.panel, &save(&current), 200).await;
+    let stored = Store::open(f.dir.path().join("catalog"))
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(serde_json::to_value(stored).unwrap()["upstreams"][0]
+        .get("dns")
+        .is_none());
 }
