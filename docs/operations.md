@@ -120,23 +120,60 @@ Each direction uses its own vertical scale. Compare the numbers when comparing s
 - The panel clears the history when the tab is hidden or reloaded, the session ends, a status read fails or the gateway configuration changes.
 - History stays in the tab's memory. Graphs reuse existing status requests. They never start an internet check or generate test traffic.
 
+### Configure VPN DNS
+
+Use **WireGuard → Configure DNS** to choose a policy for each upstream. The same policy applies to all devices on that route.
+Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolver or router rule is required.
+
+| Policy | Queries sent to the configured provider | Other queries |
+|---|---|---|
+| Default | None | Cloudflare over HTTPS |
+| Custom | All | None |
+| Smart DNS | All, using your Smart DNS subscription | None |
+| Split | Listed names and their subdomains | Cloudflare over HTTPS |
+
+1. Select the upstream in the DNS dialog. This only selects the settings to edit. It leaves forwarding on its current route.
+2. Choose a policy. Custom and Smart DNS use the same transport. A provider must offer the Smart DNS service and authorize your exit IP if required.
+3. For a provider, choose [DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) on port 443 at `/dns-query` or [DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858.html) on port 853.
+   Enter its TLS hostname and one to three distinct public IPv4 addresses for that name. Use no URL, token or password.
+   The upstream must allow authenticated CONNECT to each address. TLS verifies the provider name inside that connection.
+4. For Split, enter up to 128 distinct ASCII or Punycode domains, one per line, up to 8,192 name bytes in total.
+   For example, `example.org` matches `www.example.org` and excludes `otherexample.org`. Omit wildcards.
+   The proxy matches the original question by whole labels. Add separate domains used by the app as needed.
+5. Optionally block device TCP connections to port 853. This also blocks unrelated services on that port.
+   The proxy can still contact the configured DNS over TLS provider.
+6. Save and review the active summary. Changing active settings closes VPN streams and pooled DNS connections.
+   Applications must reconnect. Editing a reserve leaves current sessions open. Ordinary proxy connections continue.
+   If another tab changes the catalog, reopen the dialog. After an uncertain save, reload before retrying.
+
+Provider requests use fresh encrypted connections. On transport or verification failure the proxy can try another listed address in order.
+A matching DNS reply, including a negative answer, ends the attempt. Neither group retries through the other or connects directly.
+Each upstream owns its policy. Changing its credentials keeps the policy. Removing the entry removes its policy.
+Manual selection switches to the destination entry's policy. Configure reserves before switching.
+With WireGuard installed, [automatic failover](#automatic-failover) requires identical policies, including address and domain order.
+
 ### Check internet from the WireGuard card
 
-This check measures the server route to Cloudflare. Test each device separately.
+This check measures the active resolver path and HTTPS exit on the server. Test each device separately.
 
 1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** under **Forwarding**.
 2. Check that WireGuard is **On** and **Proxy forwarding** is **Ready**. Ready means the proxy has a committed forwarding route.
 3. Select **Check internet** once. **Checking…** clears the previous IP. Allow up to 15 seconds for the server check. Device controls remain available.
 4. Read **Last check**. A pass shows the tested upstream, the public exit IPv4 address, elapsed milliseconds and local completion time.
 
-The browser contacts the local panel only. The server asks Cloudflare for the IPv4 address of `one.one.one.one` over HTTPS.
-It requires the expected answer and verifies a separate HTTPS response from [Cloudflare Trace](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/).
-Both requests use separate connections through the same selected upstream to reach `1.1.1.1:443`. The proxy never retries directly or selects another route for this check.
+The browser contacts only the local panel. The server resolves `one.one.one.one` with the active rules and requires an A record for `1.1.1.1`.
+A provider that rewrites this name can fail the test. The HTTPS step separately verifies [Cloudflare Trace](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/) at `1.1.1.1:443`.
+All checks use the same selected upstream. The proxy never retries directly or selects another route for this check.
+
+Split tests both groups concurrently with up to eight seconds for each within the overall deadline.
+The second question requests an A record for the first listed domain. If the list covers `one.one.one.one`, the ordinary question requests root name servers instead.
+The panel reports each group separately. An empty, truncated or failed reply fails the extra check.
+An apex without an answer may fail even when a subdomain works. A DNS failure skips the HTTPS step.
 
 | Panel result | What to check |
 |---|---|
 | **Not checked yet** | Start a manual check. Loading the page and refreshing status do not run it. |
-| **DNS lookup failed** | Verify that the upstream permits CONNECT to the resolver and that DNS over HTTPS returns the expected answer. |
+| **DNS lookup failed** | Verify that the upstream permits CONNECT to the resolver and that the selected provider returns the expected answer. |
 | **HTTPS request failed** | Check TLS and the HTTP response from Cloudflare Trace. A failure at this endpoint does not establish a general outage. |
 | **Could not verify the exit IP** | The response did not contain exactly one public IPv4 address. The panel discards the previous address. |
 | **Server check timed out** or **Another check is running** | Wait for the active check to end. Try again manually. |
@@ -153,6 +190,24 @@ The check does not change automatic failover, the upstream list's health measure
 To test a phone, enable its tunnel on mobile data and make a fresh DNS lookup and HTTPS request.
 Compare the phone's exit address with the server result at the same destination. A recent handshake alone cannot establish that the phone can reach a website.
 
+### Check a device for DNS leaks
+
+A successful server check cannot establish which resolver a phone used. A resolver IP can differ from the HTTPS exit IP.
+
+1. With mobile data and the tunnel on, make fresh requests in the browser and through the system resolver.
+   Use unique names under a domain you control. For Split use separate names inside and outside the list.
+2. Correlate the authoritative DNS logs with the provider and an observation of traffic outside the client tunnel.
+   Check the source resolver and any client subnet information. DNS extensions supplied by the device pass through.
+   Disable browser secure DNS temporarily to isolate the system path. Repeat with the normal browser settings.
+3. In an isolated test, make the Smart provider unavailable. A fresh protected lookup must fail.
+   Verify no retry via the ordinary resolver and no direct request from the device. Confirm that ordinary names still work.
+4. Test HTTPS separately. An upstream that replaces a numeric destination using a TLS hostname can resolve the name again.
+   Check that the actual upstream preserves the intended destination before relying on a Smart DNS answer.
+
+Apps using their own encrypted DNS can bypass the VPN resolver inside the tunnel. Blocking port 853 cannot identify DNS over HTTPS on port 443.
+For ordinary HTTP and CONNECT clients the upstream normally resolves hostnames it receives.
+Local resolution by clients and system resolution of the upstream's own hostname are separate from VPN DNS.
+
 ### Traffic through the profile
 
 The profile requests both default routes and a 25-second keepalive. Only permitted public IPv4 TCP destinations and the virtual DNS service work.
@@ -160,8 +215,8 @@ The gateway drops IPv6, ICMP and other UDP including QUIC. Applications that req
 The gateway denies access to peers, the host, its public endpoint, LAN, Docker services and external TCP port 53.
 
 The virtual resolver at `10.83.0.1` accepts DNS over UDP or TCP port 53.
-The proxy requests CONNECT to `1.1.1.1:443` through the selected upstream and verifies TLS for `cloudflare-dns.com`.
-Cloudflare receives those queries over HTTPS. The upstream must permit this numeric target and the intended public TCP destinations.
+By default the proxy requests CONNECT to `1.1.1.1:443` through the selected upstream and verifies TLS for `cloudflare-dns.com`.
+[VPN DNS settings](#configure-vpn-dns) can select a different encrypted resolver. Deployment exclusions apply to both groups.
 
 New requests follow the committed upstream and configured failover policy. A switch can close existing streams. Keep the same profile.
 If forwarding or its verified route is unavailable, tunneled requests fail without a direct fallback.
@@ -191,7 +246,8 @@ Monitoring never changes the selected route. Results stay in memory and disappea
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.
-The first verified alternate becomes active. If all fail, the saved selection remains.
+With WireGuard installed, the search skips entries whose saved VPN DNS settings differ from the active entry, even when the gateway is off.
+The first compatible verified alternate becomes active. If none qualify, the saved selection remains.
 Disabling forwarding suspends automatic checks. Hourly measurements and manual checks remain independent.
 
 ```bash

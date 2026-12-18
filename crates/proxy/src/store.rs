@@ -622,6 +622,7 @@ pub(crate) mod activation_faults {
             enabled: true,
             selected: Some("selected".into()),
             upstreams: vec![crate::catalog::Entry {
+                dns: Default::default(),
                 name: "selected".into(),
                 uri: "https://test:synthetic@127.0.0.1".into(),
             }],

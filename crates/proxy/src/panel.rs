@@ -72,6 +72,7 @@ enum Request {
     Run(Action),
     WireGuard(Control, Instant),
     Internet(wireguard::InternetCheck, Instant),
+    Dns(Box<crate::operations::DnsEdit>, Instant),
 }
 
 struct Reply {
@@ -269,7 +270,7 @@ impl Panel {
         }
         match path {
             "/api/session" => {}
-            "/api/action" | "/api/wireguard" | "/api/wireguard/check" => {
+            "/api/action" | "/api/wireguard" | "/api/wireguard/check" | "/api/wireguard/dns" => {
                 self.authenticate(headers)?;
             }
             _ => return Err(404),
@@ -291,6 +292,12 @@ impl Panel {
         }
         // A slow body can outlive a session or its place in the cache.
         let expiry = self.authenticate(headers)?;
+        if path == "/api/wireguard/dns" {
+            return Ok(Request::Dns(
+                crate::strict_json(&body).ok_or(400u16)?,
+                expiry,
+            ));
+        }
         if path == "/api/wireguard/check" {
             let check: wireguard::InternetCheck = crate::strict_json(&body).ok_or(400u16)?;
             if check.route_id.is_empty() {
@@ -328,6 +335,18 @@ impl Panel {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Dns(edit, expiry) => {
+                match self.service.owner.configure_dns(*edit, expiry).await {
+                    Ok(()) => Reply::json(200, json!({"saved":true})),
+                    Err(crate::Error::InvalidSettings) => {
+                        Reply::error(400, "Invalid DNS settings or excluded address.")
+                    }
+                    Err(crate::Error::InvalidGeneration) => {
+                        Reply::error(409, "Settings changed. Refresh and try again.")
+                    }
+                    Err(_) => Reply::error(503, "Check the current DNS settings."),
+                }
+            }
             Request::Internet(check, expiry) => {
                 // Keep the large probe future off the stack of ordinary panel requests.
                 let (code, body) = Box::pin(wireguard::check(
