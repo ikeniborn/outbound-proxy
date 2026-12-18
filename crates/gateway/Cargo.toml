@@ -18,6 +18,7 @@ getrandom.workspace = true
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 zeroize = "1"
 

@@ -127,10 +127,28 @@
         <label for="wg-name">Device name</label>
         <input id="wg-name" required autocomplete="off" spellcheck="false" placeholder="Work phone">
       </div>
+      <div id="wg-limits" hidden>
+        <div class="wg-fields">
+          <label>Download (Mbps)
+            <input id="wg-down" type="number" min="1" max="10000" step="1" inputmode="numeric" placeholder="Unlimited">
+          </label>
+          <label>Upload (Mbps)
+            <input id="wg-up" type="number" min="1" max="10000" step="1" inputmode="numeric" placeholder="Unlimited">
+          </label>
+        </div>
+        <small>Enter 1–10,000 Mbps per direction. Leave a field blank for unlimited speed.</small>
+        <button type="button" id="wg-unlimit">Clear both limits</button>
+      </div>
+      <div id="wg-profile" hidden>
+        <label for="wg-profile-file">Saved configuration (.conf)</label>
+        <input id="wg-profile-file" type="file" accept=".conf" required disabled>
+        <small>Lost the file? Replacing the key invalidates the old profile. You will need to import the new one.</small>
+        <button type="button" id="wg-replace">Replace key…</button>
+      </div>
       <p id="wg-error" role="alert" class="warning" hidden></p>
       <div id="wg-output" hidden>
         <canvas id="wg-qr" width="0" height="0" role="img" aria-label="WireGuard configuration QR code"></canvas>
-        <small>Save this profile now. You cannot reopen it. A saved file or captured QR code remains a credential until revoked.</small>
+        <small>Keep the file private. You can use it to show this QR code again. Anyone with a copy can use this profile until it is revoked.</small>
       </div>
       <div class="dialog-actions">
         <button type="button" id="wg-close">Cancel</button>

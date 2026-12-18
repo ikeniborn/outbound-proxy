@@ -5,6 +5,8 @@ window.wireguard = (() => {
   const canvas = el("wg-qr");
   const download = el("wg-download");
   const name = el("wg-name");
+  const down = el("wg-down"), up = el("wg-up");
+  const file = el("wg-profile-file");
   const checkButton = el("wg-check");
   const result = el("wg-result");
   const path = "/api/wireguard";
@@ -13,7 +15,7 @@ window.wireguard = (() => {
   const changed = "Route or settings changed. Not checked yet.";
   let status, draft, pendingSecret;
   let recovery = "";
-  let saving = false, suspended = false;
+  let saving = false, restoring = false, suspended = false;
   let generation = 0, reading = 0, deadline = 0;
   let poll, expiry, trafficExpiry;
   let routeId, selected, session;
@@ -32,6 +34,10 @@ window.wireguard = (() => {
   function clearProfile() {
     generation++;
     pendingSecret = draft = null;
+    restoring = false;
+    file.value = down.value = up.value = "";
+    file.disabled = down.disabled = up.disabled = true;
+    el("wg-profile").hidden = el("wg-limits").hidden = true;
     if (download.hasAttribute("href")) URL.revokeObjectURL(download.href);
     download.removeAttribute("href");
     download.hidden = el("wg-output").hidden = true;
@@ -97,17 +103,83 @@ window.wireguard = (() => {
     }
   }
 
-  function deliver(row) {
-    const bytes = profile(pendingSecret, row, status);
+  function deliver(row, secret) {
+    const bytes = profile(secret, row, status);
     pendingSecret = draft = null;
     renderQR(bytes);
     download.href = URL.createObjectURL(new Blob([bytes], {type: "application/octet-stream"}));
     el("wg-heading").textContent = "Set up " + row.name;
     el("wg-description").textContent = "Scan in WireGuard or import the configuration file on this device.";
-    el("wg-submit").hidden = el("wg-input").hidden = true;
+    el("wg-submit").hidden = el("wg-input").hidden = el("wg-profile").hidden = true;
     el("wg-output").hidden = download.hidden = false;
     el("wg-close").textContent = "Close";
     download.focus();
+  }
+
+  // Only accept the device key. Recreate every directive from the live assignment.
+  async function readProfile(source, row, server) {
+    if (!source || source.size > 16384) throw new Error();
+    const lines = (await source.text()).split(/\r?\n/).map(line => line.split("#", 1)[0].trim());
+    const sections = lines.filter(line => line.startsWith("["));
+    if (sections.join(",") !== "[Interface],[Peer]") throw new Error();
+    const peer = lines.indexOf("[Peer]");
+    const keys = lines.filter(line => /^(PrivateKey|PublicKey)\s*=/i.test(line));
+    if (keys.length !== 2 || lines.indexOf(keys[0]) <= lines.indexOf("[Interface]")
+        || lines.indexOf(keys[0]) >= peer || lines.indexOf(keys[1]) <= peer
+        || keys[1].replace(/^PublicKey\s*=\s*/, "") !== server) throw new Error();
+    const secret = /^PrivateKey\s*=\s*([A-Za-z0-9+/]{43}=)$/.exec(keys[0])?.[1];
+    if (!secret || btoa(atob(secret)) !== secret || !/[^\0]/.test(atob(secret))) throw new Error();
+
+    // RFC 8410 PKCS#8 prefix for a 32-byte X25519 key. Multiplying the base
+    // point (RFC 7748) gives the public key without exporting the private key.
+    const pkcs8 = new Uint8Array(48);
+    pkcs8.set([0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x6e, 4, 0x22, 4, 0x20]);
+    pkcs8.set(Uint8Array.from(atob(secret), c => c.charCodeAt(0)), 16);
+    try {
+      const key = await crypto.subtle.importKey("pkcs8", pkcs8, "X25519", false, ["deriveBits"]);
+      const base = new Uint8Array(32);
+      base[0] = 9;
+      const point = await crypto.subtle.importKey("raw", base, "X25519", false, []);
+      const raw = await crypto.subtle.deriveBits({name: "X25519", public: point}, key, 256);
+      const fingerprint = base64(await crypto.subtle.digest("SHA-256", raw));
+      if (fingerprint !== row.key_fingerprint) throw new Error();
+      return secret;
+    } finally {
+      pkcs8.fill(0);
+    }
+  }
+
+  async function reopen() {
+    const token = generation, owner = csrf;
+    const row = status.devices.find(device => device.id === draft.id);
+    const current = () => token === generation && owner === csrf && ready() && dialog.open;
+    const source = file.files[0];
+    file.value = "";
+    restoring = true;
+    controls();
+    message("wg-error");
+    try {
+      const secret = await readProfile(source, row, status.server_public);
+      if (!current()) return;
+      const verified = await refresh();
+      if (!current()) return;
+      if (!verified) {
+        message("wg-error", "Status changed during verification. Select the file again.");
+        return;
+      }
+      const live = status.devices.find(device => device.id === row.id);
+      if (live?.key_fingerprint !== row.key_fingerprint) throw new Error();
+      deliver(live, secret);
+    } catch {
+      if (!current()) return;
+      canvas.width = canvas.height = 0;
+      message("wg-error", "Cannot verify this file. Select the current .conf for this device in a browser with X25519 support.");
+    } finally {
+      if (token === generation) {
+        restoring = false;
+        controls();
+      }
+    }
   }
 
   function ready() {
@@ -128,7 +200,10 @@ window.wireguard = (() => {
     for (const button of el("wireguard").querySelectorAll("button")) {
       button.disabled = button === checkButton ? !canCheck() : disabled;
     }
-    el("wg-submit").disabled = disabled;
+    el("wg-submit").disabled = disabled || restoring;
+    el("wg-replace").disabled = disabled || restoring;
+    file.disabled = disabled || restoring || draft?.kind !== "profile";
+    down.readOnly = up.readOnly = el("wg-unlimit").disabled = saving;
     name.readOnly = saving;
   }
 
@@ -194,20 +269,33 @@ window.wireguard = (() => {
 
   function edit(kind, row) {
     if (saving || !ready()) return;
+    if (dialog.open) clearProfile();
     enrollmentNotice();
-    const add = kind === "add", remove = kind === "delete";
+    const add = kind === "add", remove = kind === "delete", limits = kind === "limits", restore = kind === "profile";
     draft = add ? {kind} : {kind, id: row.id};
-    el("wg-heading").textContent = add ? "Add device" : (remove ? "Delete " : "Replace key for ") + row.name + "?";
-    el("wg-description").textContent = add ? "Create a one-time WireGuard profile for this device."
-      : remove ? "This device will lose access immediately. Its profile will stop working."
-      : "The old profile will stop working immediately. Save the new profile before closing this window.";
+    const [title, description, submit] = {
+      add: ["Add device", "Create a WireGuard profile for this device.", "Add device"],
+      delete: ["Delete " + row?.name + "?", "This device will lose access immediately. Its profile will stop working.", "Delete device"],
+      rekey: ["Replace key for " + row?.name + "?", "The old profile will stop working immediately. Save the new profile before closing this window.", "Replace key"],
+      limits: ["Speed limits for " + row?.name, "All connections on this device share these limits. The existing profile keeps working.", "Save limits"],
+      profile: ["QR & .conf for " + row?.name, "Select this device’s saved file. Your browser checks the key locally and uses the current server settings.", "Show QR & .conf"]
+    }[kind];
+    el("wg-heading").textContent = title;
+    el("wg-description").textContent = description;
     name.disabled = el("wg-input").hidden = !add;
-    el("wg-submit").textContent = add ? "Add device" : remove ? "Delete device" : "Replace key";
-    el("wg-submit").classList.toggle("danger", remove);
+    down.disabled = up.disabled = el("wg-limits").hidden = !limits;
+    if (limits) {
+      down.value = row.limits?.download_mbps || "";
+      up.value = row.limits?.upload_mbps || "";
+    }
+    file.disabled = el("wg-profile").hidden = !restore;
+    el("wg-submit").textContent = submit;
+    el("wg-submit").classList.toggle("danger", remove || kind === "rekey");
     el("wg-submit").hidden = false;
     el("wg-close").textContent = "Cancel";
+    controls();
     dialog.showModal();
-    (add ? name : el("wg-close")).focus();
+    (add ? name : limits ? down : restore ? file : el("wg-close")).focus();
   }
 
   function clearTraffic() {
@@ -308,7 +396,14 @@ window.wireguard = (() => {
       }
       return td;
     }
-    cell("", device.name, device.enabled ? "Enabled" : "Disabled");
+    const identity = cell("", device.name, device.enabled ? "Enabled" : "Disabled");
+    for (const [label, value] of [["Download", device.limits?.download_mbps], ["Upload", device.limits?.upload_mbps]]) {
+      if (!value) continue;
+      const cap = document.createElement("small");
+      cap.className = "wg-cap";
+      cap.textContent = label + " " + value + " Mbps";
+      identity.append(cap);
+    }
     cell("Tunnel addresses", device.ipv4, device.ipv6);
     const age = device.handshake_age_secs;
     const recent = age !== null && age <= 180;
@@ -329,6 +424,8 @@ window.wireguard = (() => {
       action.addEventListener("click", click);
       actions.append(action);
     }
+    button("limits", "Speed limits", () => edit("limits", device));
+    button("profile", "QR & .conf", () => edit("profile", device));
     button("toggle", device.enabled ? "Disable" : "Enable",
       () => change({kind: "enable", id: device.id, enabled: !device.enabled}));
     button("rekey", "Replace key", () => edit("rekey", device));
@@ -362,7 +459,8 @@ window.wireguard = (() => {
     clearTimeout(expiry);
     if (Date.now() >= deadline) return expired();
     expiry = setTimeout(expired, deadline - Date.now());
-    if (!saving && status && status.revision !== view.status.revision && dialog.open) {
+    if (!saving && status && dialog.open && (session !== csrf || status.revision !== view.status.revision
+        || status.server_public !== view.status.server_public || status.endpoint !== view.status.endpoint)) {
       clearProfile();
       message("wg-notice", "WireGuard settings changed. Review the latest devices before trying again.");
     }
@@ -422,6 +520,7 @@ window.wireguard = (() => {
       else if (token === reading) unavailable("WireGuard status unavailable. Refresh status before making changes.");
     }
     if (token === reading) schedule();
+    return token === reading && ready();
   }
 
   async function prepare(action, token) {
@@ -462,7 +561,7 @@ window.wireguard = (() => {
       }
       show(view, started);
       if (!ready()) return;
-      if (issuing) deliver(status.devices.find(row => row.id === view.id));
+      if (issuing) deliver(status.devices.find(row => row.id === view.id), pendingSecret);
       else if (dialog.open) clearProfile();
     } catch (error) {
       if (!csrf) notice(error.message, true);
@@ -475,7 +574,8 @@ window.wireguard = (() => {
           revalidate(error.status === 409 ? changed : "Not checked yet.");
         }
         if (error.status === 409) message("wg-notice", "WireGuard settings changed. Review the updated list.");
-        else if (error.status === 400) message("wg-notice", "Change rejected. Check the device name and available addresses.");
+        else if (error.status === 400) message("wg-notice", action.kind === "limits"
+          ? "Speed limits rejected. Check the device and values." : "Change rejected. Check the device name and available addresses.");
         else if (issuing) enrollmentNotice("Delivery uncertain. Check the device list. Replace the key if you need another profile.");
         else message("wg-notice", "Change uncertain. Check the current WireGuard settings.");
       }
@@ -500,13 +600,28 @@ window.wireguard = (() => {
   el("wg-add").addEventListener("click", () => edit("add"));
   el("wg-toggle").addEventListener("click", () => change({kind: "gateway", enabled: !status.enabled}));
   el("wg-close").addEventListener("click", clearProfile);
+  el("wg-unlimit").addEventListener("click", () => {
+    down.value = up.value = "";
+    down.focus();
+  });
+  el("wg-replace").addEventListener("click", () => {
+    if (draft?.kind === "profile") edit("rekey", status.devices.find(row => row.id === draft.id));
+  });
   dialog.addEventListener("cancel", clearProfile);
   dialog.addEventListener("close", () => {
     if (!dialog.open && (draft || !download.hidden)) clearProfile();
   });
   el("wg-form").addEventListener("submit", event => {
     event.preventDefault();
-    if (!draft || saving) return;
+    if (!draft || saving || restoring || !ready()) return;
+    if (draft.kind === "profile") return reopen();
+    if (draft.kind === "limits") {
+      const limits = {download_mbps: Number(down.value), upload_mbps: Number(up.value)};
+      const previous = status.devices.find(row => row.id === draft.id).limits;
+      if (limits.download_mbps === (previous?.download_mbps || 0)
+          && limits.upload_mbps === (previous?.upload_mbps || 0)) return clearProfile();
+      draft.limits = limits;
+    }
     if (draft.kind === "add") {
       if (!name.value.trim() || [...name.value].length > 64 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(name.value)) {
         message("wg-error", "Enter a device name of 1 to 64 characters without control characters.");

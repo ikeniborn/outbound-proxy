@@ -53,7 +53,7 @@ The separate [WireGuard internet check](#check-internet-from-the-wireguard-card)
 2. Check the selected upstream and select **Enable forwarding** if needed. Under **WireGuard**, verify the public endpoint and turn the gateway on.
 3. Choose **Add device**. Enter a unique name of 1–64 characters and confirm. Use a separate device record for each client.
 4. In the WireGuard app, scan the QR code or import `outbound.conf` from **Download .conf**. Both contain the same private key.
-5. Close the dialog. Remove unneeded copies securely. Connect the tunnel with application proxy settings off.
+5. To display the QR code again, save the file in private storage. Close the dialog and remove unneeded copies securely. Connect with application proxy settings off.
 6. From a different network, test a new DNS lookup and HTTPS request. Compare the public address with a request through the selected proxy to the same destination.
 
 The card follows **Forwarding** when the [Linux gateway](container-install.md#install-the-optional-wireguard-gateway) is installed.
@@ -62,15 +62,47 @@ If the card reports an unavailable gateway, check the service and its private so
 A handshake within three minutes is **Recent**. Test the [server route](#check-internet-from-the-wireguard-card) and the device separately. RX and TX count bytes at the gateway and can reset on peer or service restart.
 
 The browser needs Web Crypto X25519 and local QR support. It sends only the device public key and action metadata to the service.
-The application cannot recover a private key after the dialog closes, the session expires or the page unloads.
+The server never stores the device private key. Closing the dialog, ending the session or leaving the page clears the browser's output.
 If delivery was interrupted, refresh the list before trying again. Treat a captured QR or downloaded file as a credential.
 
 | Action | Effect |
 |---|---|
+| **Speed limits** | Set or clear [download and upload limits](#set-device-speed-limits) for this device. |
+| **QR & .conf** | [Open a saved file locally](#reopen-a-saved-profile) and use the same key with the current settings. |
 | **Disable** and **Enable** | Disconnect one device. The original profile works again after enabling it. |
 | **Replace key** | Confirm the device name. Import the new profile. Use this after a lost file or suspected disclosure. The old profile stops working. |
 | **Delete** | Confirm the name to revoke the device. Other devices keep their sessions. |
 | Gateway **Off** | End all VPN sessions. Ordinary proxy forwarding keeps its own setting. Turning the gateway back on respects each device's enabled state. |
+
+### Set device speed limits
+
+1. Select **Speed limits** on the device row.
+2. Set **Download** for traffic to the device and **Upload** for traffic from it.
+   Enter whole numbers from 1 to 10,000 in decimal Mbps. Leave either field blank to remove that limit.
+3. Select **Save limits**. Check the values under the device name. To remove both limits, select **Clear both limits** and save.
+
+New and existing devices start without limits. Each direction has one shared allowance across the device's connections.
+Changes apply to active traffic without replacing the key, changing the addresses or reconnecting the tunnel.
+Settings survive a restart, disabling the device and replacing its key. A deleted device leaves no speed settings for a new one.
+If another session changes the settings, refresh the list and review the current values before saving again.
+
+Limits count inner IPv4 packets, including headers and DNS. They allow brief bursts and can drop packets when a device's queue fills.
+The [gateway counters](#read-wireguard-traffic) include tunnel overhead and count incoming packets before the upload limit.
+For example, 8 Mbps allows 1,000,000 inner bytes per second on average. Measure a sustained transfer on the device.
+Saving a change starts a new graph history. Other devices keep their connections and limits.
+
+### Reopen a saved profile
+
+1. Select **QR & .conf** for the original device. Choose its saved `outbound.conf` file (up to 16 KiB).
+2. Select **Show QR & .conf**. The browser checks the server key and matches the local private key to the current device.
+3. Scan the code or select **Download .conf**. Close the dialog when finished. Keep the file and QR code private.
+
+Only a status read reaches the server. The browser rebuilds the profile with the original device key and current addresses, endpoint, DNS and routes.
+It ignores custom directives in the input. Recovery does not enable a disabled device. Give each additional device its own profile.
+
+If verification fails, check the selected device, the file and browser support for X25519. A replaced key no longer matches.
+If the file is lost or compromised, choose **Replace key…** and confirm **Replace key** only when ready.
+The previous profile stops working immediately. Import the new profile on the device.
 
 ### Read WireGuard traffic
 

@@ -23,6 +23,8 @@ const LIMIT: u64 = 512 * 1024;
 struct Device {
     id: u64,
     enabled: bool,
+    #[serde(default)]
+    limits: gateway_api::Limits,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -43,8 +45,8 @@ impl Evidence {
             && self
                 .devices
                 .iter()
-                .map(|d| (d.id, d.enabled))
-                .eq(status.devices.iter().map(|d| (d.id, d.enabled)))
+                .map(|d| (d.id, d.enabled, d.limits))
+                .eq(status.devices.iter().map(|d| (d.id, d.enabled, d.limits)))
     }
 }
 

@@ -116,6 +116,11 @@ async fn change_and_dns_round_trip_without_leaking_lifetime() {
             devices: vec![Device {
                 id: 8,
                 name: String::from("phone"),
+                key_fingerprint: String::new(),
+                limits: gateway_api::Limits {
+                    download_mbps: 20,
+                    upload_mbps: 5,
+                },
                 ipv4: "10.0.0.2".parse().unwrap(),
                 ipv6: "fd00::2".parse().unwrap(),
                 enabled: true,

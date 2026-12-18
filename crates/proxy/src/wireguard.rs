@@ -37,6 +37,7 @@ pub(crate) fn parse(body: &[u8]) -> Option<Change> {
         Mutation::Gateway { .. } => true,
         Mutation::Add { name, public } => name_valid(name) && public_valid(public),
         Mutation::Rekey { id, public } => *id != 0 && public_valid(public),
+        Mutation::Limits { id, limits } => *id != 0 && limits.valid(),
         Mutation::Delete { id } | Mutation::Enable { id, .. } => *id != 0,
     };
     valid.then_some(change)
@@ -59,6 +60,9 @@ fn valid_status(status: &Status) -> bool {
     let mut previous = 0;
     for device in &status.devices {
         if device.id <= previous
+            || !device.limits.valid()
+            || device.key_fingerprint.len() != 44
+            || STANDARD.decode_slice(&device.key_fingerprint, &mut [0; 32]) != Ok(32)
             || device.id > status.revision
             || !name_valid(&device.name)
             || device.name.trim() != device.name
@@ -87,6 +91,9 @@ fn matches_change(change: &Change, status: &Status, id: Option<u64>) -> bool {
             id: target,
             enabled,
         } => id == Some(*target) && device.is_some_and(|d| d.enabled == *enabled),
+        Mutation::Limits { id: target, limits } => {
+            id == Some(*target) && device.is_some_and(|d| d.limits == *limits)
+        }
         Mutation::Rekey { id: target, .. } => id == Some(*target) && device.is_some(),
         Mutation::Delete { id: target } => id == Some(*target) && device.is_none(),
     }
@@ -320,6 +327,8 @@ mod tests {
             devices: vec![Device {
                 id: 1,
                 name: "phone".into(),
+                key_fingerprint: STANDARD.encode([22; 32]),
+                limits: gateway_api::Limits::default(),
                 ipv4: "10.83.0.2".parse().unwrap(),
                 ipv6: "fd0d:d0d:d0d::2".parse().unwrap(),
                 enabled: true,
@@ -410,6 +419,43 @@ mod tests {
                 assert_eq!(send(&change, Ack::Rejected(reason)).await, Err(reason));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn limits_acknowledge_only_the_requested_peer_rates() {
+        let limits = gateway_api::Limits {
+            download_mbps: 25,
+            upload_mbps: 0,
+        };
+        let request = Control::Change(Change {
+            revision: 1,
+            action: Mutation::Limits { id: 1, limits },
+        });
+        let mut reply = status();
+        let ack = |s: &Status| Ack::Changed {
+            status: s.clone(),
+            id: Some(1),
+        };
+        assert_eq!(
+            send(&request, ack(&reply)).await,
+            Err(Rejection::Unavailable)
+        );
+        reply.devices[0].limits = limits;
+        assert_eq!(
+            send(&request, ack(&reply)).await,
+            Ok((reply.clone(), Some(1)))
+        );
+        reply.devices[0].limits.upload_mbps = 10_001;
+        assert_eq!(
+            send(&GET, Ack::Status(reply.clone())).await,
+            Err(Rejection::Unavailable)
+        );
+        reply.devices[0].limits = limits;
+        reply.devices[0].key_fingerprint = "invalid".into();
+        assert_eq!(
+            send(&request, ack(&reply)).await,
+            Err(Rejection::Unavailable)
+        );
     }
 
     #[tokio::test]
