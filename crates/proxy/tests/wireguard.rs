@@ -22,6 +22,7 @@ const HOST: &str = "Host: 127.0.0.1:18890\r\n";
 const ORIGIN: &str = "Origin: http://127.0.0.1:18890\r\n";
 const CHECK: &str = r#"{"route_id":"7","revision":4}"#;
 const CHANGE: &str = r#"{"revision":0,"action":{"kind":"gateway","enabled":true}}"#;
+const LIMITS: &str = r#"{"revision":1,"action":{"kind":"limits","id":1,"limits":{"download_mbps":10000,"upload_mbps":0}}}"#;
 
 fn post(path: &str, auth: &str, body: &str) -> String {
     format!("POST /api/{path} HTTP/1.1\r\n{HOST}{ORIGIN}{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
@@ -226,6 +227,39 @@ async fn reject_ambiguous_requests_before_any_unavailable_socket_error() {
         good.replace("Content-Length: ", "Content-Length: 16385"),
     ] {
         raw(&f.panel, &invalid, 400).await;
+    }
+    assert!(f.owner.run(Action::Status).await.unwrap().enabled);
+}
+
+#[tokio::test]
+async fn device_limits_require_a_complete_authenticated_change() {
+    let f = Fixture::new(true).await;
+    let good = post("wireguard", &f.auth, LIMITS);
+    raw(&f.panel, &good, 503).await;
+    let unlimited = LIMITS.replace("10000", "0");
+    raw(&f.panel, &post("wireguard", &f.auth, &unlimited), 503).await;
+    for wrong in [
+        good.replace(ORIGIN, ""),
+        good.replace("X-CSRF-Token: ", "X-CSRF-Token: wrong-"),
+        good.replace(HOST, "Host: localhost:18890\r\n"),
+    ] {
+        raw(&f.panel, &wrong, 403).await;
+    }
+    for bad in [
+        LIMITS.replace(r#""id":1"#, r#""id":0"#),
+        LIMITS.replace("10000", "10001"),
+        LIMITS.replace("10000", "-1"),
+        LIMITS.replace("10000", "1.5"),
+        LIMITS.replace("10000", r#""10""#),
+        LIMITS.replace("10000", "null"),
+        LIMITS.replace(r#""upload_mbps":0"#, r#""upload_mbps":10001"#),
+        LIMITS.replace(r#","upload_mbps":0"#, ""),
+        LIMITS.replace(r#""download_mbps":10000,"#, ""),
+        LIMITS.replace("10000", r#"10,"extra":true"#),
+        LIMITS.replace("10000", r#"10,"download_mbps":20"#),
+        LIMITS.replace(r#"{"download_mbps":10000,"upload_mbps":0}"#, "[10,0]"),
+    ] {
+        raw(&f.panel, &post("wireguard", &f.auth, &bad), 400).await;
     }
     assert!(f.owner.run(Action::Status).await.unwrap().enabled);
 }

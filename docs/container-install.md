@@ -135,8 +135,9 @@ The catalog and credentials live in the Docker volume.
 1. Before an upgrade, save the active settings privately. Retain the active and previous images locally. Retain the new reviewed image and checkout too.
 2. Keep the private `installer-<host-sha256>` directory intact. It contains the verified executable and the `utility-image` receipt. The Linux boot unit uses the matching checksum file.
 3. For status, rollback, removal or a change without an explicit image, use the matching wrapper. It rechecks the cached executable and requires its recorded utility image locally.
-4. To undo the last settings change, run the rollback command above from the verified upgrade checkout. It uses the previous local image and mapping with the **current** catalog. The older application image need not contain an installer.
-5. Check status and the panel. Repeat the host, client and LAN probes applicable to the restored configuration. Resolve stale addresses or occupied ports before retrying.
+4. Before reverting to a gateway without speed limit support, including v0.2.0, [clear both limits](operations.md#set-device-speed-limits) on every device. Include disabled devices.
+5. To undo the last settings change, run the rollback command above from the verified upgrade checkout. It uses the previous local image and mapping with the **current** catalog. The older application image need not contain an installer.
+6. Check status and the panel. Repeat the host, client and LAN probes applicable to the restored configuration. Resolve stale addresses or occupied ports before retrying.
 
 An initial cache includes a utility receipt for recovery. After a successful explicit selection the wrapper atomically updates the receipt.
 If marker cleanup or receipt replacement fails after commit, the command returns an error and reports that settings were applied.

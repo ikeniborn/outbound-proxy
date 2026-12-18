@@ -36,8 +36,27 @@ pub enum Mutation {
     Gateway { enabled: bool },
     Add { name: String, public: String },
     Enable { id: u64, enabled: bool },
+    Limits { id: u64, limits: Limits },
     Rekey { id: u64, public: String },
     Delete { id: u64 },
+}
+
+/// Decimal megabits per second from the device's perspective. Zero removes a cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub download_mbps: u16,
+    pub upload_mbps: u16,
+}
+
+impl Limits {
+    pub fn valid(&self) -> bool {
+        self.download_mbps <= 10_000 && self.upload_mbps <= 10_000
+    }
+
+    pub fn unlimited(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +75,11 @@ pub struct Status {
 pub struct Device {
     pub id: u64,
     pub name: String,
+    // The installer also checks the previous release during an upgrade.
+    #[serde(default)]
+    pub key_fingerprint: String,
+    #[serde(default)]
+    pub limits: Limits,
     pub ipv4: Ipv4Addr,
     pub ipv6: Ipv6Addr,
     pub enabled: bool,

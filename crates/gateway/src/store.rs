@@ -249,6 +249,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_limits_write_closes_only_the_affected_peer_until_recovery() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use gateway_api::Limits;
+        use gotatun::x25519::{PublicKey, StaticSecret};
+
+        for stage in [Fault::BeforeRename, Fault::AfterRename] {
+            let (dir, mut store) = open();
+            let server = store.status().server_public;
+            let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            store.set_endpoint(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), port));
+            for revision in 0..2 {
+                store
+                    .change(
+                        revision,
+                        Mutation::Add {
+                            name: revision.to_string(),
+                            public: STANDARD
+                                .encode(PublicKey::from(&StaticSecret::random()).as_bytes()),
+                        },
+                    )
+                    .unwrap();
+            }
+            store
+                .change(2, Mutation::Gateway { enabled: true })
+                .unwrap();
+            let devices = store.status().devices;
+            drop(socket);
+            let (mut owner, _queue) = crate::Gateway::new(store, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap();
+            let peers = owner.peers();
+            let phone = peers.owner(devices[0].ipv4).unwrap();
+            let tablet = peers.owner(devices[1].ipv4).unwrap();
+            let limits = Limits {
+                download_mbps: 5,
+                upload_mbps: 1,
+            };
+            FAIL.set(Some(stage));
+            let result = owner.apply(3, Mutation::Limits { id: 1, limits }).await;
+            assert!(FAIL.get().is_none());
+            assert!(peers.active(&tablet));
+            let expected = if stage == Fault::AfterRename {
+                assert!(peers.active(&phone));
+                assert_eq!(result.unwrap().devices[0].limits, limits);
+                limits
+            } else {
+                assert_eq!(result, Err(Rejection::Unavailable));
+                assert_eq!(owner.status().await, Err(Rejection::Unavailable));
+                assert!(!peers.active(&phone));
+                Limits::default()
+            };
+            drop(owner);
+            let restarted = Store::open(dir.path(), &server).unwrap();
+            assert_eq!(restarted.status().devices[0].limits, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn live_removal_stays_closed_on_either_side_of_rename() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use gotatun::x25519::{PublicKey, StaticSecret};
