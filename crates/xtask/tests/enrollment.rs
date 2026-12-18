@@ -126,7 +126,7 @@ window.fetch = async (path, opts) => {
   requests.push(JSON.stringify([path, opts]));
   if (path === "/api/session") return Response.json({csrf:"session"});
   if (path === "/api/state") return panelState();
-  if (path === "/api/health") return Response.json({rows:[]});
+  if (path === "/api/health") return Response.json({rows:qa.health || []});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
   if (path === "/api/action" && opts.method === "POST") {
     const change = JSON.parse(opts.body);
@@ -1199,4 +1199,33 @@ fn downloaded_profile_matches_qr_and_wireguard_public_key() -> Result {
     )?;
     assert!(verify()? == original, "Reissued profile differs");
     Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn upstream_rates_use_the_existing_health_poll() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Show per-upstream rates, then reset after a counter decrease",
+        r#"
+        let now = 10000;
+        Object.defineProperty(performance, 'now', {value: () => now});
+        upstreams = [{name:'first',host:'local.test',port:443}];
+        qa.health = [{...upstreams[0],protocol:'VLESS',rx_bytes:0,tx_bytes:0}];
+        await refresh();
+        await refreshHealth();
+        now += 15000;
+        qa.health[0].rx_bytes = 15360;
+        qa.health[0].tx_bytes = 1500;
+        await refreshHealth();
+        if ($('#upstreams .wg-rx strong').textContent !== '1 KiB/s' ||
+            $('#upstreams .wg-tx strong').textContent !== '100 B/s' ||
+            document.querySelectorAll('#upstreams svg').length !== 2) return false;
+        now += 15000;
+        qa.health[0].rx_bytes = 0;
+        await refreshHealth();
+        return !$('#upstreams svg') && $('#upstreams .wg-rate').textContent === '—';
+    "#,
+    )
 }

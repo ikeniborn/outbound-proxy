@@ -280,7 +280,7 @@ impl Browser {
         )
     }
 
-    fn set_entry(&self, edit: bool, name: &str, uri: &str) -> Result {
+    fn set_entry(&self, edit: bool, name: &str, uri: &str, legacy: bool) -> Result {
         self.click(if edit {
             r#"[aria-label="Edit second"]"#
         } else {
@@ -288,12 +288,12 @@ impl Browser {
         })?;
         let clean=self.execute(r#"
             const name=document.querySelector('#name'),uri=document.querySelector('#uri');
-            if (!document.querySelector('#editor').open || uri.value || name.readOnly!==arguments[0]) return false;
-            if (name.readOnly && name.value!==arguments[1]) return false;
+            if (!document.querySelector('#editor').open || uri.value || name.readOnly!==(arguments[0] && arguments[3])) return false;
+            if (arguments[0] && name.value!==arguments[1]) return false;
             name.value=arguments[1];
             uri.value=arguments[2];
             document.querySelector('#editor-form').requestSubmit();
-            return !uri.value;"#,json!([edit,name,uri]))?;
+            return !uri.value;"#,json!([edit,name,uri,legacy]))?;
         require(clean == true, "Editor did not protect the saved credential")?;
         self.until("saved entry","!document.querySelector('#editor').open && document.querySelector('#notice').textContent===''")
     }
@@ -402,13 +402,27 @@ impl Browser {
             (false, "second", THIRD, 2),
             (true, "second", SECOND, 1),
         ] {
-            self.set_entry(edit, name, uri)?;
+            self.set_entry(edit, name, uri, version == "old")?;
             probes[n] += 1;
             wait(25, "changed credential measurement", || {
                 fixture.probes() == probes
             })?;
         }
         self.manual(fixture, probes)?;
+        if version == "new" {
+            let health = self.api("/api/health", None, true, 200)?;
+            require(
+                health["rows"].as_array().is_some_and(|rows| {
+                    rows.len() == 2
+                        && rows.iter().all(|row| {
+                            row["protocol"] == "HTTPS"
+                                && row["rx_bytes"].is_u64()
+                                && row["tx_bytes"].is_u64()
+                        })
+                }),
+                "Missing upstream traffic counters",
+            )?;
+        }
         self.measurement_updates()?;
         let disabled = self.api("/api/state", None, true, 200)?;
         require(
@@ -625,10 +639,12 @@ fn empty_cli(id: &str, image: &str) -> Result<Vec<Value>> {
         } else {
             json!(text)
         };
+        let stderr = std::str::from_utf8(&response.stderr)?;
+        // Compare historical usage errors apart from the added priority command.
         output.push(json!([
             code,
             stdout,
-            std::str::from_utf8(&response.stderr)?
+            stderr.replace("add,update,priority,use", "add,update,use")
         ]));
     }
     Ok(output)

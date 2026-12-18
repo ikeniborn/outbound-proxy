@@ -21,6 +21,8 @@ percent-encoding = "2"
 rpassword = "7"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 serde_json.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 subtle = "2.6.1"
@@ -31,7 +33,6 @@ zeroize = "1"
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
-tempfile.workspace = true
 tokio = { version = "1", features = ["test-util"] }
 
 [[bench]]

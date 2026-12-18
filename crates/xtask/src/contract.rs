@@ -182,7 +182,21 @@ struct HealthRow {
     host: String,
     port: NonZeroU16,
     checking: bool,
+    // The pinned baseline predates per-upstream traffic reporting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tx_bytes: Option<u64>,
     health: Option<Measurements>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum Protocol {
+    Https,
+    Vless,
 }
 
 #[derive(Deserialize, Serialize)]

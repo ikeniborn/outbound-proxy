@@ -35,7 +35,7 @@ const ORIGIN: &str = "Origin: http://127.0.0.1:18890\r\n";
 const MIME: &str = "Content-Type: application/json\r\n";
 const SECRET: &str = "test-private-value";
 const USAGE: &str = "usage: outbound-proxy [-h]
-                      {status,list,enable,disable,recover,tick,ui,add,update,use,remove,check,port,docker,failover}
+                      {status,list,enable,disable,recover,tick,ui,add,update,priority,use,remove,check,port,docker,failover}
                       ...";
 
 #[test]
@@ -668,7 +668,7 @@ async fn panel_and_cli_share_views_but_browser_checks_are_queued() {
         ),
         (
             r#"{"action":"add","name":"x","uri":"test-private-value"}"#,
-            "Invalid upstream HTTPS URI",
+            "Invalid HTTPS or VLESS URI",
         ),
     ] {
         assert_eq!(
@@ -703,7 +703,7 @@ async fn panel_and_cli_share_views_but_browser_checks_are_queued() {
     let health = server.get("/api/health", &auth, 200).await.json();
     assert_eq!(
         health,
-        json!({"rows":[{"name":"demo","host":"127.0.0.1","port":29999,"health":null,"checking":true}]})
+        json!({"rows":[{"name":"demo","host":"127.0.0.1","port":29999,"health":null,"checking":true,"protocol":"HTTPS","rx_bytes":0,"tx_bytes":0}]})
     );
     assert_eq!(server.get("/api/state", &auth, 200).await.json(), status);
     let changed = server.action(r#"{"action":"update","name":"demo","uri":"https://test:test-private-value@127.0.0.1:29998"}"#,&auth,200).await;
@@ -949,4 +949,34 @@ async fn concurrent_inventory_reads_get_full_exchange_deadlines_and_reuse_the_ch
         );
     }
     fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn edit_priority_and_vless_never_require_or_return_the_saved_uri() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    server
+        .action(
+            r#"{"action":"add","name":"a","uri":"https://test:private@localhost"}"#,
+            &auth,
+            200,
+        )
+        .await;
+    let view=server.action(r#"{"action":"add","name":"b","uri":"vless://12345678-1234-1234-1234-123456789abc@proxy.test:443?security=tls&sni=hidden.test"}"#,&auth,200).await;
+    assert!(!view.to_string().contains("12345678"));
+    assert!(!view.to_string().contains("hidden.test"));
+    let view = server
+        .action(
+            r#"{"action":"update","name":"b","new_name":"fast"}"#,
+            &auth,
+            200,
+        )
+        .await;
+    assert_eq!(view["upstreams"][1]["name"], "fast");
+    assert_eq!(server.call("priority fast 1", "").await.0, 0);
+    let view = server.get("/api/state", &auth, 200).await.json();
+    assert_eq!(view["upstreams"][0]["name"], "fast");
+    let health = server.get("/api/health", &auth, 200).await.json();
+    assert_eq!(health["rows"][0]["protocol"], "VLESS");
+    assert!(!health.to_string().contains("hidden.test"));
 }

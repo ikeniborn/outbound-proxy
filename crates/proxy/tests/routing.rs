@@ -270,6 +270,7 @@ async fn catalog_actions_are_serialized_redacted_and_notify_committed_entry_chan
     );
     owner
         .run(Action::Update {
+            new_name: None,
             name: "one".into(),
             uri: None,
         })
@@ -297,6 +298,7 @@ async fn catalog_actions_are_serialized_redacted_and_notify_committed_entry_chan
     let other = entry("one", &two);
     owner
         .run(Action::Update {
+            new_name: None,
             name: "one".into(),
             uri: Some(other.uri.clone()),
         })
@@ -447,6 +449,7 @@ async fn failed_candidate_or_prepare_and_schedule_edits_keep_tunnel_until_real_c
         let generation = lab.store().current().unwrap();
         let third = listener().await;
         let change = Action::Update {
+            new_name: None,
             name: "active".into(),
             uri: Some(entry("active", &third).uri.clone()),
         };
@@ -560,10 +563,20 @@ async fn automatic_failover_waits_for_interval_and_retries_before_ordered_select
     lab.boot(vec![
         entry("first", &first),
         entry("active", &active),
-        entry("second", &second),
         entry("last", &last),
+        entry("second", &second),
     ])
     .await;
+    lab.owner
+        .run(Action::Priority {
+            name: "second".into(),
+            position: 2,
+        })
+        .await
+        .unwrap();
+    let saved = lab.store().load().unwrap();
+    assert_eq!(saved.upstreams[1].name, "second");
+    assert_eq!(saved.selected.as_deref(), Some("active"));
     let owner = lab.owner.clone();
     let task = tokio::spawn(async move { owner.supervise().await });
     tokio::task::yield_now().await;
@@ -589,6 +602,9 @@ async fn automatic_failover_waits_for_interval_and_retries_before_ordered_select
     .await;
     quiet(&last).await;
     quiet(&active).await;
+    let healthy = lab.probe(Action::Tick, &second, 200).await.unwrap();
+    assert_eq!(healthy.selected.as_deref(), Some("second"));
+    quiet(&first).await;
     lab.owner.run(Action::Failover(false)).await.unwrap();
     advance(70).await;
     quiet(&second).await;
@@ -770,6 +786,7 @@ async fn verified_active_credential_edit_replaces_the_tunnel_only_after_success(
         let mut updates = lab.owner.entries();
         for status in [503, 200] {
             let change = Action::Update {
+                new_name: None,
                 name: "active".into(),
                 uri: Some(edited.clone()),
             };
@@ -838,4 +855,77 @@ async fn automatic_failover_skips_different_vpn_dns_even_if_that_candidate_comes
         Some("matching")
     );
     quiet(&other).await;
+}
+
+#[tokio::test]
+async fn rename_selected_preserves_private_settings_and_rejects_collisions() {
+    let lab = Lab::configured(false, true).await;
+    let active = listener().await;
+    let backup = listener().await;
+    let mut a = entry("active", &active);
+    a.dns.block_dot = true;
+    lab.boot(vec![a.clone(), entry("backup", &backup)]).await;
+    let rename = |name: &str| Action::Update {
+        name: "active".into(),
+        new_name: Some(name.into()),
+        uri: None,
+    };
+    assert_eq!(
+        lab.owner.run(rename("backup")).await.unwrap_err(),
+        Error::Duplicate
+    );
+    assert!(lab
+        .owner
+        .run(Action::Priority {
+            name: "backup".into(),
+            position: 0
+        })
+        .await
+        .is_err());
+    let view = lab.owner.run(rename("main")).await.unwrap();
+    assert_eq!(view.selected.as_deref(), Some("main"));
+    assert!(view.running && view.failover);
+    let state = lab.store().load().unwrap();
+    a.name = "main".into();
+    assert_eq!(state.upstreams[0], a);
+    quiet(&active).await;
+}
+
+#[tokio::test]
+async fn stream_counters_follow_the_endpoint_while_a_tunnel_is_open() {
+    let mut lab = Lab::new(false).await;
+    let network = Network::configured(&settings())
+        .unwrap()
+        .loopback_only(lab.port, 0)
+        .unwrap();
+    let transport = lab.ca.transport();
+    lab.owner = Owner::new(lab.dir.path().join("catalog"), network, transport.clone());
+    let monitor = proxy::health::Monitor::new(lab.owner.entries(), transport);
+    let active = listener().await;
+    let standby = listener().await;
+    lab.boot(vec![entry("active", &active), entry("standby", &standby)])
+        .await;
+    let (mut client, mut peer) = lab.tunnel(&active).await;
+    let initial = monitor.snapshot();
+    lab.owner
+        .run(Action::Priority {
+            name: "active".into(),
+            position: 2,
+        })
+        .await
+        .unwrap();
+    lab.owner
+        .run(Action::Update {
+            name: "active".into(),
+            new_name: Some("renamed".into()),
+            uri: None,
+        })
+        .await
+        .unwrap();
+    within(roundtrip(&mut client, &mut peer)).await;
+    let after = monitor.snapshot();
+    assert_eq!(after[0].rx_bytes, 0);
+    assert_eq!(after[0].tx_bytes, 0);
+    assert_eq!(after[1].rx_bytes, initial[0].rx_bytes + 1);
+    assert_eq!(after[1].tx_bytes, initial[0].tx_bytes + 1);
 }

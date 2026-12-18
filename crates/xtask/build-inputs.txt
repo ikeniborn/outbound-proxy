@@ -30,3 +30,5 @@ fc13da4c7783b8f4361d92ef1045931f298d1b0ac78ed1a85c2232615f49fc6f  debian/arm64/l
 c460a8294202ca3802b7c703b0bd70dd8bda1f2fc8785839595cf9d5e060d71b  debian/arm64/tar.deb  https://deb.debian.org/debian/pool/main/t/tar/tar_1.35+dfsg-3.1_arm64.deb
 442405a197deb2471fc881ef3ee66c399dab2a766280e9b935197f1d18d8d6e8  debian/arm64/tini.deb  https://deb.debian.org/debian/pool/main/t/tini/tini_0.19.0-3+b8_arm64.deb
 ce4c8688a1a3ea510186ba95aba74d4c49863094e47e1effc0b602839e840c04  debian/arm64/dash.deb  https://deb.debian.org/debian/pool/main/d/dash/dash_0.5.12-12_arm64.deb
+b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray/amd64/xray.zip  https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be  xray/arm64/xray.zip  https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip

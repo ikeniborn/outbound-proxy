@@ -118,6 +118,27 @@ impl Evidence {
 
 // Match the runtime's endpoint rules without shipping its Linux and TLS dependencies.
 fn endpoint(entry: &Entry) -> Result<(Upstream, [u8; 32])> {
+    if entry.uri.starts_with("vless://") {
+        let endpoint = gateway_api::Vless::parse(&entry.uri).ok_or(INVALID)?;
+        let mut hash = Sha256::new();
+        hash.update(b"vless\0");
+        hash.update(serde_json::to_vec(&(
+            &endpoint.id,
+            endpoint.sni,
+            endpoint.fingerprint,
+            endpoint.reality,
+            endpoint.vision,
+            endpoint.alpn,
+        ))?);
+        return Ok((
+            Upstream {
+                name: entry.name.clone(),
+                host: endpoint.host,
+                port: endpoint.port,
+            },
+            hash.finalize().into(),
+        ));
+    }
     let (scheme, authority) = entry.uri.split_once("://").ok_or(INVALID)?;
     if !scheme.eq_ignore_ascii_case("https")
         || !entry.uri.bytes().all(|b| b.is_ascii_graphic())

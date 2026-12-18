@@ -292,7 +292,9 @@ impl Route {
         state.enabled
             && self.docker == (state.docker && network.docker_supported())
             && state.upstreams.iter().any(|entry| {
-                Some(&entry.name) == state.selected.as_ref() && entry == self.entry.as_ref()
+                Some(&entry.name) == state.selected.as_ref()
+                    && entry.uri == self.entry.uri
+                    && entry.dns == self.entry.dns
             })
     }
 }
@@ -406,17 +408,14 @@ impl Routes {
         let running = self.running();
         let Some(vpn) = &mut self.vpn else { return };
         if let (Some(route), Some(state)) = (&mut self.live, committed) {
-            // HTTP sessions depend only on the endpoint. A DNS-only commit
+            // HTTP sessions depend only on the endpoint. A name or DNS commit
             // replaces the VPN snapshot without rebinding the HTTP listener.
             if let Some(selected) = state
                 .upstreams
                 .iter()
                 .find(|e| Some(&e.name) == state.selected.as_ref())
             {
-                if route.entry.name == selected.name
-                    && route.entry.uri == selected.uri
-                    && route.entry.dns != selected.dns
-                {
+                if route.entry.uri == selected.uri && route.entry.as_ref() != selected {
                     route.entry = Arc::new(selected.clone());
                 }
             }
