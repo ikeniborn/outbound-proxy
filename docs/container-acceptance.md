@@ -4,7 +4,7 @@
 
 Qualify a specific commit and OCI index. Keep the Git revision, index digest, both platform manifests and configurations, host details and redacted results together.
 The results below apply to the listed artifacts. Repeat qualification for each new release.
-The historical MiniPC results identify private builds made before publication. Use the private deployment record for site addresses and recovery paths.
+Earlier MiniPC results include private builds made before publication. Use the private deployment record for site addresses and recovery paths.
 
 | Platform or channel | Required evidence |
 |---|---|
@@ -13,6 +13,23 @@ The historical MiniPC results identify private builds made before publication. U
 | Windows and macOS | Rust policy tests and the matching wrapper on each host. Actual Desktop networking, firewall, reboot and peer checks remain separate and pending. |
 | MiniPC | Independent integration review, custom site rehearsal and [authorized site verification](legacy-minipc.md). A successful rehearsal alone leaves delivery pending. |
 | GitHub and GHCR | Live branch rules, workflow events, artifact retrieval, publication, pull and promotion require separate authorization and verification. |
+
+## Upstream management in v0.5.0
+
+The [v0.5.0 release](https://github.com/ikeniborn/outbound-proxy/releases/tag/v0.5.0) includes priority changes, rename without a new URI, VLESS over TCP and per-upstream traffic graphs. See the [architecture](architecture.md) for the routing and recovery rules.
+
+| Evidence | Result on 2026-12-18 |
+| --- | --- |
+| Revision | [Promotion PR #26](https://github.com/ikeniborn/outbound-proxy/pull/26) merged at `60ec1c6a5571d17c139265047a1144e8de2cfc96`. Both runtime layers matched the accepted build from [PR #25](https://github.com/ikeniborn/outbound-proxy/pull/25). |
+| [Release CI](https://github.com/ikeniborn/outbound-proxy/actions/runs/50316690046) | Linux passed 456 tests with 17 ignored. Windows passed 51 and macOS passed 49. ARM64 coverage was static. |
+| [Published image](https://github.com/ikeniborn/outbound-proxy/actions/runs/50321626662) | `ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0dc32486cd189e1ccd7d20e89606b03fd87`. Anonymous reads confirmed both manifests. This release left `stable` unchanged. |
+| Isolated upstream checks | Three Xray fixtures passed 60 HTTP and CONNECT requests each over TCP with TLS, REALITY and REALITY with Vision. The browser retained credentials on rename. With two preferred routes unavailable, the scheduler selected the third and kept it after recovery. |
+| Release rehearsal | Linux AMD64 guests passed smoke, gateway connection, recovery and site checks across reboots. The two-service upgrade and rollback to v0.4.0 preserved the original clients. |
+| Managed MiniPC | Both services ran the verified AMD64 image. Checks covered the original devices, DNS and HTTPS through a temporary peer, LAN and Docker clients, panel access restrictions and six graphs for three upstreams. |
+
+During the site check, the selected route changed while all other catalog fields remained intact. The original observer treated this as a failed integrity check and temporarily restricted access again. The operator verified the selected route and preserved it. The repeated checks passed at zero, five and ten minutes. See the [site verification procedure](legacy-minipc.md#upgrade-both-services).
+
+The isolated VLESS results do not establish compatibility with a specific provider. The [historical standalone migration](https://github.com/ikeniborn/outbound-proxy/issues/27) remains unverified.
 
 ## WireGuard internet check on 2026-12-17
 

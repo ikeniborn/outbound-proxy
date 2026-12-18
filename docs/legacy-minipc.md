@@ -62,7 +62,7 @@ A downgrade that needs a DNS reset requires operator approval. Preserve current 
 Keep the original `compose.yaml` and `.env` as the proxy-only rollback base.
 The root-owned `compose.override.yaml` (0600) pins the same local ID for both services and the proxy's `OP_IMAGE`.
 An explicit base file alone omits the override. Never use it to update the running pair.
-Use the [release record](container-acceptance.md#wireguard-release-on-2026-12-17) to identify the tested build. Get recovery paths and site addresses from the private deployment record.
+Use the [v0.5.0 release record](container-acceptance.md#upstream-management-in-v050) to identify the tested build. Get recovery paths and site addresses from the private deployment record.
 
 ```bash
 cd /opt/minipc-outbound-proxy
@@ -106,9 +106,12 @@ sudo -n -H /usr/bin/docker compose up -d --no-deps --pull never proxy gateway
 ```
 
 10. Check the local panel, current catalog, inventory and real client traffic. A new gateway must reject handshakes until enabled through the panel. Remove temporary devices and verify revocation.
+    Compare the selected route separately from the other catalog fields. With [automatic failover](operations.md#automatic-failover) enabled, the selection can change during observation. Verify that the selected entry belonged to the saved list and serves traffic. Confirm that link contents, order, DNS rules and original device records match the stopped snapshots. Investigate any unexplained difference before reopening access.
 11. Withdraw the temporary hold. Repeat the host, permitted LAN and Docker probes, management denials and both VPN checks. Remove only the verified maintenance drop-in and reload systemd. Verify normal boot policy before clearing pending state.
 
 ### Recover the site pair
+
+Before returning to an HTTPS-only image, follow the [catalog compatibility procedure](container-install.md#recover-or-roll-back-offline). The original device volume must retain current keys and revocations.
 
 Before a planned downgrade to v0.2.0, [clear both speed limits](operations.md#set-device-speed-limits) on every device, including disabled devices.
 The older gateway rejects records that contain limits. Verify the stopped volume with the target gateway before starting it.

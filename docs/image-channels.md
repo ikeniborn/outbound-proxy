@@ -70,9 +70,9 @@ The default user remains `10001:10001`. The default entry point remains `/usr/lo
 Only the optional Linux service selects `/usr/local/bin/gateway` and user `10003:10003`.
 
 Use the same reviewed checkout for packaging, verification, smoke tests and transfer.
-Keep all five files in `scripts/outbound_proxy/web/` and both distribution notices intact.
+Keep all five files in `scripts/outbound_proxy/web/` and all three distribution notices intact.
 The verifier compares the installed panel files with those sources and checks for the same bytes in the proxy executable.
-It compares the [QR encoder license](security/qr-encoder-license.txt) and [Rust dependency notices](security/rust-notices.txt)
+It compares the [Xray license](security/xray-license.txt), [QR encoder license](security/qr-encoder-license.txt) and [Rust dependency notices](security/rust-notices.txt)
 with the copies in `/opt/outbound-proxy/licenses/`.
 Review the [dependency and encoder provenance](security/rust-dependencies.md) when changing those inputs.
 Keep the corresponding GotaTun source location and dependency notices with binary distributions.
@@ -196,7 +196,8 @@ The ELF checks identify the target architecture. Use the reviewed source revisio
 1. Merge the reviewed `test` promotion into `master`. Wait for **Verify image** on the resulting commit.
 2. Publish a GitHub release for a protected `vX.Y.Z` tag at that merge commit. Choose its latest-release status.
 3. Open **Actions → Publish verified image → Run workflow**. Select `master` and enter the published tag.
-4. Check the publisher summary for the commit and exact install reference. Confirm that the public `stable` tag resolves to the verified OCI index digest without registry credentials.
+4. Check the publisher summary for the commit and exact install reference. Without registry credentials, confirm that the version tag resolves to the verified OCI index digest.
+5. If GitHub marks this release as latest, verify that `stable` resolves to the same digest. Otherwise, verify that `stable` retains its prior digest.
 
 Use the artifact during its 30-day retention period. If it has expired, rerun **Verify image** for the same `master` push and review the new attempt and digest. A revision or release tag already assigned to different content causes publication to fail. Keep the previous image, verified utility and matching checkout for [offline rollback](container-install.md#recover-or-roll-back-offline). Keep the referenced package version in GHCR while that rollback is needed.
 

@@ -1,0 +1,121 @@
+# Outbound Proxy architecture
+
+Applications keep one HTTP proxy address while the operator changes the route behind it. The Rust proxy owns the upstream catalog and chooses a single active entry. An optional Linux WireGuard gateway sends permitted device traffic through the same selection.
+
+This guide describes the Docker edition in [v0.5.0](container-acceptance.md#upstream-management-in-v050). For installation and the first request, start with the [user guide](../README.md#docker-quick-start).
+
+## Request paths
+
+```mermaid
+flowchart TD
+    host["Host application"] -->|"Loopback"| proxy
+    lan["Allowed LAN client"] -->|"LAN rule"| proxy
+    client["Container"] -->|"Client bridge"| proxy
+    device["Remote device"] -->|"WireGuard UDP"| wg["Linux gateway"]
+    wg -->|"TCP or DNS over Unix socket"| proxy
+    proxy["Rust proxy"] --> route{"Upstream type?"}
+    route -->|"VLESS"| helper["Private Xray process"]
+    route -->|"HTTPS"| https["HTTPS proxy"]
+    helper -->|"TCP with TLS or REALITY"| vless["VLESS server"]
+    https --> destination["Destination or DNS resolver"]
+    vless --> destination
+```
+
+The forwarding listener checks the source address before accepting a request. Each admitted session handles one HTTP transaction or one CONNECT tunnel. The [relay](../crates/proxy/src/forward.rs) validates HTTP framing. The [transport](../crates/proxy/src/transport.rs) opens the selected path.
+
+- **HTTPS proxy.** The service verifies the provider certificate and hostname before sending proxy credentials. HTTP requests use absolute URLs. CONNECT creates a tunnel for the client's encrypted traffic.
+- **VLESS.** The service starts [Xray](../crates/proxy/src/upstream.rs) on demand. It passes settings on standard input and speaks HTTP proxy protocol over a private Unix socket. Xray connects to the VLESS server over TCP with TLS or REALITY. Vision is optional with REALITY.
+
+Xray runs inside the proxy container. The Unix socket keeps its HTTP listener private and avoids publishing another port. Overlapping connections for one VLESS link share the helper. The process exits when the last stream closes. A new connection can incur startup time. The image includes the [pinned executable and license](image-channels.md#vless-runtime).
+
+If setup fails, the request fails. The relay never opens a direct connection to the destination or replays an interrupted request. A route change applies to new requests and can close existing streams.
+
+## Listeners and management
+
+The [base Compose file](../compose.yaml) starts the proxy with a read-only root filesystem and a writable catalog volume. The installer adds the requested networks and services. These addresses apply to the standalone defaults.
+
+| Caller | Path | Access boundary |
+| --- | --- | --- |
+| Host application | `127.0.0.1:18888` → `172.29.240.2:18888` | The host port can change. The container port stays fixed. |
+| Host browser | `127.0.0.1:18890` → `172.29.240.2:18890` | The panel can change routes. Keep it on loopback. |
+| Container CLI | `/tmp/outbound-proxy/control.sock` | Private socket inside the proxy container. |
+| LAN client | Host LAN address and configured forwarding port | Optional host policy restricts the source subnet. |
+| Docker client | `172.29.241.2:18888` on `outbound-proxy-clients` | Requires the deployment option, attachment to the internal bridge and enabled Docker forwarding. |
+| WireGuard client | Configured host IPv4 address, UDP 51821 by default | Optional gateway on native Linux Engine. Only its UDP endpoint needs router forwarding. |
+
+The browser opens a local session with an HTTP-only cookie and a CSRF token. The [panel](../crates/proxy/src/panel.rs), [CLI](../crates/proxy/src/control.rs) and automatic checks share an [operation owner](../crates/proxy/src/operations.rs). This gives all three paths the same validation and commit rules. Public views omit provider credentials.
+
+The base proxy runs as UID 10001 without a Docker socket. Optional [inventory](container-install.md#docker-clients-and-inventory) starts a separate helper as UID 10002. The bootstrap process drops privileges before starting the panel. The helper inspects the configured network. Access to the Docker socket is privileged even with a read-only mount.
+
+The [managed MiniPC](legacy-minipc.md) has its own Compose override, external volumes, ingress policy and client bridge. Use its deployment record for the actual endpoints.
+
+## Selection and failover
+
+The [catalog](../crates/proxy/src/catalog.rs) stores entries in priority order and records the selected name separately. An entry's position is its priority, so two entries cannot tie. Reordering the list changes the next search while the current listener keeps serving traffic.
+
+A rename updates the selected name when necessary. Leaving the URI blank preserves the credentials and per-entry DNS settings. Replacing the active URI during forwarding requires a successful probe.
+
+```mermaid
+flowchart TD
+    probe["Probe the active listener"] --> failed{"Probe result?"}
+    failed -->|"First failure"| retry["Wait three seconds"]
+    retry --> probe
+    failed -->|"Probe passed"| keep["Keep current selection"]
+    failed -->|"Second failure"| scan["Try eligible entries in priority order"]
+    scan -->|"None passed"| keep
+    scan -->|"First success"| fresh{"Catalog unchanged?"}
+    fresh -->|No| discard["Discard stale result"]
+    fresh -->|Yes| commit["Activate the verified route"]
+```
+
+The [scheduler](../crates/proxy/src/failover.rs) is opt-in. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
+
+The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. A manual selection can switch DNS policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
+
+## Measurements and traffic
+
+| Signal | Producer | Effect |
+| --- | --- | --- |
+| [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. HTTPS measures CONNECT through verified TLS. VLESS requires an end-to-end HTTPS probe. | Updates the panel. It cannot change the route. |
+| Route validation | Selection, activation and the failover scheduler check CONNECT and an HTTPS response from `example.com`. | Can reject a candidate or commit a verified replacement. |
+| [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
+| [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |
+
+A rename keeps the same link counters. Restarting the process, removing an entry or replacing its link resets the corresponding totals. A hidden panel or a gap in readings can reset the graph while the service continues counting.
+
+## Optional WireGuard gateway
+
+The [gateway](../crates/gateway/src/) uses the same immutable image as the proxy with a separate entry point and UID 10003. It processes WireGuard in userspace on a dedicated transport bridge. It has no host tunnel interface, provider catalog or Docker socket. Two [Unix sockets](../crates/gateway-api/src/ipc.rs) separate control from traffic. Each endpoint verifies its peer's identity.
+
+| Socket | Listener | Client and purpose |
+| --- | --- | --- |
+| `/run/op-control/gateway.sock` | Gateway | The proxy reads status and manages peers for the local panel. |
+| `/run/op-data/proxy.sock` | Proxy | The gateway requests permitted TCP connections and DNS resolution. |
+
+The gateway accepts permitted public IPv4 TCP traffic and DNS over TCP or UDP at `10.83.0.1:53`. It blocks IPv6, ICMP and other UDP, including QUIC. The destination policy excludes peers, host and local networks. The proxy uses the selected route for [encrypted DNS](operations.md#configure-vpn-dns). Ordinary HTTP proxy applications retain their own DNS behavior.
+
+The browser generates each device key pair locally. The gateway stores the device public key and its own private server state. Keep the downloaded profile private. The server cannot recreate a lost device private key.
+
+## State and recovery
+
+| Owner | Persistent state | Recovery rule |
+| --- | --- | --- |
+| Proxy | `/var/lib/outbound-proxy` contains private catalog generations, provider links, selection and preferences. | The `current` pointer identifies the committed generation. |
+| Gateway | `/var/lib/outbound-gateway` holds the server key, device records and limits. | Preserve current keys and revocations during image rollback. |
+| Host installer | A private host directory holds deployment settings and an interrupted installation journal. | Use the matching wrapper and verified local images to recover the deployment. |
+
+The proxy can run a slow network probe outside the catalog lock. Before activation, the owner checks the original generation again. A stale probe cannot overwrite a newer edit.
+
+For changes that affect the runtime, [activation](../crates/proxy/src/activation.rs) stages the candidate and records a pending operation. It prepares the runtime, commits the pointer and reconciles the running service with the committed generation. Recovery reads the pointer before clearing the pending record. An error after a pointer replacement can therefore require recovery even if the new settings are already visible.
+
+Use [catalog recovery](operations.md#recover-the-service) for a pending proxy operation. Use [installer recovery](container-install.md#recover-or-roll-back-offline) for a host deployment. An image rollback retains the current volumes. Check VLESS and DNS compatibility before a downgrade. Never restore an older device list to undo an image change.
+
+## Source map
+
+| Area | Implementation |
+| --- | --- |
+| HTTP forwarding and route lifecycle | [proxy](../crates/proxy/src/), [runtime](../crates/proxy/src/runtime.rs), [store](../crates/proxy/src/store.rs) |
+| Panel and traffic sampling | [browser assets](../scripts/outbound_proxy/web/), [health worker](../crates/proxy/src/health.rs) |
+| VPN traffic and policy | [gateway](../crates/gateway/src/), [shared protocol and validation](../crates/gateway-api/src/), [proxy VPN handler](../crates/proxy/src/vpn.rs) |
+| Host deployment and inventory | [installer](../crates/installer/src/), [inventory helper](../crates/inventory/src/) |
+| Image assembly and verification | [xtask](../crates/xtask/src/), [image channels](image-channels.md), [acceptance procedures](container-acceptance.md) |
