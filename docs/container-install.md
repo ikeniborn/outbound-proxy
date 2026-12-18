@@ -113,6 +113,12 @@ A verified automatic failover can change the selection.
 
 Keep the same operator, Docker endpoint and private state directory for every action.
 
+**Before a downgrade to v0.3.0 or earlier**, check every upstream under [Configure DNS](operations.md#configure-vpn-dns).
+Older readers reject nondefault DNS settings in the proxy catalog. Keep a verified private backup with the current tools.
+If the operator accepts the loss of DNS rules, stop VPN traffic, select **Default** and clear the port 853 block on every entry.
+Verify the committed catalog with the intended older reader before switching images. Keep VPN traffic stopped until the intended DNS policy is safe.
+If you cannot clear or verify the settings, keep the compatible version. Never replace current device state with an old snapshot.
+
 Reserve exclusive access to settings before changing the deployment or recovering an interrupted change.
 Pause panel edits, CLI writes and automation until the action finishes and you check status.
 If recovery is pending, keep this restriction through recovery.

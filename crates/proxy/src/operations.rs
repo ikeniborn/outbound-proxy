@@ -49,6 +49,20 @@ pub struct Deployment {
     pub endpoints: Vec<String>,
 }
 
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DnsEdit {
+    pub generation: String,
+    pub upstream: String,
+    pub rules: gateway_api::DnsRules,
+}
+
+impl std::fmt::Debug for DnsEdit {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        out.write_str("DnsEdit { .. }")
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct View {
     pub selected: Option<String>,
@@ -61,6 +75,8 @@ pub struct View {
     pub running: bool,
     #[serde(skip)]
     pub(crate) vpn: Option<CheckRoute>,
+    #[serde(skip)]
+    pub(crate) dns: Vec<DnsEdit>,
     pub boot_enabled: bool,
     pub docker_supported: bool,
     pub recovery_pending: bool,
@@ -94,6 +110,20 @@ impl View {
             upstreams,
             running: routes.running(),
             vpn: routes.check_route(),
+            dns: if routes.network.vpn_installed() && store.pending()?.is_none() {
+                let generation = store.current()?;
+                state
+                    .upstreams
+                    .iter()
+                    .map(|e| DnsEdit {
+                        generation: generation.clone(),
+                        upstream: e.name.clone(),
+                        rules: e.dns.clone(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             boot_enabled: state.enabled,
             docker_supported: network.docker_supported(),
             recovery_pending: store.pending()?.is_some(),
@@ -221,7 +251,13 @@ impl Owner {
             }
             inner.set_schedule(Schedule::from_state(&state, routes.running()));
             inner.entries.send_if_modified(|entries| {
-                if entries.iter().map(Arc::as_ref).eq(&state.upstreams) {
+                // A VPN DNS edit does not change the measured proxy or trigger a probe.
+                if entries.len() == state.upstreams.len()
+                    && entries
+                        .iter()
+                        .zip(&state.upstreams)
+                        .all(|(a, b)| a.name == b.name && a.uri == b.uri)
+                {
                     return false;
                 }
                 // A watch receiver may skip intermediate edits. Preserve identity
@@ -234,7 +270,7 @@ impl Owner {
                     .upstreams
                     .iter()
                     .map(|item| match old.get(item.name.as_str()) {
-                        Some(previous) if previous.as_ref() == item => Arc::clone(previous),
+                        Some(previous) if previous.uri == item.uri => Arc::clone(previous),
                         _ => Arc::new(item.clone()),
                     })
                     .collect();
@@ -253,6 +289,37 @@ impl Owner {
         let source = source.to_owned();
         self.locked(move |store, _| {
             current(store, &source)?;
+            Ok(None)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn configure_dns(
+        &self,
+        edit: DnsEdit,
+        expiry: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        self.locked(move |store, routes| {
+            current(store, &edit.generation)?;
+            let mut state = store.read(&edit.generation)?;
+            if tokio::time::Instant::now() >= expiry {
+                return Err(Error::InvalidGeneration);
+            }
+            let policy = routes.network.vpn.as_ref().ok_or(Error::Network)?;
+            if !edit.rules.is_default() && !crate::doh::allowed(&edit.rules, policy) {
+                return Err(Error::InvalidSettings);
+            }
+            let item = index(&state, &edit.upstream).map_err(|_| Error::InvalidGeneration)?;
+            if state.upstreams[item].dns != edit.rules {
+                state.upstreams[item].dns = edit.rules;
+                // Retire DNS channels and any established external DoT flows.
+                // locked() restores admission from the actual commit point even on error.
+                if Some(&edit.upstream) == state.selected.as_ref() {
+                    routes.refresh_vpn(None);
+                }
+                activation::publish(store, routes, &edit.generation, &state, None)?;
+            }
             Ok(None)
         })
         .await
@@ -369,7 +436,11 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
                 return Ok(None);
             };
             verify = state.enabled && state.selected.as_ref() == Some(&name);
-            state.upstreams[item] = Entry { name, uri };
+            state.upstreams[item] = Entry {
+                name,
+                uri,
+                dns: state.upstreams[item].dns.clone(),
+            };
         }
         Action::Remove(name) => {
             let item = index(&state, &name)?;
@@ -486,6 +557,7 @@ mod tests {
                 enabled: true,
                 selected: Some("selected".into()),
                 upstreams: vec![Entry {
+                    dns: Default::default(),
                     name: "selected".into(),
                     uri: format!("https://test:synthetic@{}", upstream.local_addr().unwrap()),
                 }],
@@ -560,8 +632,10 @@ mod tests {
             // Keep the host's fixed IPC paths untouched. Supply the verified local peer below.
             let inner = Arc::get_mut(&mut fixture.owner.0).unwrap();
             inner.vpn_installed = true;
-            inner.routes.get_mut().unwrap().as_mut().unwrap().vpn =
-                Some(crate::vpn::VpnRoutes::default());
+            let routes = inner.routes.get_mut().unwrap().as_mut().unwrap();
+            routes.network.vpn =
+                gateway_api::Policy::deployment("192.0.2.1:51821".parse().unwrap(), "192.0.2.1/32");
+            routes.vpn = Some(crate::vpn::VpnRoutes::default());
             fixture.owner.run(Action::Boot).await.unwrap();
             fixture
         }
@@ -611,6 +685,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dns_edits_reconnect_only_the_active_vpn_and_do_not_trigger_health_probes() {
+        within(async {
+            let f = Fixture::with_vpn().await;
+            let (mut client, mut peer) = f.tunnel().await;
+            let (mut vpn, mut remote) = f.vpn_tunnel(&f.upstream).await;
+            let mut view = f
+                .owner
+                .run(Action::Add(Entry {
+                    name: "reserve".into(),
+                    uri: "https://test:synthetic@proxy.invalid".into(),
+                    dns: Default::default(),
+                }))
+                .await
+                .unwrap();
+            let measurements = f.owner.entries();
+            let mut reserve = view.dns.pop().unwrap();
+            reserve.rules.block_dot = true;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            f.owner.configure_dns(reserve, deadline).await.unwrap();
+            vpn.write_u8(11).await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), 11);
+            let mut view = f.owner.run(Action::Status).await.unwrap();
+            assert!(view.dns[1].rules.block_dot);
+            let mut current = view.dns.remove(0);
+            current.rules.block_dot = true;
+            f.owner.configure_dns(current, deadline).await.unwrap();
+            assert_eq!(vpn.read(&mut [0]).await.unwrap(), 0);
+            assert!(!measurements.has_changed().unwrap());
+            client.write_u8(12).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 12);
+            let (_new, _peer) = f.vpn_tunnel(&f.upstream).await;
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn vpn_pending_journal_drains_and_rejects_until_recovery() {
         within(async {
             let fixture = Fixture::with_vpn().await;
@@ -644,6 +755,7 @@ mod tests {
         fixture
             .owner
             .run(Action::Add(Entry {
+                dns: Default::default(),
                 name: "standby".into(),
                 uri: format!("https://test:secret@{}", alternate.local_addr().unwrap()),
             }))
@@ -932,6 +1044,7 @@ mod tests {
         fixture
             .owner
             .run(Action::Add(Entry {
+                dns: Default::default(),
                 name: "standby".into(),
                 uri: format!("https://test:secret@{}", alternate.local_addr().unwrap()),
             }))

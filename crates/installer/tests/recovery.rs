@@ -2375,3 +2375,17 @@ fn stopped_gateway_can_be_reconfigured_withdrawn_and_removed_without_a_live_cont
         assert_eq!(f.record().active.is_some(), operation[0] != "remove");
     }
 }
+
+#[test]
+fn private_dns_rules_survive_backup_and_invalid_rules_preserve_the_last_snapshot() {
+    let f = Fixture::new();
+    f.live.borrow_mut()["upstreams"][0]["dns"] = json!({
+        "mode":"split", "domains":["example.org"], "block_dot":true,
+        "provider":{"protocol":"dot", "addresses":["8.8.8.8"], "tls_name":"resolver.example.org"}
+    });
+    f.backup().unwrap();
+    let good = fs::read(f.file()).unwrap();
+    f.live.borrow_mut()["upstreams"][0]["dns"]["domains"] = json!([]);
+    assert!(f.backup().is_err());
+    assert_eq!(fs::read(f.file()).unwrap(), good);
+}

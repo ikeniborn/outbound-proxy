@@ -36,7 +36,16 @@ pub(crate) async fn select(
     if state.upstreams.len() == 1 {
         return Err(Error::NoAlternate);
     }
+    let selected = state
+        .upstreams
+        .iter()
+        .find(|e| Some(&e.name) == state.selected.as_ref())
+        .ok_or(Error::MissingSelection)?;
     for entry in &state.upstreams {
+        // An automatic switch must not silently change who receives protected names.
+        if owner.vpn_installed() && entry.dns != selected.dns {
+            continue;
+        }
         if Some(&entry.name) != state.selected.as_ref() {
             owner.ensure_current(source).await?;
             if transport.probe(entry).await.is_ok() {

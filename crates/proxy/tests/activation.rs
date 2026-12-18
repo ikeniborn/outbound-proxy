@@ -20,6 +20,7 @@ fn route(name: &str) -> State {
         upstreams: ["one", "two"]
             .into_iter()
             .map(|name| Entry {
+                dns: Default::default(),
                 name: name.into(),
                 uri: format!("https://user:synthetic@{name}.example"),
             })

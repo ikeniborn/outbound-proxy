@@ -87,6 +87,8 @@ impl Catalog<Upstream> {
 struct Entry {
     name: String,
     uri: String,
+    #[serde(default, skip_serializing_if = "gateway_api::DnsRules::is_default")]
+    dns: gateway_api::DnsRules,
 }
 impl Drop for Entry {
     fn drop(&mut self) {
@@ -169,6 +171,14 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
         let (upstream, hash) = endpoint(&entry)?;
         if !endpoints.insert((upstream.host.clone(), upstream.port, hash)) {
             return Err(INVALID);
+        }
+        if !entry.dns.valid() {
+            return Err(INVALID);
+        }
+        if !entry.dns.is_default() {
+            // Include private DNS policy in restore evidence, never in the CLI projection.
+            credentials.update(serde_json::to_vec(&entry.dns)?);
+            credentials.update([0]);
         }
         credentials.update(entry.uri.as_bytes());
         credentials.update([0]);

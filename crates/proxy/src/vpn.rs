@@ -173,8 +173,10 @@ impl Gateway {
                     Resolver::new(self.transport.clone(), route.entry.clone(), &self.policy)
                         .map_err(io::Error::other)?;
                 let query = async {
-                    route.dns.checkout(&mut resolver).await;
-                    let wire = resolver.query(&wire).await.map_err(io::Error::other)?;
+                    let wire = resolver
+                        .query_with_pool(&wire, Some(&route.dns))
+                        .await
+                        .map_err(io::Error::other)?;
                     write_frame(&mut stream, &Ack::Dns { wire }).await
                 };
                 tokio::select! {
@@ -186,6 +188,9 @@ impl Gateway {
                 let _ = ready.send(Established::IdleDns);
                 route.dns.park(resolver).await;
                 return Ok(());
+            }
+            Data::Tcp { dst, .. } if dst.port() == 853 && route.entry.dns.block_dot => {
+                return Err(io::ErrorKind::PermissionDenied.into());
             }
             Data::Tcp { dst, .. } => dst,
         };
@@ -784,6 +789,24 @@ pub(crate) mod tests {
         }
         routes.pause();
         routes.drain().await;
+        f.no_extra_connections().await;
+    }
+
+    #[tokio::test]
+    async fn block_external_dot_before_opening_a_tunnel() {
+        let mut f = Fixture::new().await;
+        Arc::make_mut(&mut f.entry).dns.block_dot = true;
+        let gate = gateway(f.ca.transport());
+        let (_client, stream) = UnixStream::pair().unwrap();
+        let route = Arc::new(Route {
+            entry: f.entry.clone(),
+            dns: Pool::default(),
+        });
+        let (ready, _rx) = oneshot::channel();
+        let error = within(gate.forward(route, stream, tcp("8.8.8.8:853"), ready))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         f.no_extra_connections().await;
     }
 }

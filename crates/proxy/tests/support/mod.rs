@@ -103,6 +103,7 @@ impl Fixture {
         Self {
             ca: Ca::new(),
             entry: Arc::new(Entry {
+                dns: Default::default(),
                 name: "test".into(),
                 uri: format!("https://fixture:fixture%2Dpass@localhost:{port}"),
             }),
