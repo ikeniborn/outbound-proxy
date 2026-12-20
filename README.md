@@ -4,7 +4,7 @@ Give your browser, CLI tools and other applications one HTTP proxy address. Save
 
 | On the Docker host | Default address | Purpose |
 | --- | --- | --- |
-| Application proxy | `http://127.0.0.1:18888` | Send HTTP and HTTPS requests through the selected upstream. |
+| Application proxy | `http://127.0.0.1:18888` | Route HTTP and HTTPS requests using the selected upstream or shared domain rules. |
 | [Management panel](http://127.0.0.1:18890/) | `http://127.0.0.1:18890/` | Manage links, check availability and see live traffic. |
 
 Both addresses stay local by default. Anyone who can reach the panel locally can change routes. Keep it private.
@@ -103,7 +103,7 @@ WireGuard carries permitted public IPv4 TCP and protected DNS. IPv6, ICMP and ot
 
 ## How a request reaches its destination
 
-By default, every request uses the selected provider. With [routing profiles](docs/operations.md#configure-routing-profiles), you can choose DIRECT for some destinations. The service then connects from its own network. WireGuard devices still use the tunnel to reach the service.
+By default, every request uses the selected provider. Enable [routing profiles](docs/operations.md#configure-routing-profiles) to send matching domains through specific groups of upstreams. All other destinations use DIRECT from the service. VPN, published endpoints and Docker clients share these rules. WireGuard devices still use the tunnel to reach the service.
 
 A failed PROXY request never retries directly. A later request can use a new provider after failover.
 

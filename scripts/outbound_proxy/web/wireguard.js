@@ -695,5 +695,5 @@ window.wireguard = (() => {
     suspended = false;
     if (event.persisted) refresh();
   });
-  return {refresh, reset, devices: () => status?.devices};
+  return {refresh, reset};
 })();

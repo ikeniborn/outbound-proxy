@@ -5,7 +5,6 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 #[serde(deny_unknown_fields)]
 pub struct Instance {
     pub id: u64,
-    pub key_fingerprint: [u8; 32],
     pub nonce: [u8; 16],
 }
 

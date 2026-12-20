@@ -1,111 +1,88 @@
-//! Private, optional outgoing routes shared by the catalog and backup verifier.
-use crate::Instance;
-use base64::{engine::general_purpose::STANDARD, Engine};
+//! Private outgoing routes shared by the catalog and backup verifier.
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Exit {
-    Proxy,
-    Direct,
-}
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub name: String,
-    pub default: Exit,
     pub domains: Vec<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Assignment {
-    pub id: u64,
-    pub key_fingerprint: String,
-    pub profile: String,
+    pub upstreams: Vec<String>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Routing {
+    pub enabled: bool,
     pub profiles: Vec<Profile>,
-    pub published: Option<String>,
-    pub docker: Option<String>,
-    pub devices: Vec<Assignment>,
+}
+
+fn suffix(domain: &str) -> &str {
+    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+    domain.strip_suffix('.').unwrap_or(domain)
 }
 
 impl Routing {
     pub fn is_empty(&self) -> bool {
-        self == &Self::default()
+        !self.enabled && self.profiles.is_empty()
     }
 
-    pub fn profile(&self, name: Option<&str>) -> Option<&Profile> {
-        let name = name?;
-        self.profiles.iter().find(|p| p.name == name)
-    }
-
-    pub fn device(&self, peer: Instance) -> Option<&Profile> {
-        let binding = self.devices.iter().find(|d| d.id == peer.id)?;
-        if STANDARD.encode(peer.key_fingerprint) != binding.key_fingerprint {
+    pub fn matching(&self, host: &str) -> Option<&Profile> {
+        if !self.enabled {
             return None;
         }
-        self.profile(Some(&binding.profile))
-    }
-
-    pub fn valid(&self) -> bool {
-        let mut names = HashSet::new();
-        let mut ids = HashSet::new();
-        self.profiles.len() <= 32
-            && self.devices.len() <= 253
-            && self
-                .profiles
-                .iter()
-                .all(|p| p.valid() && names.insert(&p.name))
-            && self
-                .published
-                .iter()
-                .chain(&self.docker)
-                .all(|n| names.contains(n))
-            && self.devices.iter().all(|d| {
-                d.id != 0
-                    && ids.insert(d.id)
-                    && names.contains(&d.profile)
-                    && d.key_fingerprint.len() == 44
-                    && STANDARD.decode_slice(&d.key_fingerprint, &mut [0; 32]) == Ok(32)
-            })
-    }
-}
-
-impl Profile {
-    fn valid(&self) -> bool {
-        let mut seen = HashSet::new();
-        !self.name.is_empty()
-            && self.name.len() <= 64
-            && self.name.trim() == self.name
-            && !self.name.chars().any(char::is_control)
-            && self.domains.len() <= 128
-            && self.domains.iter().map(String::len).sum::<usize>() <= 8192
-            && self
-                .domains
-                .iter()
-                .all(|s| crate::dns::domain_suffix(s) && seen.insert(s))
-    }
-
-    /// A listed suffix selects the other exit. An IP or absent name uses the default.
-    pub fn direct(&self, host: Option<&str>) -> bool {
-        let listed = host.is_some_and(|host| {
-            let host = host.strip_suffix('.').unwrap_or(host);
-            self.domains.iter().any(|domain| {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        self.profiles.iter().find(|profile| {
+            profile.domains.iter().any(|domain| {
                 let mut labels = host.rsplit('.');
-                domain.rsplit('.').all(|part| {
+                suffix(domain).rsplit('.').all(|part| {
                     labels
                         .next()
                         .is_some_and(|label| label.eq_ignore_ascii_case(part))
                 })
             })
-        });
-        (self.default == Exit::Direct) != listed
+        })
+    }
+
+    pub fn valid<'a>(&self, upstreams: impl IntoIterator<Item = &'a str>) -> bool {
+        if self.profiles.len() > 32 {
+            return false;
+        }
+        let mut available: HashSet<_> = upstreams.into_iter().collect();
+        let mut names = HashSet::new();
+        let mut domains = HashSet::new();
+        for p in &self.profiles {
+            if p.name.is_empty()
+                || p.name.len() > 64
+                || p.name.trim() != p.name
+                || p.name.chars().any(char::is_control)
+                || !names.insert(&p.name)
+                || p.domains.len() > 128
+                || p.domains.iter().map(String::len).sum::<usize>() > 8192
+                || !p
+                    .upstreams
+                    .iter()
+                    .all(|name| available.remove(name.as_str()))
+            {
+                return false;
+            }
+            for rule in &p.domains {
+                let domain = suffix(rule).to_ascii_lowercase();
+                if !crate::dns::domain_suffix(&domain) || !domains.insert(domain) {
+                    return false;
+                }
+            }
+        }
+        // Collect first so nested rules conflict regardless of insertion order.
+        for domain in &domains {
+            let mut name = domain.as_str();
+            while let Some((_, parent)) = name.split_once('.') {
+                if domains.contains(parent) {
+                    return false;
+                }
+                name = parent;
+            }
+        }
+        !self.enabled || available.is_empty()
     }
 }

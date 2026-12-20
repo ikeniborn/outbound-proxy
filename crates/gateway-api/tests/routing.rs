@@ -1,82 +1,75 @@
-use gateway_api::{Instance, Routing};
+use gateway_api::Routing;
 use serde_json::json;
 
 fn profiles() -> Routing {
     serde_json::from_value(json!({
+        "enabled":true,
         "profiles":[
-            {"name":"home","default":"proxy","domains":["example.org","ru"]},
-            {"name":"travel","default":"direct","domains":["example.org"]}
-        ],
-        "published":"home","docker":null,
-        "devices":[{"id":7,"key_fingerprint":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","profile":"travel"}]
-    })).unwrap()
+            {"name":"home","upstreams":["first","second"],"domains":["*.ru"]},
+            {"name":"travel","upstreams":["third"],"domains":["Example.ORG."]}
+        ]
+    }))
+    .unwrap()
+}
+
+fn valid(rules: &Routing) -> bool {
+    rules.valid(["first", "second", "third"])
 }
 
 #[test]
-fn suffixes_match_labels_and_unknown_names_follow_the_profile_default() {
-    let rules = profiles();
-    assert!(rules.valid());
-    let local = rules.profile(rules.published.as_deref()).unwrap();
-    assert!(local.direct(Some("www.example.ru")));
-    assert!(!local.direct(Some("peru")));
-    let peer = Instance {
-        id: 7,
-        nonce: [1; 16],
-        key_fingerprint: [0; 32],
-    };
-    let vpn = rules.device(peer).unwrap();
+fn suffixes_match_whole_labels_for_all_inputs_only_after_opt_in() {
+    let mut rules = profiles();
+    assert!(valid(&rules));
     for name in ["example.org", "WWW.Example.ORG.", "a.b.example.org"] {
-        assert!(local.direct(Some(name)));
-        assert!(!vpn.direct(Some(name)));
+        assert_eq!(rules.matching(name).unwrap().upstreams, ["third"]);
     }
-    for name in [
-        None,
-        Some("example.org.evil"),
-        Some("badexample.org"),
-        Some("1.2.3.4"),
-    ] {
-        assert!(!local.direct(name));
-        assert!(vpn.direct(name));
+    assert_eq!(
+        rules.matching("www.a.ru").unwrap().upstreams,
+        ["first", "second"]
+    );
+    for name in ["", "peru", "example.org.evil", "badexample.org", "1.2.3.4"] {
+        assert!(rules.matching(name).is_none());
     }
-    assert!(rules.profile(rules.docker.as_deref()).is_none());
-    assert!(rules.device(Instance { id: 8, ..peer }).is_none());
-    assert!(rules
-        .device(Instance {
-            key_fingerprint: [3; 32],
-            ..peer
-        })
-        .is_none());
-    assert!(rules
-        .device(Instance {
-            nonce: [4; 16],
-            ..peer
-        })
-        .is_some());
+    rules.enabled = false;
+    assert!(rules.matching("example.org").is_none());
 }
 
 #[test]
-fn invalid_domains_duplicates_and_dangling_assignments_are_rejected() {
+fn domains_are_globally_disjoint_in_both_orders() {
     for domain in [
         "https://example.com",
         "127.0.0.1",
         "a..b",
-        "example.org",
+        "ru",
+        "*.example.org",
         "-bad.example",
+        "*.home.ru",
+        "HOME.RU.",
+        "org",
     ] {
-        let mut rules = profiles();
-        rules.profiles[0].domains.push(domain.into());
-        assert!(!rules.valid());
+        for index in 0..2 {
+            let mut rules = profiles();
+            rules.profiles[index].domains.push(domain.into());
+            assert!(!valid(&rules), "{domain}");
+            rules.profiles.reverse();
+            assert!(!valid(&rules));
+        }
     }
+}
+
+#[test]
+fn every_upstream_belongs_to_exactly_one_profile_when_enabled() {
     let mut rules = profiles();
-    rules.profiles.push(rules.profiles[0].clone());
-    assert!(!rules.valid());
-    let mut rules = profiles();
-    rules.devices.push(rules.devices[0].clone());
-    assert!(!rules.valid());
-    let mut rules = profiles();
-    rules.docker = Some("missing".into());
-    assert!(!rules.valid());
-    let mut rules = profiles();
-    rules.profiles.pop();
-    assert!(!rules.valid());
+    rules.profiles[0].upstreams.push("third".into());
+    assert!(!valid(&rules));
+    rules.profiles[0].upstreams.pop();
+    rules.profiles[1].upstreams.clear();
+    assert!(!valid(&rules));
+    rules.enabled = false;
+    assert!(valid(&rules));
+    rules.profiles[1].upstreams.push("missing".into());
+    assert!(!valid(&rules));
+    rules.profiles[1].upstreams.clear();
+    rules.profiles[1].name = "home".into();
+    assert!(!valid(&rules));
 }

@@ -285,7 +285,7 @@ impl Panel {
             return Err(400);
         }
         let length = one(headers, "Content-Length").ok_or(400u16)?;
-        // A complete routing edit can include all 253 device assignments.
+        // A complete routing edit includes all profiles, domains and upstream names.
         let size = if path == "/api/routing"
             && length.len() <= 6
             && length.bytes().all(|b| b.is_ascii_digit())
@@ -357,15 +357,22 @@ impl Panel {
             },
             Request::Routing(None, expiry) => match self.service.owner.run(Action::Status).await {
                 _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
-                Ok(view) if view.routing.is_some() => Reply::json(200, json!(view.routing)),
+                Ok(view) if view.routing.is_some() => {
+                    let mut data = json!(view.routing);
+                    data["upstreams"] =
+                        json!(view.upstreams.iter().map(|u| &u.name).collect::<Vec<_>>());
+                    data["errors"] = json!(self.service.owner.routing_errors());
+                    Reply::json(200, data)
+                }
                 _ => Reply::error(503, "Routing settings unavailable. Check recovery status."),
             },
             Request::Routing(Some(edit), expiry) => {
                 match self.service.owner.configure_routing(*edit, expiry).await {
                     Ok(()) => Reply::json(200, json!({"saved":true})),
-                    Err(crate::Error::InvalidSettings) => {
-                        Reply::error(400, "Check profile names, domains and assignments.")
-                    }
+                    Err(crate::Error::InvalidSettings) => Reply::error(
+                        400,
+                        "Check profile names, overlapping domains and upstream membership.",
+                    ),
                     Err(crate::Error::InvalidGeneration) => {
                         Reply::error(409, "Settings changed. Reopen routing profiles.")
                     }

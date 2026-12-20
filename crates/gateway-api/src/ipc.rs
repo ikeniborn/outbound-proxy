@@ -390,7 +390,6 @@ mod tests {
     use crate::{Control, Rejection};
     const PEER: Instance = Instance {
         id: 1,
-        key_fingerprint: [0; 32],
         nonce: [7; 16],
     };
     #[tokio::test]

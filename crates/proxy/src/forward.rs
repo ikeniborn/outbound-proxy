@@ -47,15 +47,16 @@ pub fn tunnel_ready(status: u16) -> bool {
 #[derive(Clone)]
 pub struct Frontend {
     slots: Arc<Semaphore>,
-    routing: Option<Arc<Direct>>,
+    routing: Option<Arc<Routing>>,
 }
 
-struct Direct {
-    profile: gateway_api::Profile,
+struct Routing {
+    routes: Arc<crate::runtime::ProfileRoutes>,
     policy: gateway_api::Policy,
+    source: &'static str,
 }
 
-impl Direct {
+impl Routing {
     async fn connect(&self, target: &Authority) -> Result<Stream, Error> {
         bounded(SETUP, async {
             let addresses =
@@ -91,17 +92,19 @@ impl Frontend {
         }
     }
 
-    pub(crate) fn with_profile(
+    pub(crate) fn with_profiles(
         &self,
-        profile: Option<&gateway_api::Profile>,
+        routes: &Arc<crate::runtime::ProfileRoutes>,
         policy: &gateway_api::Policy,
+        source: &'static str,
     ) -> Self {
         Self {
             slots: self.slots.clone(),
-            routing: profile.map(|p| {
-                Arc::new(Direct {
-                    profile: p.clone(),
+            routing: routes.rules.enabled.then(|| {
+                Arc::new(Routing {
+                    routes: routes.clone(),
                     policy: policy.clone(),
+                    source,
                 })
             }),
         }
@@ -400,7 +403,7 @@ async fn serve(
     entry: &Entry,
     transport: &Transport,
     last: &Mutex<Instant>,
-    routing: Option<&Direct>,
+    routing: Option<&Routing>,
 ) {
     let Ok(Some(buffered)) = timeout(SETUP, read_head(&mut tcp)).await else {
         let _ = tcp
@@ -418,13 +421,24 @@ async fn serve(
     };
     let tunnel = OnceLock::new();
     let (driver, mut drivers) = mpsc::channel(1);
-    let service = service_fn(|request| async {
+    let service = service_fn(|request: Request<Incoming>| async {
+        let host = routing.and_then(|_| request.uri().host().map(str::to_owned));
         let reply = match relay(request, entry, transport, &tunnel, &driver, routing).await {
             Ok(reply) => reply,
             Err(Error::Timeout) => empty(StatusCode::GATEWAY_TIMEOUT),
             Err(Error::InvalidUri) => empty(StatusCode::BAD_REQUEST),
             Err(_) => empty(StatusCode::BAD_GATEWAY),
         };
+        if let (Some(route), Some(host)) = (routing, host) {
+            let status = reply.status();
+            if status.is_server_error()
+                || status == StatusCode::FORBIDDEN
+                || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            {
+                let profile = route.routes.rules.matching(&host);
+                transport.record_failure(route.source, &host, profile, &status.to_string());
+            }
+        }
         Ok::<_, Infallible>(reply)
     });
     let server = http1::Builder::new()
@@ -576,32 +590,56 @@ async fn relay(
     transport: &Transport,
     tunnel: &OnceLock<Tunnel>,
     driver: &mpsc::Sender<Driver>,
-    routing: Option<&Direct>,
+    routing: Option<&Routing>,
 ) -> Result<Reply, Error> {
     prepare(&mut request)?;
     let target = request.uri().authority().ok_or(Error::InvalidUri)?;
-    let (tls, auth) = if let Some(route) = routing.filter(|r| r.profile.direct(Some(target.host())))
-    {
-        let stream = route.connect(target).await?;
-        if request.method() == Method::CONNECT {
-            tunnel
-                .set((stream, Bytes::new()))
-                .map_err(|_| Error::Upstream)?;
-            return Ok(empty(StatusCode::OK));
+    let connect = request.method() == Method::CONNECT;
+    let mut member = None;
+    let (tls, auth) = if let Some(route) = routing {
+        if let Some(profile) = route.routes.rules.matching(target.host()) {
+            match transport
+                .prepare_profile(
+                    &route.routes.entries,
+                    &profile.upstreams,
+                    connect.then_some(target.as_str()),
+                    SETUP,
+                )
+                .await?
+            {
+                transport::Prepared::Http(stream, auth, channel) => {
+                    member = Some(channel);
+                    (stream, auth)
+                }
+                transport::Prepared::Tunnel(status, stream, prefix) => {
+                    if tunnel_ready(status.as_u16()) {
+                        tunnel.set((stream, prefix)).map_err(|_| Error::Upstream)?;
+                    }
+                    return Ok(empty(status));
+                }
+            }
+        } else {
+            let stream = route.connect(target).await?;
+            if connect {
+                tunnel
+                    .set((stream, Bytes::new()))
+                    .map_err(|_| Error::Upstream)?;
+                return Ok(empty(StatusCode::OK));
+            }
+            let path = request
+                .uri()
+                .path_and_query()
+                .ok_or(Error::InvalidUri)?
+                .clone();
+            *request.uri_mut() = hyper::Uri::builder()
+                .path_and_query(path)
+                .build()
+                .map_err(|_| Error::InvalidUri)?;
+            (stream, None)
         }
-        let path = request
-            .uri()
-            .path_and_query()
-            .ok_or(Error::InvalidUri)?
-            .clone();
-        *request.uri_mut() = hyper::Uri::builder()
-            .path_and_query(path)
-            .build()
-            .map_err(|_| Error::InvalidUri)?;
-        (stream, None)
     } else {
         let (stream, auth) = transport.authenticated(entry).await?;
-        if request.method() == Method::CONNECT {
+        if connect {
             let (status, upstream) =
                 bounded(SETUP, transport::tunnel(stream, target.as_str(), auth)).await?;
             if tunnel_ready(status.as_u16()) {
@@ -640,10 +678,19 @@ async fn relay(
             .map_err(|_| Error::Upstream)
     };
     tokio::pin!(send);
-    let mut response = tokio::select! {
-        response = &mut send => response?,
-        _ = uploaded => bounded(SETUP, send).await?,
+    let response = tokio::select! {
+        response = &mut send => response,
+        _ = uploaded => bounded(SETUP, send).await,
     };
+    // The request may already have reached the origin. Only influence the next connection.
+    if let Some(channel) = member {
+        channel.observed(
+            response
+                .as_ref()
+                .is_ok_and(|r| !matches!(r.status().as_u16(), 407 | 502..=504)),
+        );
+    }
+    let mut response = response?;
     if response.status().is_informational()
         || response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
     {

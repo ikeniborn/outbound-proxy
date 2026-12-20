@@ -29,6 +29,7 @@ pub enum Action {
     Check(String),
     Use(String),
     Add(Entry),
+    AddToProfile(Entry, String),
     Update {
         name: String,
         new_name: Option<String>,
@@ -219,6 +220,10 @@ impl Owner {
             transport,
             entries: watch::channel(Vec::new()).0,
         }))
+    }
+
+    pub(crate) fn routing_errors(&self) -> std::collections::VecDeque<serde_json::Value> {
+        self.0.transport.routing_errors()
     }
 
     pub fn vpn_installed(&self) -> bool {
@@ -483,7 +488,18 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
             state.port = FORWARD_PORT;
             state.docker &= routes.network.docker_supported();
         }
+        Action::Add(_) if state.routing.enabled => return Err(Error::MissingProfile),
         Action::Add(entry) => state.upstreams.push(entry),
+        Action::AddToProfile(entry, name) => {
+            let profile = state
+                .routing
+                .profiles
+                .iter_mut()
+                .find(|p| p.name == name)
+                .ok_or(Error::MissingProfile)?;
+            profile.upstreams.push(entry.name.clone());
+            state.upstreams.push(entry);
+        }
         Action::Priority { name, position } => {
             let item = index(&state, &name)?;
             if !(1..=state.upstreams.len()).contains(&position) {
@@ -520,6 +536,11 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
                 if selected {
                     state.selected = Some(next.clone());
                 }
+                for profile in &mut state.routing.profiles {
+                    if let Some(member) = profile.upstreams.iter_mut().find(|n| **n == entry.name) {
+                        *member = next.clone();
+                    }
+                }
                 entry.name = next;
             }
         }
@@ -529,6 +550,9 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
                 return Err(Error::SelectedUpstream);
             }
             state.upstreams.remove(item);
+            for profile in &mut state.routing.profiles {
+                profile.upstreams.retain(|n| n != &name);
+            }
         }
         Action::Check(name) => {
             let item = index(&state, &name)?;
@@ -585,6 +609,9 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
         Action::Status | Action::List | Action::Port => unreachable!(),
     }
     state.validate()?;
+    if state.enabled && state.routing.enabled && effect.is_none() {
+        effect = Some(Effect::Forwarding);
+    }
     if verify {
         let item = index(
             &state,
@@ -774,7 +801,7 @@ mod tests {
             let edit = || async { *f.owner.run(Action::Status).await.unwrap().routing.unwrap() };
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let mut invalid = edit().await;
-            invalid.routing.docker = Some("missing".into());
+            invalid.routing.enabled = true;
             assert_eq!(
                 f.owner.configure_routing(invalid, deadline).await,
                 Err(Error::InvalidSettings)
@@ -785,15 +812,17 @@ mod tests {
             assert_eq!(remote.read_u8().await.unwrap(), 12);
             let mut valid = edit().await;
             valid.routing = serde_json::from_value(serde_json::json!({
-                "profiles":[{"name":"work","default":"direct","domains":[]}],
-                "published":"work","docker":null,"devices":[]
+                "enabled":true,"profiles":[{"name":"work","upstreams":["selected"],"domains":["example.org"]}]
             }))
             .unwrap();
             f.owner.configure_routing(valid, deadline).await.unwrap();
             assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
             assert_eq!(vpn.read(&mut [0]).await.unwrap(), 0);
-            assert_eq!(edit().await.routing.published.as_deref(), Some("work"));
-            let (_client, _peer) = f.vpn_tunnel(&f.upstream).await;
+            assert!(edit().await.routing.enabled);
+            let mut client = f.vpn_request();
+            assert_eq!(gateway_api::read_frame::<gateway_api::Ack>(&mut client).await.unwrap(), gateway_api::Ack::Tcp);
+            client.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n").await.unwrap();
+            let _peer = f.upstream_connect(&f.upstream, "8.8.8.8:443").await;
             f.owner.shutdown().await;
         })
         .await;

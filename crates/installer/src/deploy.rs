@@ -218,8 +218,8 @@ impl Host<'_> {
 
     fn route(&self, port: u16, id: &str, live: &Evidence) -> Result<()> {
         self.runner.listener(port)?;
-        if live.direct_probe {
-            // The published port will check DIRECT. Verify the selected upstream independently.
+        if live.profile_routing {
+            // The published probe can use another profile or DIRECT. Check the selection separately.
             let name = live.view.selected.as_deref().ok_or(STATUS)?;
             self.run(&["docker", "exec", id, "outbound-proxy", "check", name])
                 .map_err(|_| ROUTE)?;

@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex, Weak,
     },
     task::{Context, Poll},
@@ -51,6 +51,7 @@ impl Channels {
 
 #[derive(Default)]
 pub(crate) struct Channel {
+    unavailable: AtomicBool,
     rx: AtomicU64,
     tx: AtomicU64,
     helper: tokio::sync::Mutex<Weak<Helper>>,
@@ -102,6 +103,14 @@ fn config(endpoint: &Vless, path: &std::path::Path) -> serde_json::Value {
 }
 
 impl Channel {
+    pub(crate) fn observed(&self, available: bool) {
+        self.unavailable.store(!available, Relaxed);
+    }
+
+    pub(crate) fn unavailable(&self) -> bool {
+        self.unavailable.load(Relaxed)
+    }
+
     pub fn totals(&self) -> (u64, u64) {
         (self.rx.load(Relaxed), self.tx.load(Relaxed))
     }

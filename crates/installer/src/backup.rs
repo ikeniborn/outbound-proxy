@@ -102,7 +102,7 @@ impl Drop for Entry {
 #[derive(PartialEq, Eq)]
 pub(crate) struct Evidence {
     pub view: Catalog<Upstream>,
-    pub direct_probe: bool,
+    pub profile_routing: bool,
     pub credentials: [u8; 32],
     pub generation: String,
 }
@@ -190,7 +190,10 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
     }
     let mut endpoints = HashSet::new();
     let mut credentials = Sha256::new();
-    if !state.routing.valid() {
+    if !state
+        .routing
+        .valid(state.upstreams.iter().map(|e| e.name.as_str()))
+    {
         return Err(INVALID);
     }
     if !state.routing.is_empty() {
@@ -229,10 +232,7 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
         return Err(INVALID);
     }
     Ok(Evidence {
-        direct_probe: state
-            .routing
-            .profile(state.routing.published.as_deref())
-            .is_some_and(|p| p.direct(Some("example.com"))),
+        profile_routing: state.routing.enabled,
         view,
         credentials: credentials.finalize().into(),
         generation: generation.into(),
@@ -537,12 +537,11 @@ mod routing_tests {
             |data: &serde_json::Value| decode(&serde_json::to_vec(data).unwrap(), "gen");
         let before = decode_state(&data).unwrap();
         data["routing"] = serde_json::json!({
-            "profiles":[{"name":"private","default":"direct","domains":["private.example"]}],
-            "published":"private","docker":null,"devices":[]});
+            "enabled":true, "profiles":[{"name":"private","upstreams":[],"domains":["private.example"]}]});
         let after = decode_state(&data).unwrap();
         assert!(before.view == after.view);
         assert!(before.credentials != after.credentials);
-        data["routing"]["published"] = serde_json::json!("missing");
+        data["routing"]["profiles"][0]["upstreams"] = serde_json::json!(["missing"]);
         assert!(decode_state(&data).is_err());
     }
 }

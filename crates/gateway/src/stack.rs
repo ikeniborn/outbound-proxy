@@ -243,7 +243,6 @@ mod tests {
             let ip = Ipv4Addr::new(10, 83, 0, slot);
             let peer = Instance {
                 id: slot.into(),
-                key_fingerprint: [0; 32],
                 nonce: [slot; 16],
             };
             let (tx, replies) = mpsc::channel(256);
@@ -291,12 +290,10 @@ mod tests {
         let mut stack = Stack::new(policy, peers.clone());
         let old = Instance {
             id: 1,
-            key_fingerprint: [0; 32],
             nonce: [1; 16],
         };
         let new = Instance {
             id: 1,
-            key_fingerprint: [0; 32],
             nonce: [2; 16],
         };
         let (tx, mut outputs) = mpsc::channel(256);
@@ -358,7 +355,6 @@ mod tests {
         let ip = Ipv4Addr::new(10, 83, 0, 2);
         let peer = Instance {
             id: 1,
-            key_fingerprint: [0; 32],
             nonce: [1; 16],
         };
         let mut held = Vec::new();

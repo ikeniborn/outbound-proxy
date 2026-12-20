@@ -448,7 +448,12 @@ impl Fixture {
         ] {
             assert!(headers.contains(header));
         }
-        if [400, 403, 404].contains(&status) {
+        if status == 400 && message.starts_with("POST /api/routing ") {
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap(),
+                json!({"error":"Check profile names, overlapping domains and upstream membership."})
+            );
+        } else if [400, 403, 404].contains(&status) {
             assert_eq!(
                 serde_json::from_str::<Value>(body).unwrap(),
                 json!({"error":"Request rejected."})
@@ -990,11 +995,16 @@ async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() 
     let mut edit = server.get(path, &auth, 200).await.json();
     assert_eq!(edit["routing"]["profiles"], json!([]));
     edit["routing"] = json!({
-        "profiles":[{"name":"proxy-most","default":"proxy","domains":["private.example"]},
-                    {"name":"direct-most","default":"direct","domains":["work.example"]}],
-        "published":"proxy-most","docker":"direct-most","devices":[]
+        "enabled":true,
+        "profiles":[{"name":"home","upstreams":[],"domains":["private.example"]},
+                    {"name":"office","upstreams":[],"domains":["work.example"]}]
     });
-    let body = edit.to_string();
+    assert_eq!(edit["errors"], json!([]));
+    assert_eq!(edit["upstreams"], json!([]));
+    let payload = |value: &Value| {
+        json!({"routing":value["routing"], "generation":value["generation"]}).to_string()
+    };
+    let body = payload(&edit);
     server.post(path, &body, "", 403).await;
     server.post(path, &body, &auth, 200).await;
     server.post(path, &body, &auth, 409).await;
@@ -1005,6 +1015,59 @@ async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() 
         .await
         .body
         .contains("private.example"));
-    server.post(path, &current.to_string(), &auth, 200).await;
+    server.post(path, &payload(&current), &auth, 200).await;
     assert_eq!(server.get(path, &auth, 200).await.json(), current);
+}
+
+#[tokio::test]
+async fn routing_edits_bind_new_upstreams_atomically_and_track_catalog_changes() {
+    let server = Fixture::new(None).await;
+    let path = "/api/routing";
+    let auth = server.session().await;
+    let current = server.get(path, &auth, 200).await.json();
+    let mut edit = json!({"generation":current["generation"],"routing":{"enabled":true,"profiles":[
+        {"name":"work","domains":["*.ru"],"upstreams":[]},
+        {"name":"other","domains":["home.ru"],"upstreams":[]}
+    ]}});
+    server.post(path, &edit.to_string(), &auth, 400).await;
+    edit["routing"]["profiles"][1]["domains"] = json!([]);
+    server.post(path, &edit.to_string(), &auth, 200).await;
+    let mut action =
+        json!({"action":"add","name":"a","uri":"https://test:private@127.0.0.1:29999"});
+    server.action(&action.to_string(), &auth, 409).await;
+    action["profile"] = json!("missing");
+    server.action(&action.to_string(), &auth, 409).await;
+    assert_eq!(
+        server.get(path, &auth, 200).await.json()["upstreams"],
+        json!([])
+    );
+    action["profile"] = json!("work");
+    server.action(&action.to_string(), &auth, 200).await;
+    assert_eq!(
+        server
+            .call(
+                "add b --profile work",
+                "https://test:private@127.0.0.1:29998\n"
+            )
+            .await
+            .0,
+        0
+    );
+    server
+        .action(
+            r#"{"action":"update","name":"a","new_name":"office"}"#,
+            &auth,
+            200,
+        )
+        .await;
+    let current = server.get(path, &auth, 200).await.json();
+    assert_eq!(
+        current["routing"]["profiles"][0]["upstreams"],
+        json!(["office", "b"])
+    );
+    server
+        .action(r#"{"action":"remove","name":"office"}"#, &auth, 200)
+        .await;
+    let current = server.get(path, &auth, 200).await.json();
+    assert_eq!(current["routing"]["profiles"][0]["upstreams"], json!(["b"]));
 }

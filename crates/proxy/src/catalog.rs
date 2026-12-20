@@ -75,7 +75,10 @@ pub fn decode(bytes: &[u8]) -> Result<State, Error> {
 
 impl State {
     pub fn validate(&self) -> Result<(), Error> {
-        if !self.routing.valid() {
+        if !self
+            .routing
+            .valid(self.upstreams.iter().map(|e| e.name.as_str()))
+        {
             return Err(Error::InvalidSettings);
         }
         if self.interval == 0 {

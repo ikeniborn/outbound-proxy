@@ -343,7 +343,6 @@ mod tests {
     const DNS: Ipv4Addr = Ipv4Addr::new(10, 83, 0, 1);
     const PEER: Instance = Instance {
         id: 1,
-        key_fingerprint: [0; 32],
         nonce: [1; 16],
     };
 
@@ -653,7 +652,6 @@ mod tests {
 
         let other = Instance {
             id: 2,
-            key_fingerprint: [0; 32],
             nonce: [2; 16],
         };
         let (mut flow, mut second) =

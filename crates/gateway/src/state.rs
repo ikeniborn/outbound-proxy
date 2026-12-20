@@ -47,10 +47,6 @@ pub(crate) struct Record {
     pub(crate) limits: Limits,
 }
 
-pub(crate) fn fingerprint(public: &str) -> [u8; 32] {
-    Sha256::digest(decode_key(public).expect("validated peer").as_bytes()).into()
-}
-
 fn valid_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.chars().count() <= 64
@@ -161,7 +157,9 @@ impl State {
                 .map(|d| Device {
                     id: d.id,
                     name: d.name.clone(),
-                    key_fingerprint: STANDARD.encode(fingerprint(&d.public)),
+                    key_fingerprint: STANDARD.encode(Sha256::digest(
+                        decode_key(&d.public).expect("validated peer").as_bytes(),
+                    )),
                     limits: d.limits,
                     ipv4: d.ipv4,
                     ipv6: d.ipv6,

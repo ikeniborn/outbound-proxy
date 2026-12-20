@@ -281,9 +281,38 @@ impl Management {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct ProfileRoutes {
+    pub rules: gateway_api::Routing,
+    pub entries: Vec<Entry>,
+}
+
+impl ProfileRoutes {
+    fn from_state(state: &State) -> Self {
+        Self {
+            rules: state.routing.clone(),
+            entries: if state.routing.enabled {
+                state.upstreams.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        self.rules == state.routing
+            && (!self.rules.enabled
+                || self
+                    .entries
+                    .iter()
+                    .map(|e| (&e.name, &e.uri))
+                    .eq(state.upstreams.iter().map(|e| (&e.name, &e.uri))))
+    }
+}
+
 struct Route {
     entry: Arc<Entry>,
-    routing: Arc<gateway_api::Routing>,
+    routing: Arc<ProfileRoutes>,
     docker: bool,
     sockets: Vec<(Arc<Listener>, Frontend)>,
 }
@@ -291,7 +320,7 @@ struct Route {
 impl Route {
     fn matches(&self, state: &State, network: &Network) -> bool {
         state.enabled
-            && self.routing.as_ref() == &state.routing
+            && self.routing.matches(state)
             && self.docker == (state.docker && network.docker_supported())
             && state.upstreams.iter().any(|entry| {
                 Some(&entry.name) == state.selected.as_ref()
@@ -391,26 +420,22 @@ impl Routes {
             policy.excluded.extend(&endpoint.sources);
         }
         policy.excluded.extend(self.network.lan.map(Ipv4Net::from));
-        let routing = &state.routing;
+        let routing = Arc::new(ProfileRoutes::from_state(state));
         if self.network.forward.ip != LOCAL {
             add(
                 &self.network.forward,
-                &self
-                    .host
-                    .with_profile(routing.profile(routing.published.as_deref()), &policy),
+                &self.host.with_profiles(&routing, &policy, "Published"),
             )?;
         }
         if let Some(client) = self.network.client.as_ref().filter(|_| state.docker) {
             add(
                 client,
-                &self
-                    .client
-                    .with_profile(routing.profile(routing.docker.as_deref()), &policy),
+                &self.client.with_profiles(&routing, &policy, "Docker"),
             )?;
         }
         Ok(Some(Route {
             entry: Arc::new(entry.clone()),
-            routing: Arc::new(state.routing.clone()),
+            routing,
             docker: state.docker && self.network.docker_supported(),
             sockets,
         }))

@@ -79,7 +79,13 @@ dialog h2 { margin-bottom: 1rem; }
 #routing-form fieldset { border: 1px solid var(--border); border-radius: .5rem; min-width: 0; margin: 0 0 .75rem; }
 #routing-form small { display: block; margin-bottom: .75rem; }
 #routing-assignments label { display: grid; gap: .25rem; }
-#routing-form select, #routing-form textarea, #dns-form select, #dns-form textarea { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
+#routing-form .routing-switch { display: flex; align-items: center; gap: .5rem; }
+#routing-enabled { margin: 0; }
+#routing-log { margin-top: 1rem; }
+#routing-log summary { cursor: pointer; font-weight: 600; }
+#routing-errors { max-height: 15rem; overflow: auto; padding: 0; list-style: none; }
+#routing-errors li { padding: .5rem 0; border-top: 1px solid var(--border); }
+#editor-profile, #routing-form select, #routing-form textarea, #dns-form select, #dns-form textarea { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
   border-radius: .4rem; margin-bottom: 1rem; color: inherit; background: white; }
 #dns-form textarea { resize: vertical; margin: 0; }
 #dns-form .dns-block { display: flex; align-items: center; gap: .5rem; margin-top: .65rem; }

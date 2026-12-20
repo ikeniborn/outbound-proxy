@@ -2407,8 +2407,7 @@ fn direct_probe_cannot_mask_an_unhealthy_upstream() {
     let f = Fixture::new();
     f.save(Some(lan_config()), None);
     f.live.borrow_mut()["routing"] = json!({
-        "profiles":[{"name":"office","default":"proxy","domains":["example.com"]}],
-        "published":"office","docker":null,"devices":[]});
+        "enabled":true,"profiles":[{"name":"office","upstreams":["one"],"domains":["example.org"]}]});
     assert!(f.action(&["restore-lan"]).is_err());
     assert!(f.table.borrow().is_empty());
     assert!(f.running.borrow().is_some());

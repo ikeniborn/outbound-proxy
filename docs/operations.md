@@ -31,7 +31,7 @@ A rejected selection leaves the previous route intact. A successful switch can c
 | Operation | Effect |
 | --- | --- |
 | `list`, `status`, `ui` | Read the redacted view or print the local panel URL. |
-| `add NAME`, `update NAME` | Enter the URI interactively. Leave an update blank to keep the saved URI. |
+| `add NAME`, `update NAME` | With [domain rules](#configure-routing-profiles) on, supply `--profile PROFILE` when adding. Enter the URI interactively. Leave an update blank to keep the saved URI. |
 | `update NAME --new-name NEW_NAME` | Rename the entry. Submit a blank line at the URI prompt to keep credentials. |
 | `priority NAME POSITION` | Move an entry to a one-based position in the saved order. |
 | `check NAME`, `use NAME`, `remove NAME` | Validate a route, select it or remove a nonselected entry. Select a replacement before removing the current entry. |
@@ -82,29 +82,37 @@ Keep a private pre-change catalog backup. Older builds reject catalogs containin
 
 ## Configure routing profiles
 
-This feature requires the development build. Keep the proxy and gateway on the same image. Forwarding still requires a selected upstream.
+Domain rules are off by default, including after an upgrade. The service uses the selected upstream until you enable rules. Every VPN device, published host or LAN endpoint and Docker bridge client then uses the same profiles.
 
-1. Open **Forwarding → Routing profiles**.
-2. Select **Add profile**. Enter a unique name of up to 64 UTF-8 bytes.
-3. Select a default route. Enter exceptions for the other route, one suffix per line.
-4. Assign profiles independently to **Published forwarding endpoints** (host and LAN), **Docker bridge** and individual WireGuard devices. Choose **No profile** for PROXY only.
-5. Select **Save routing**. A change closes existing forwarding sessions. Reconnect applications.
-6. Compare two destinations you control using the same client. Confirm the remote source address for each route. Repeat for each assigned listener or device.
+1. Open **Forwarding → Routing profiles**. Select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
+2. Enter one domain per line. For example, enter `example.org` in **Work** and `*.ru` in **Regional**.
+3. Under **Upstreams**, assign each catalog entry to one profile. Assign multiple entries to **Work** for redundancy. Use **Priority** in the catalog to order them.
+4. Select **Enable domain rules** and **Save routing**. Changes close active forwarding sessions. Reconnect applications. After a conflicting or uncertain save, reopen the dialog and check the saved rules.
+5. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
 
-| Default | Exception | Result |
-| --- | --- | --- |
-| PROXY | `example.org` | The service connects directly to that domain and its subdomains. Other requests use the upstream. |
-| DIRECT | `example.org` | Only matching names use the upstream. Unrecognized traffic exits from the service network. |
+| Destination | Route with these rules enabled |
+| --- | --- |
+| `example.org`, `api.example.org` | An available member of Work |
+| `home.ru` | An available member of Regional |
+| `badexample.org`, an IP address or an unreadable VPN name | DIRECT from the service |
 
-The panel accepts up to 32 profiles. Each profile allows up to 128 distinct ASCII or Punycode suffixes with 8,192 name bytes in total. The panel normalizes case, a trailing dot and an initial `*.`. A suffix such as `ru` covers all names below it. `example.org` excludes `badexample.org`. An empty list uses the default for every connection.
+The panel allows up to 32 profiles. Each accepts 128 ASCII or Punycode domains and up to 8,192 domain bytes. Case, a trailing dot and a leading `*.` do not change the match. A rule includes the name and its subdomains. Adding `home.ru` and `*.ru` together fails in either order, even in different profiles.
 
-**Choose PROXY by default when exposing the server address is unacceptable.** VPN routing uses the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the default. An application can supply a different name or reuse an existing connection for another site. These rules select routes and cannot enforce a site access policy.
+When rules are enabled, choose a profile in **Add upstream**. The service saves the new upstream and its membership together. The equivalent CLI command for a profile named Work is
 
-DIRECT uses public IPv4 TCP from the service. The client still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS uses the existing encrypted upstream policy. The ordinary HTTP proxy resolves DIRECT targets from the service network. PROXY failures never fall back to DIRECT.
+```bash
+sudo docker exec -it outbound-proxy-proxy-1 outbound-proxy add reserve --profile Work
+```
 
-A new device key requires a new profile assignment. Refresh WireGuard status before editing devices. After a conflicting or uncertain save, reopen the dialog and verify the stored assignments.
+A rename preserves membership. Removing the last member leaves the rule in place. An empty or unreachable profile fails matching requests. The service tries only members of that profile. It prefers entries without known failures in catalog order. Setup can retry before application data is sent. The service never replays an HTTP request or falls back to DIRECT on proxy failure.
 
-To restore proxy-only behavior, unassign every profile and save. Before downgrading to a build without routing support, also remove all profiles and save. Reopen the dialog to confirm it is empty. Keep the current device keys and revocations.
+Open **Recent routing errors** in the routing dialog. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Reopen to refresh. A service restart clears the log. It excludes request paths, bodies, headers and credentials.
+
+**DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
+
+DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS keeps the selected upstream and its encrypted resolver policy. The HTTP proxy resolves DIRECT names from the service network.
+
+To restore the selected upstream for all requests, clear **Enable domain rules** and save. Before downgrading to a build without routing support, also unassign the upstreams and remove all profiles. Save and reopen the dialog to confirm it is empty.
 
 ## Read upstream traffic
 
@@ -288,7 +296,7 @@ The virtual resolver at `10.83.0.1` accepts DNS over UDP or TCP port 53.
 By default the proxy requests CONNECT to `1.1.1.1:443` through the selected upstream and verifies TLS for `cloudflare-dns.com`.
 [VPN DNS settings](#configure-vpn-dns) can select a different encrypted resolver. Deployment exclusions apply to both groups.
 
-New TCP connections follow the [assigned routing profile](#configure-routing-profiles). PROXY uses the committed upstream and configured failover policy. A switch can close existing streams. Keep the same profile.
+New TCP connections follow the [shared domain rules](#configure-routing-profiles) when enabled. Route changes can close existing streams. Keep the same WireGuard configuration.
 If forwarding or its verified route is unavailable, tunneled requests fail without a direct fallback.
 The gateway cannot enforce policy on a disconnected client or traffic the client OS excludes from the tunnel.
 
@@ -311,12 +319,13 @@ For VLESS, CONNECT measures a complete HTTPS probe through the route to `example
 For HTTPS, a successful CONNECT response marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
 
 The image supplies unprivileged ping where the kernel permits it. A blocked or missing echo result does not invalidate CONNECT.
-Monitoring never changes the selected route. Results stay in memory and disappear at restart.
+Monitoring informs profile member selection. The saved global selection stays unchanged. Results stay in memory and disappear at restart.
 
 ## Automatic failover
 
 Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
-New entries go last. Reordering preserves the current connection and selection.
+New entries go last. Reordering preserves the saved selection. With domain rules enabled, it can close active connections.
+Automatic failover controls the selected upstream, including VPN DNS. Domain profiles independently choose among their own members.
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.
