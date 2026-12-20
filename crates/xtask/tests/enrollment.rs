@@ -1229,3 +1229,52 @@ fn upstream_rates_use_the_existing_health_poll() -> Result {
     "#,
     )
 }
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn optional_routing_profiles_keep_assignments_independent() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Assign, rename, save and reopen distinct profiles",
+        r###"
+        qa.status.devices.forEach(d => d.key_fingerprint = btoa("k".repeat(32)));
+        await wireguard.refresh();
+        const original = window.fetch;
+        let settings = {generation:"current", routing:{profiles:[],published:null,docker:null,devices:[]}};
+        window.fetch = async (path, opts) => {
+          if (path !== "/api/routing") return original(path, opts);
+          if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
+          if (opts.method === "POST") settings = JSON.parse(opts.body);
+          return Response.json(settings);
+        };
+        click("#routing-edit");
+        if (!await until(()=>shown("#routing-save"))) return false;
+        const picks = () => [...document.querySelectorAll("#routing-assignments select")];
+        if (picks().length !== 5 || picks().some(s=>s.value) || $("#routing-assignments img")) return false;
+        for (const name of ["First","Second"]) {
+          click("#routing-add");
+          const input = $("#routing-list fieldset:last-child input");
+          input.value = name;
+          input.dispatchEvent(new Event("input"));
+        }
+        $("#routing-list textarea").value = "Example.ORG.\n*.ru";
+        $("#routing-list fieldset:last-child select").value = "direct";
+        picks()[0].selectedIndex = 1;
+        picks()[1].selectedIndex = 2;
+        picks()[4].selectedIndex = 2;
+        $("#routing-list input").value = "Renamed";
+        $("#routing-list input").dispatchEvent(new Event("input"));
+        click("#routing-list button");
+        if (!shown("#routing-error")) return false;
+        click("#routing-save");
+        if (!await until(()=>!shown("#routing-save") && !$("#panel").disabled)) return false;
+        const r = settings.routing;
+        if (r.published !== "Renamed" || r.docker !== "Second" || r.devices.length !== 1
+            || r.devices[0].id !== 3 || r.devices[0].profile !== "Second"
+            || r.profiles[0].domains.join() !== "example.org,ru" || r.profiles[1].default !== "direct") return false;
+        click("#routing-edit");
+        return await until(()=>shown("#routing-save")) && picks().map(s=>s.selectedIndex).join() === "1,2,0,0,2";
+    "###,
+    )
+}

@@ -44,6 +44,8 @@ pub(crate) struct Catalog<T> {
     pub docker: bool,
     pub failover: bool,
     pub interval: u64,
+    #[serde(default, skip_serializing_if = "gateway_api::Routing::is_empty")]
+    pub routing: gateway_api::Routing,
     pub upstreams: Vec<T>,
 }
 
@@ -100,6 +102,7 @@ impl Drop for Entry {
 #[derive(PartialEq, Eq)]
 pub(crate) struct Evidence {
     pub view: Catalog<Upstream>,
+    pub direct_probe: bool,
     pub credentials: [u8; 32],
     pub generation: String,
 }
@@ -187,6 +190,13 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
     }
     let mut endpoints = HashSet::new();
     let mut credentials = Sha256::new();
+    if !state.routing.valid() {
+        return Err(INVALID);
+    }
+    if !state.routing.is_empty() {
+        credentials.update(serde_json::to_vec(&state.routing)?);
+        credentials.update([0]);
+    }
     let mut upstreams = Vec::new();
     for entry in state.upstreams {
         let (upstream, hash) = endpoint(&entry)?;
@@ -206,6 +216,7 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
         upstreams.push(upstream);
     }
     let view = Catalog {
+        routing: Default::default(),
         selected: state.selected,
         port: state.port,
         enabled: state.enabled,
@@ -218,6 +229,10 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
         return Err(INVALID);
     }
     Ok(Evidence {
+        direct_probe: state
+            .routing
+            .profile(state.routing.published.as_deref())
+            .is_some_and(|p| p.direct(Some("example.com"))),
         view,
         credentials: credentials.finalize().into(),
         generation: generation.into(),
@@ -508,4 +523,26 @@ pub fn snapshot(volume: &str, destination: &Path) -> Result<()> {
     let owner = uuid()?;
     let host = Host::connect(&System, Platform::native()?, &owner, &utility)?;
     snapshot_with(&host, volume, destination)
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn routing_affects_restore_evidence_but_stays_out_of_the_public_view() {
+        let mut data = serde_json::json!({"selected":null,"enabled":false,"docker":false,"failover":false,
+            "port":18888,"interval":60,"upstreams":[]});
+        let decode_state =
+            |data: &serde_json::Value| decode(&serde_json::to_vec(data).unwrap(), "gen");
+        let before = decode_state(&data).unwrap();
+        data["routing"] = serde_json::json!({
+            "profiles":[{"name":"private","default":"direct","domains":["private.example"]}],
+            "published":"private","docker":null,"devices":[]});
+        let after = decode_state(&data).unwrap();
+        assert!(before.view == after.view);
+        assert!(before.credentials != after.credentials);
+        data["routing"]["published"] = serde_json::json!("missing");
+        assert!(decode_state(&data).is_err());
+    }
 }

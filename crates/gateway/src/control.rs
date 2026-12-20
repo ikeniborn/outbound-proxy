@@ -87,7 +87,12 @@ impl Gateway {
             .iter()
             .enumerate()
             .filter(|(_, d)| next.enabled && d.enabled && self.peers.owner(d.ipv4).is_none())
-            .map(|(index, d)| Ok((index, Lifetime::prepare(d.id)?)))
+            .map(|(index, d)| {
+                Ok((
+                    index,
+                    Lifetime::prepare(d.id, crate::state::fingerprint(&d.public))?,
+                ))
+            })
             .collect()
     }
 

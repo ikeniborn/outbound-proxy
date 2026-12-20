@@ -27,7 +27,7 @@ pub(crate) struct Lifetime {
 }
 
 impl Lifetime {
-    pub(crate) fn prepare(id: u64) -> Result<Instance, Rejection> {
+    pub(crate) fn prepare(id: u64, key_fingerprint: [u8; 32]) -> Result<Instance, Rejection> {
         #[cfg(test)]
         if tests::FAIL_ID.get() == Some(id) {
             tests::FAIL_ID.set(None);
@@ -35,7 +35,11 @@ impl Lifetime {
         }
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| Rejection::Unavailable)?;
-        Ok(Instance { id, nonce })
+        Ok(Instance {
+            id,
+            nonce,
+            key_fingerprint,
+        })
     }
 
     pub(crate) fn new(instance: Instance, replies: mpsc::Sender<PacketEvent>) -> Self {
@@ -212,8 +216,8 @@ mod tests {
         let (replies, mut sent) = mpsc::channel(256);
         let first = Ipv4Addr::new(10, 83, 0, 2);
         let second = Ipv4Addr::new(10, 83, 0, 3);
-        let phone = Lifetime::prepare(1).unwrap();
-        let tablet = Lifetime::prepare(2).unwrap();
+        let phone = Lifetime::prepare(1, [0; 32]).unwrap();
+        let tablet = Lifetime::prepare(2, [0; 32]).unwrap();
         peers.admit(first, Lifetime::new(phone, replies.clone()));
         peers.admit(second, Lifetime::new(tablet, replies));
         let limits = Limits {

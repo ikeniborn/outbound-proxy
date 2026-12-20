@@ -23,6 +23,8 @@ pub struct State {
     pub docker: bool,
     pub failover: bool,
     pub interval: u64,
+    #[serde(default, skip_serializing_if = "gateway_api::Routing::is_empty")]
+    pub routing: gateway_api::Routing,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -73,6 +75,9 @@ pub fn decode(bytes: &[u8]) -> Result<State, Error> {
 
 impl State {
     pub fn validate(&self) -> Result<(), Error> {
+        if !self.routing.valid() {
+            return Err(Error::InvalidSettings);
+        }
         if self.interval == 0 {
             return Err(Error::InvalidInterval);
         }
@@ -183,6 +188,7 @@ impl Default for State {
             docker: false,
             failover: false,
             interval: 60,
+            routing: Default::default(),
         }
     }
 }

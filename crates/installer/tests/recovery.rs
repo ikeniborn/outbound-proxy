@@ -297,6 +297,7 @@ impl Fixture {
     }
     fn cli(&self, c: &Config) -> Value {
         let mut view = self.live.borrow().clone();
+        view.as_object_mut().unwrap().remove("routing");
         for entry in view["upstreams"].as_array_mut().unwrap() {
             *entry = json!({"name":entry["name"],"host":"proxy.invalid","port":443});
         }
@@ -435,11 +436,17 @@ impl Runner for Fixture {
             out.write_all(&archive(&data, version))?;
         } else {
             assert_eq!(args[1], "exec");
+            let rotated = data["selected"] == "two" && fault != "stale-generation";
+            let active_generation = if rotated {
+                "rotate"
+            } else {
+                self.generation.get()
+            };
             if args.last() == Some(&"current") {
                 assert!(args.contains(&"-cf"));
                 assert!(args.contains(&"10001:10001"));
                 let mut tar = tar::Builder::new(out);
-                let body = json!(generation(self.generation.get())).to_string();
+                let body = json!(generation(active_generation)).to_string();
                 let mut h = tar::Header::new_gnu();
                 h.set_uid(10001);
                 h.set_gid(10001);
@@ -452,15 +459,7 @@ impl Runner for Fixture {
             if fault == "credentials" && self.running.borrow().as_ref().unwrap().image == NEW {
                 data["upstreams"][0]["uri"] = "https://test:other@proxy.invalid".into();
             }
-            let rotated = data["selected"] == "two" && fault != "stale-generation";
-            out.write_all(&archive(
-                &data,
-                if rotated {
-                    "rotate"
-                } else {
-                    self.generation.get()
-                },
-            ))?;
+            out.write_all(&archive(&data, active_generation))?;
             if self.started.borrow().len() >= 2
                 && fault == "late-toggle"
                 && (data["enabled"] == false || self.probed.get())
@@ -2401,4 +2400,18 @@ fn backup_validates_vless_transport_and_preserves_last_good_archive() {
     f.live.borrow_mut()["upstreams"][0]["uri"] = json!(format!("{link}&allowInsecure=1"));
     assert!(f.backup().is_err());
     assert!(fs::read(f.file()).unwrap() == good);
+}
+
+#[test]
+fn direct_probe_cannot_mask_an_unhealthy_upstream() {
+    let f = Fixture::new();
+    f.save(Some(lan_config()), None);
+    f.live.borrow_mut()["routing"] = json!({
+        "profiles":[{"name":"office","default":"proxy","domains":["example.com"]}],
+        "published":"office","docker":null,"devices":[]});
+    assert!(f.action(&["restore-lan"]).is_err());
+    assert!(f.table.borrow().is_empty());
+    assert!(f.running.borrow().is_some());
+    f.failure.set("healthy-prior");
+    f.action(&["restore-lan"]).unwrap();
 }

@@ -1,8 +1,8 @@
 # Outbound Proxy architecture
 
-Applications keep one HTTP proxy address while the operator changes the route behind it. The Rust proxy owns the upstream catalog and chooses a single active entry. An optional Linux WireGuard gateway sends permitted device traffic through the same selection.
+Applications keep one HTTP proxy address while the operator changes the route behind it. The Rust proxy owns the upstream catalog and chooses a single active entry. The optional Linux WireGuard gateway sends permitted device traffic to the proxy for routing.
 
-This guide describes the Docker edition in [v0.5.0](container-acceptance.md#upstream-management-in-v050). For installation and the first request, start with the [user guide](../README.md#docker-quick-start).
+Routing profiles extend the [v0.5.0 Docker edition](container-acceptance.md#upstream-management-in-v050) in the development build. For installation and the first request, start with the [user guide](../README.md#docker-quick-start).
 
 ## Request paths
 
@@ -13,7 +13,9 @@ flowchart TD
     client["Container"] -->|"Client bridge"| proxy
     device["Remote device"] -->|"WireGuard UDP"| wg["Linux gateway"]
     wg -->|"TCP or DNS over Unix socket"| proxy
-    proxy["Rust proxy"] --> route{"Upstream type?"}
+    proxy["Rust proxy"] --> profile{"Assigned route?"}
+    profile -->|"PROXY, DNS or internal probe"| route{"Upstream type?"}
+    profile -->|"DIRECT TCP"| origin["Public destination"]
     route -->|"VLESS"| helper["Private Xray process"]
     route -->|"HTTPS"| https["HTTPS proxy"]
     helper -->|"TCP with TLS or REALITY"| vless["VLESS server"]
@@ -28,7 +30,17 @@ The forwarding listener checks the source address before accepting a request. Ea
 
 Xray runs inside the proxy container. The Unix socket keeps its HTTP listener private and avoids publishing another port. Overlapping connections for one VLESS link share the helper. The process exits when the last stream closes. A new connection can incur startup time. The image includes the [pinned executable and license](image-channels.md#vless-runtime).
 
-If setup fails, the request fails. The relay never opens a direct connection to the destination or replays an interrupted request. A route change applies to new requests and can close existing streams.
+If setup fails, the request fails. The relay never replays an interrupted request or switches to DIRECT on upstream failure.
+
+## Optional routing profiles
+
+The private catalog holds [profiles and assignments](operations.md#configure-routing-profiles). A missing assignment preserves PROXY. The local panel reads and writes the complete configuration at `/api/routing` with session and generation checks. Changes use the forwarding journal and retire active sessions. The installer includes private routing settings in restore checks. CLI status omits them.
+
+Published host and LAN connections share one assignment. The Docker client listener has another. Both retain their original source checks. The HTTP proxy matches the request authority. DIRECT resolves at the service and pins an allowed public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
+
+The gateway binds each peer instance to its device ID and key fingerprint. The proxy checks the numerical destination before routing. For a profile with exceptions it acknowledges the authorized stream before reading client data. It inspects at most 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads the visible TLS server name or HTTP Host. The relay preserves all consumed bytes. It connects to the original address through the chosen exit. DNS stays on the selected upstream.
+
+The internal loopback listener always probes PROXY. If the published HTTPS probe uses DIRECT, the installer also checks the selected upstream. It rechecks the committed generation before accepting the probe.
 
 ## Listeners and management
 

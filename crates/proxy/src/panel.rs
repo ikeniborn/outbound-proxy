@@ -72,6 +72,7 @@ enum Request {
     Run(Action),
     WireGuard(Control, Instant),
     Internet(wireguard::InternetCheck, Instant),
+    Routing(Option<Box<crate::operations::RoutingEdit>>, Instant),
     Dns(Box<crate::operations::DnsEdit>, Instant),
 }
 
@@ -201,6 +202,7 @@ impl Panel {
                 "text/javascript; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
+            "/api/routing" => Ok(Request::Routing(None, self.authenticate(headers)?)),
             "/api/state" => {
                 self.authenticate(headers)?;
                 Ok(Request::Run(Action::Status))
@@ -270,7 +272,11 @@ impl Panel {
         }
         match path {
             "/api/session" => {}
-            "/api/action" | "/api/wireguard" | "/api/wireguard/check" | "/api/wireguard/dns" => {
+            "/api/routing"
+            | "/api/action"
+            | "/api/wireguard"
+            | "/api/wireguard/check"
+            | "/api/wireguard/dns" => {
                 self.authenticate(headers)?;
             }
             _ => return Err(404),
@@ -278,9 +284,17 @@ impl Panel {
         if one(headers, "Content-Type") != Some("application/json") {
             return Err(400);
         }
-        let size = one(headers, "Content-Length")
-            .and_then(body_size)
-            .ok_or(400u16)?;
+        let length = one(headers, "Content-Length").ok_or(400u16)?;
+        // A complete routing edit can include all 253 device assignments.
+        let size = if path == "/api/routing"
+            && length.len() <= 6
+            && length.bytes().all(|b| b.is_ascii_digit())
+        {
+            length.parse().ok().filter(|n| (1..=512 * 1024).contains(n))
+        } else {
+            body_size(length)
+        }
+        .ok_or(400u16)?;
         let mut body = Zeroizing::new(vec![0; size]);
         input.read_exact(&mut body).await.map_err(|_| 400u16)?;
         if path == "/api/session" {
@@ -292,6 +306,12 @@ impl Panel {
         }
         // A slow body can outlive a session or its place in the cache.
         let expiry = self.authenticate(headers)?;
+        if path == "/api/routing" {
+            return Ok(Request::Routing(
+                Some(crate::strict_json(&body).ok_or(400u16)?),
+                expiry,
+            ));
+        }
         if path == "/api/wireguard/dns" {
             return Ok(Request::Dns(
                 crate::strict_json(&body).ok_or(400u16)?,
@@ -335,6 +355,25 @@ impl Panel {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Routing(None, expiry) => match self.service.owner.run(Action::Status).await {
+                _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
+                Ok(view) if view.routing.is_some() => Reply::json(200, json!(view.routing)),
+                _ => Reply::error(503, "Routing settings unavailable. Check recovery status."),
+            },
+            Request::Routing(Some(edit), expiry) => {
+                match self.service.owner.configure_routing(*edit, expiry).await {
+                    Ok(()) => Reply::json(200, json!({"saved":true})),
+                    Err(crate::Error::InvalidSettings) => {
+                        Reply::error(400, "Check profile names, domains and assignments.")
+                    }
+                    Err(crate::Error::InvalidGeneration) => {
+                        Reply::error(409, "Settings changed. Reopen routing profiles.")
+                    }
+                    Err(_) => {
+                        Reply::error(503, "Reopen routing profiles to check the saved settings.")
+                    }
+                }
+            }
             Request::Dns(edit, expiry) => {
                 match self.service.owner.configure_dns(*edit, expiry).await {
                     Ok(()) => Reply::json(200, json!({"saved":true})),

@@ -37,8 +37,7 @@ use tokio::{
 
 const IDLE: Duration = Duration::from_secs(600);
 type Reply = Response<BoxBody<Bytes, hyper::Error>>;
-type Upstream = TokioIo<Stream>;
-type Tunnel = hyper::client::conn::http1::Parts<Upstream>;
+type Tunnel = (Stream, Bytes);
 type Driver = hyper::client::conn::http1::Connection<TokioIo<HttpUpstream>, Upload>;
 
 pub fn tunnel_ready(status: u16) -> bool {
@@ -46,7 +45,37 @@ pub fn tunnel_ready(status: u16) -> bool {
 }
 
 #[derive(Clone)]
-pub struct Frontend(Arc<Semaphore>);
+pub struct Frontend {
+    slots: Arc<Semaphore>,
+    routing: Option<Arc<Direct>>,
+}
+
+struct Direct {
+    profile: gateway_api::Profile,
+    policy: gateway_api::Policy,
+}
+
+impl Direct {
+    async fn connect(&self, target: &Authority) -> Result<Stream, Error> {
+        bounded(SETUP, async {
+            let addresses =
+                tokio::net::lookup_host((target.host(), target.port_u16().unwrap_or(80)))
+                    .await
+                    .map_err(|_| Error::Upstream)?;
+            // Pin the checked address. Never resolve a name again after authorization.
+            let mut allowed = addresses.filter_map(|addr| match addr {
+                std::net::SocketAddr::V4(v4) if self.policy.allows_tcp(v4) => Some(v4),
+                _ => None,
+            });
+            let address = allowed.next().ok_or(Error::Upstream)?;
+            TcpStream::connect(address)
+                .await
+                .map(Stream::direct)
+                .map_err(|_| Error::Upstream)
+        })
+        .await
+    }
+}
 
 impl Default for Frontend {
     fn default() -> Self {
@@ -56,7 +85,26 @@ impl Default for Frontend {
 
 impl Frontend {
     pub fn new() -> Self {
-        Self(Arc::new(Semaphore::new(100)))
+        Self {
+            slots: Arc::new(Semaphore::new(100)),
+            routing: None,
+        }
+    }
+
+    pub(crate) fn with_profile(
+        &self,
+        profile: Option<&gateway_api::Profile>,
+        policy: &gateway_api::Policy,
+    ) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            routing: profile.map(|p| {
+                Arc::new(Direct {
+                    profile: p.clone(),
+                    policy: policy.clone(),
+                })
+            }),
+        }
     }
 
     /// Call after the listener ACL check. Reserve capacity before spawning the session.
@@ -67,13 +115,18 @@ impl Frontend {
         entry: Arc<Entry>,
         transport: Transport,
     ) -> Result<impl Future<Output = ()> + Send + 'static, TcpStream> {
-        let Ok(permit) = self.0.clone().try_acquire_owned() else {
+        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
             return Err(stream);
         };
+        let routing = self.routing.clone();
         Ok(async move {
             let _permit = permit;
             let last = Mutex::new(Instant::now());
-            until_idle(&last, serve(stream, &entry, &transport, &last)).await;
+            until_idle(
+                &last,
+                serve(stream, &entry, &transport, &last, routing.as_deref()),
+            )
+            .await;
         })
     }
 }
@@ -93,12 +146,13 @@ async fn until_idle(last: &Mutex<Instant>, session: impl Future<Output = ()>) {
 pub(crate) async fn bridge(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     upstream: impl AsyncRead + AsyncWrite + Unpin,
+    buffered: Bytes,
     disconnected: impl Future<Output = io::Result<()>>,
 ) {
     let last = Mutex::new(Instant::now());
     let client = Client {
         stream,
-        buffered: Bytes::new(),
+        buffered,
         last: &last,
     };
     let (mut client_rx, mut client_tx) = tokio::io::split(client);
@@ -341,7 +395,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Client<'_, S> {
     }
 }
 
-async fn serve(mut tcp: TcpStream, entry: &Entry, transport: &Transport, last: &Mutex<Instant>) {
+async fn serve(
+    mut tcp: TcpStream,
+    entry: &Entry,
+    transport: &Transport,
+    last: &Mutex<Instant>,
+    routing: Option<&Direct>,
+) {
     let Ok(Some(buffered)) = timeout(SETUP, read_head(&mut tcp)).await else {
         let _ = tcp
             .write_all(
@@ -359,7 +419,7 @@ async fn serve(mut tcp: TcpStream, entry: &Entry, transport: &Transport, last: &
     let tunnel = OnceLock::new();
     let (driver, mut drivers) = mpsc::channel(1);
     let service = service_fn(|request| async {
-        let reply = match relay(request, entry, transport, &tunnel, &driver).await {
+        let reply = match relay(request, entry, transport, &tunnel, &driver, routing).await {
             Ok(reply) => reply,
             Err(Error::Timeout) => empty(StatusCode::GATEWAY_TIMEOUT),
             Err(Error::InvalidUri) => empty(StatusCode::BAD_REQUEST),
@@ -389,14 +449,9 @@ async fn serve(mut tcp: TcpStream, entry: &Entry, transport: &Transport, last: &
     let Ok(http1::Parts { io, read_buf, .. }) = serve_http.await else {
         return;
     };
-    if let Some(remote) = tunnel.into_inner() {
+    if let Some((mut upstream, prefix)) = tunnel.into_inner() {
         let mut client = io.into_inner();
-        let mut upstream = remote.io.into_inner();
-        if tokio::try_join!(
-            upstream.write_all(&read_buf),
-            client.write_all(&remote.read_buf)
-        )
-        .is_ok()
+        if tokio::try_join!(upstream.write_all(&read_buf), client.write_all(&prefix)).is_ok()
             && upstream.flush().await.is_ok()
         {
             let _ = copy_bidirectional(&mut client, &mut upstream).await;
@@ -521,18 +576,43 @@ async fn relay(
     transport: &Transport,
     tunnel: &OnceLock<Tunnel>,
     driver: &mpsc::Sender<Driver>,
+    routing: Option<&Direct>,
 ) -> Result<Reply, Error> {
     prepare(&mut request)?;
-    let (tls, auth) = transport.authenticated(entry).await?;
-    if request.method() == Method::CONNECT {
-        let target = request.uri().authority().ok_or(Error::InvalidUri)?;
-        let (status, upstream) =
-            bounded(SETUP, transport::tunnel(tls, target.as_str(), auth)).await?;
-        if tunnel_ready(status.as_u16()) {
-            tunnel.set(upstream).map_err(|_| Error::Upstream)?;
+    let target = request.uri().authority().ok_or(Error::InvalidUri)?;
+    let (tls, auth) = if let Some(route) = routing.filter(|r| r.profile.direct(Some(target.host())))
+    {
+        let stream = route.connect(target).await?;
+        if request.method() == Method::CONNECT {
+            tunnel
+                .set((stream, Bytes::new()))
+                .map_err(|_| Error::Upstream)?;
+            return Ok(empty(StatusCode::OK));
         }
-        return Ok(empty(status));
-    }
+        let path = request
+            .uri()
+            .path_and_query()
+            .ok_or(Error::InvalidUri)?
+            .clone();
+        *request.uri_mut() = hyper::Uri::builder()
+            .path_and_query(path)
+            .build()
+            .map_err(|_| Error::InvalidUri)?;
+        (stream, None)
+    } else {
+        let (stream, auth) = transport.authenticated(entry).await?;
+        if request.method() == Method::CONNECT {
+            let (status, upstream) =
+                bounded(SETUP, transport::tunnel(stream, target.as_str(), auth)).await?;
+            if tunnel_ready(status.as_u16()) {
+                tunnel
+                    .set((upstream.io.into_inner(), upstream.read_buf))
+                    .map_err(|_| Error::Upstream)?;
+            }
+            return Ok(empty(status));
+        }
+        (stream, auth)
+    };
 
     if let Some(auth) = auth {
         request

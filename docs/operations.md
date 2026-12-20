@@ -75,10 +75,36 @@ VLESS carries the existing HTTP, CONNECT and gateway TCP paths. It adds no UDP l
 
 Xray receives the settings on standard input. Concurrent streams for one link share a private Unix socket and process.
 The process ends after its last stream closes. A new process adds setup time to the next connection.
-If the helper fails, the request fails. No direct route is configured.
+If the helper fails, the PROXY request fails without a direct retry.
 
 Before downgrading to an HTTPS-only build, select an HTTPS route and remove VLESS entries.
 Keep a private pre-change catalog backup. Older builds reject catalogs containing VLESS links.
+
+## Configure routing profiles
+
+This feature requires the development build. Keep the proxy and gateway on the same image. Forwarding still requires a selected upstream.
+
+1. Open **Forwarding → Routing profiles**.
+2. Select **Add profile**. Enter a unique name of up to 64 UTF-8 bytes.
+3. Select a default route. Enter exceptions for the other route, one suffix per line.
+4. Assign profiles independently to **Published forwarding endpoints** (host and LAN), **Docker bridge** and individual WireGuard devices. Choose **No profile** for PROXY only.
+5. Select **Save routing**. A change closes existing forwarding sessions. Reconnect applications.
+6. Compare two destinations you control using the same client. Confirm the remote source address for each route. Repeat for each assigned listener or device.
+
+| Default | Exception | Result |
+| --- | --- | --- |
+| PROXY | `example.org` | The service connects directly to that domain and its subdomains. Other requests use the upstream. |
+| DIRECT | `example.org` | Only matching names use the upstream. Unrecognized traffic exits from the service network. |
+
+The panel accepts up to 32 profiles. Each profile allows up to 128 distinct ASCII or Punycode suffixes with 8,192 name bytes in total. The panel normalizes case, a trailing dot and an initial `*.`. A suffix such as `ru` covers all names below it. `example.org` excludes `badexample.org`. An empty list uses the default for every connection.
+
+**Choose PROXY by default when exposing the server address is unacceptable.** VPN routing uses the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the default. An application can supply a different name or reuse an existing connection for another site. These rules select routes and cannot enforce a site access policy.
+
+DIRECT uses public IPv4 TCP from the service. The client still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS uses the existing encrypted upstream policy. The ordinary HTTP proxy resolves DIRECT targets from the service network. PROXY failures never fall back to DIRECT.
+
+A new device key requires a new profile assignment. Refresh WireGuard status before editing devices. After a conflicting or uncertain save, reopen the dialog and verify the stored assignments.
+
+To restore proxy-only behavior, unassign every profile and save. Before downgrading to a build without routing support, also remove all profiles and save. Reopen the dialog to confirm it is empty. Keep the current device keys and revocations.
 
 ## Read upstream traffic
 
@@ -87,7 +113,7 @@ Keep the panel visible for two readings, normally 15 seconds apart. Each graph c
 A dash means the panel lacks two reliable samples. Zero means no bytes moved during the interval.
 Hiding the tab, a failed read, a counter decrease or a 30-second gap resets the rate history.
 
-Counters include proxy headers, tunnel data and route checks that use the forwarding stream.
+Counters include proxy headers, tunnel data and route checks that use the forwarding stream. DIRECT traffic contributes only to applicable device counters.
 They exclude outer transport overhead. They measure actual use, including gateway traffic.
 The graphs generate no speed-test traffic. Totals reset after restart, removal or link replacement.
 
@@ -262,7 +288,7 @@ The virtual resolver at `10.83.0.1` accepts DNS over UDP or TCP port 53.
 By default the proxy requests CONNECT to `1.1.1.1:443` through the selected upstream and verifies TLS for `cloudflare-dns.com`.
 [VPN DNS settings](#configure-vpn-dns) can select a different encrypted resolver. Deployment exclusions apply to both groups.
 
-New requests follow the committed upstream and configured failover policy. A switch can close existing streams. Keep the same profile.
+New TCP connections follow the [assigned routing profile](#configure-routing-profiles). PROXY uses the committed upstream and configured failover policy. A switch can close existing streams. Keep the same profile.
 If forwarding or its verified route is unavailable, tunneled requests fail without a direct fallback.
 The gateway cannot enforce policy on a disconnected client or traffic the client OS excludes from the tunnel.
 

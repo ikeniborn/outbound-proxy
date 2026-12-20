@@ -6,6 +6,7 @@ pub mod doh;
 pub mod failover;
 pub mod forward;
 pub mod health;
+mod hostname;
 mod internet;
 pub mod network;
 pub mod operations;

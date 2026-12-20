@@ -980,3 +980,31 @@ async fn edit_priority_and_vless_never_require_or_return_the_saved_uri() {
     assert_eq!(health["rows"][0]["protocol"], "VLESS");
     assert!(!health.to_string().contains("hidden.test"));
 }
+
+#[tokio::test]
+async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() {
+    let server = Fixture::new(None).await;
+    let path = "/api/routing";
+    server.get(path, "", 403).await;
+    let auth = server.session().await;
+    let mut edit = server.get(path, &auth, 200).await.json();
+    assert_eq!(edit["routing"]["profiles"], json!([]));
+    edit["routing"] = json!({
+        "profiles":[{"name":"proxy-most","default":"proxy","domains":["private.example"]},
+                    {"name":"direct-most","default":"direct","domains":["work.example"]}],
+        "published":"proxy-most","docker":"direct-most","devices":[]
+    });
+    let body = edit.to_string();
+    server.post(path, &body, "", 403).await;
+    server.post(path, &body, &auth, 200).await;
+    server.post(path, &body, &auth, 409).await;
+    let current = server.get(path, &auth, 200).await.json();
+    assert_eq!(current["routing"], edit["routing"]);
+    assert!(!server
+        .get("/api/state", &auth, 200)
+        .await
+        .body
+        .contains("private.example"));
+    server.post(path, &current.to_string(), &auth, 200).await;
+    assert_eq!(server.get(path, &auth, 200).await.json(), current);
+}

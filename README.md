@@ -103,7 +103,9 @@ WireGuard carries permitted public IPv4 TCP and protected DNS. IPv6, ICMP and ot
 
 ## How a request reaches its destination
 
-The proxy forwards each request through the selected provider. If that path fails, the request fails. The proxy never retries it or connects directly to the destination. A later request can use a new route after failover.
+By default, every request uses the selected provider. With [routing profiles](docs/operations.md#configure-routing-profiles), you can choose DIRECT for some destinations. The service then connects from its own network. WireGuard devices still use the tunnel to reach the service.
+
+A failed PROXY request never retries directly. A later request can use a new provider after failover.
 
 - [Architecture and data flow](docs/architecture.md) covers the components, routing decisions and recovery boundaries.
 - [Operations](docs/operations.md) covers the CLI, [traffic counters](docs/operations.md#read-upstream-traffic), [device speed limits](docs/operations.md#set-device-speed-limits) and [saved profiles](docs/operations.md#reopen-a-saved-profile).

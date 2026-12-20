@@ -1,4 +1,4 @@
-//! Route-bound gateway requests. Only the selected upstream can open a tunnel.
+//! Route-bound gateway requests with per-device TCP profiles.
 
 use crate::upstream::Stream;
 use crate::{
@@ -93,6 +93,7 @@ const DNS_LIMIT: usize = 32;
 
 struct Route {
     entry: Arc<Entry>,
+    routing: Arc<gateway_api::Routing>,
     dns: Pool,
 }
 
@@ -167,7 +168,7 @@ impl Gateway {
                 event.clear_ready_matching(Ready::WRITABLE);
             }
         };
-        let dst = match request {
+        let (peer, dst) = match request {
             Data::Dns { wire, .. } => {
                 let mut resolver =
                     Resolver::new(self.transport.clone(), route.entry.clone(), &self.policy)
@@ -192,17 +193,50 @@ impl Gateway {
             Data::Tcp { dst, .. } if dst.port() == 853 && route.entry.dns.block_dot => {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            Data::Tcp { dst, .. } => dst,
+            Data::Tcp { peer, dst } => (peer, dst),
         };
-        // Any data or EOF before the positive acknowledgement cancels TCP setup.
-        let tunnel = tokio::select! {
-            biased;
-            _ = stream.read_u8() => return Err(io::ErrorKind::InvalidData.into()),
-            result = open(&self.transport, &route.entry, dst) => result.map_err(io::Error::other)?,
+        let profile = route.routing.device(peer);
+        let inspect = profile.is_some_and(|p| !p.domains.is_empty());
+        let mut prefix = Vec::new();
+        let host = if inspect {
+            // The gateway waits for this grant before sending the first application bytes.
+            write_frame(&mut stream, &Ack::Tcp).await?;
+            crate::hostname::read(&mut stream, &mut prefix).await?
+        } else {
+            None
         };
-        write_frame(&mut stream, &Ack::Tcp).await?;
+        let connect = async {
+            if profile.is_some_and(|p| p.direct(host.as_deref())) {
+                // admit() already authorized this exact numeric destination.
+                let io = tokio::net::TcpStream::connect(dst).await?;
+                Ok(TunnelIo {
+                    io: Stream::direct(io),
+                    prefix: Bytes::new(),
+                })
+            } else {
+                open(&self.transport, &route.entry, dst)
+                    .await
+                    .map_err(io::Error::other)
+            }
+        };
+        tokio::pin!(disconnected);
+        let tunnel = if inspect {
+            tokio::select! {
+                biased;
+                _ = &mut disconnected => return Err(io::ErrorKind::ConnectionAborted.into()),
+                result = connect => result?,
+            }
+        } else {
+            let tunnel = tokio::select! {
+                biased;
+                _ = stream.read_u8() => return Err(io::ErrorKind::InvalidData.into()),
+                result = connect => result?,
+            };
+            write_frame(&mut stream, &Ack::Tcp).await?;
+            tunnel
+        };
         let _ = ready.send(Established::Tcp);
-        forward::bridge(stream, tunnel, disconnected).await;
+        forward::bridge(stream, tunnel, prefix.into(), disconnected).await;
         Ok(())
     }
 }
@@ -333,12 +367,12 @@ impl VpnRoutes {
         retired.shutdown().await;
     }
 
-    pub fn resume(&mut self, entry: Arc<Entry>) {
+    pub fn resume(&mut self, entry: Arc<Entry>, routing: Arc<gateway_api::Routing>) {
         let mut admission = self.admission.lock().unwrap();
         if admission
             .active
             .as_ref()
-            .is_some_and(|(route, _)| route.entry == entry)
+            .is_some_and(|(route, _)| route.entry == entry && route.routing == routing)
         {
             return;
         }
@@ -347,6 +381,7 @@ impl VpnRoutes {
         admission.active = Some((
             Arc::new(Route {
                 entry,
+                routing,
                 dns: Pool::default(),
             }),
             watch::channel(()).0,
@@ -374,6 +409,7 @@ pub(crate) mod tests {
 
     const PEER: Instance = Instance {
         id: 7,
+        key_fingerprint: [0; 32],
         nonce: [8; 16],
     };
 
@@ -394,7 +430,7 @@ pub(crate) mod tests {
     async fn forwarding_requires_a_bound_listener_and_the_same_route_can_recover() {
         let f = Fixture::new().await;
         let mut routes = VpnRoutes::default();
-        routes.resume(f.entry.clone());
+        routes.resume(f.entry.clone(), Default::default());
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("data");
         let socket = dir.join("proxy.sock");
@@ -414,17 +450,17 @@ pub(crate) mod tests {
         assert!(!first.id.is_empty());
         assert!(Arc::ptr_eq(&first.entry, &f.entry));
         assert!(!format!("{first:?}").contains("fixture"));
-        routes.resume(f.entry.clone());
+        routes.resume(f.entry.clone(), Default::default());
         assert_eq!(first.id, snapshot(&routes).unwrap().id);
         assert!(!first.paused.has_changed().unwrap());
         routes.pause();
         assert!(snapshot(&routes).is_none());
         assert!(first.paused.changed().await.is_err());
-        routes.resume(f.entry.clone());
+        routes.resume(f.entry.clone(), Default::default());
         let mut resumed = snapshot(&routes).unwrap();
         assert_ne!(first.id, resumed.id);
         let replacement = Fixture::new().await;
-        routes.resume(replacement.entry.clone());
+        routes.resume(replacement.entry.clone(), Default::default());
         assert!(resumed.paused.changed().await.is_err());
         let next = snapshot(&routes).unwrap();
         assert_ne!(resumed.id, next.id);
@@ -475,6 +511,78 @@ pub(crate) mod tests {
         client
     }
 
+    fn profiles(default: &str) -> Arc<gateway_api::Routing> {
+        Arc::new(serde_json::from_value(serde_json::json!({
+            "profiles":[{"name":"vpn","default":default,"domains":["example.org"]}],
+            "published":null, "docker":null,
+            "devices":[{"id":PEER.id,"key_fingerprint":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","profile":"vpn"}]
+        })).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_vpn_proxy_exception_replays_the_request_only_through_the_upstream() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone(), profiles("direct"));
+            let mut client = authorized(&routes, f.ca.transport(), "93.184.216.34:80");
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+            let payload = b"GET / HTTP/1.1\r\nHost: api.example.org\r\n\r\n";
+            client.write_all(payload).await.unwrap();
+            let mut proxy = f.proxy().await;
+            let headers = head(&mut proxy).await;
+            assert!(headers.starts_with("CONNECT 93.184.216.34:80 HTTP/1.1"));
+            assert!(authenticated(&headers));
+            proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            proxy.flush().await.unwrap();
+            assert_eq!(head(&mut proxy).await.as_bytes(), payload);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires 93.184.216.34 on loopback in an isolated network namespace"]
+    async fn direct_namespace_vpn_uses_tls_name_or_default_and_preserves_the_connection() {
+        within(async {
+            let f = Fixture::new().await;
+            let listener = tokio::net::TcpListener::bind("93.184.216.34:0")
+                .await
+                .unwrap();
+            let dst = listener.local_addr().unwrap().to_string();
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone(), profiles("proxy"));
+            let mut client = authorized(&routes, f.ca.transport(), &dst);
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+            let transport = f.ca.transport();
+            let (client, server) = tokio::join!(transport.tls("api.example.org", client), async {
+                f.ca.server("api.example.org")
+                    .accept(listener.accept().await.unwrap().0)
+                    .await
+            });
+            client.unwrap().write_all(b"abc").await.unwrap();
+            let mut buf = [0; 3];
+            server.unwrap().read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"abc");
+            routes.pause();
+            routes.drain().await;
+            routes.resume(f.entry.clone(), profiles("direct"));
+            let mut client = authorized(&routes, f.ca.transport(), &dst);
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+            client.write_all(b"\x01XX").await.unwrap();
+            listener
+                .accept()
+                .await
+                .unwrap()
+                .0
+                .read_exact(&mut buf)
+                .await
+                .unwrap();
+            assert_eq!(&buf, b"\x01XX");
+            f.no_extra_connections().await;
+        })
+        .await;
+    }
+
     async fn connect(
         f: &Fixture,
         client: &mut UnixStream,
@@ -506,7 +614,7 @@ pub(crate) mod tests {
             let transport = f.ca.transport();
             let mut off = authorized(&routes, transport.clone(), "1.1.1.1:443");
             assert_eq!(off.read(&mut [0]).await.unwrap(), 0);
-            routes.resume(f.entry.clone());
+            routes.resume(f.entry.clone(), Default::default());
             let mut first = authorized(&routes, transport.clone(), "1.1.1.1:443");
             let mut upstream = connect(&f, &mut first, "1.1.1.1:443").await;
             let mut pending = authorized(&routes, transport.clone(), "1.1.1.2:443");
@@ -516,14 +624,14 @@ pub(crate) mod tests {
             let mut rejected = authorized(&routes, transport.clone(), "8.8.8.8:443");
             assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
             assert_eq!(pending.read(&mut [0]).await.unwrap(), 0);
-            routes.resume(f.entry.clone());
+            routes.resume(f.entry.clone(), Default::default());
             first.write_u8(5).await.unwrap();
             assert_eq!(upstream.read_u8().await.unwrap(), 5);
             routes.pause();
             routes.drain().await;
             assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
             assert!(upstream.read_u8().await.is_err());
-            routes.resume(next.entry.clone());
+            routes.resume(next.entry.clone(), Default::default());
             let mut second = authorized(&routes, next.ca.transport(), "8.8.8.8:443");
             let mut new = connect(&next, &mut second, "8.8.8.8:443").await;
             second.shutdown().await.unwrap();
@@ -544,7 +652,7 @@ pub(crate) mod tests {
         within(async {
             let f = Fixture::new().await;
             let mut routes = VpnRoutes::default();
-            routes.resume(f.entry.clone());
+            routes.resume(f.entry.clone(), Default::default());
             let payload = vec![37u8; 65536];
             // Exercise both wake orders when final data and HUP arrive together.
             for _ in 0..8 {
@@ -573,6 +681,7 @@ pub(crate) mod tests {
             let (mut client, stream) = UnixStream::pair().unwrap();
             let entry = Arc::new(Route {
                 entry: f.entry.clone(),
+                routing: Default::default(),
                 dns: Pool::default(),
             });
             let (_active, paused) = watch::channel(());
@@ -607,7 +716,7 @@ pub(crate) mod tests {
         let f = Fixture::new().await;
         let transport = f.ca.transport();
         let mut routes = VpnRoutes::default();
-        routes.resume(f.entry.clone());
+        routes.resume(f.entry.clone(), Default::default());
         let mut first = authorized(&routes, transport.clone(), "1.1.1.1:443");
         let mut upstream = within(connect(&f, &mut first, "1.1.1.1:443")).await;
         let mut pending = authorized(&routes, transport, "8.8.8.8:443");
@@ -723,7 +832,7 @@ pub(crate) mod tests {
             let f = Fixture::new().await;
             let gate = gateway(f.ca.transport());
             let mut routes = VpnRoutes::default();
-            routes.resume(f.entry.clone());
+            routes.resume(f.entry.clone(), Default::default());
             let (mut first, _grant) = dns_request(&routes, gate.clone()).await;
             let mut server = dns_server(&f).await;
             dns_reply(&mut server, &mut first).await;
@@ -736,7 +845,7 @@ pub(crate) mod tests {
             let (mut pending, _) = dns_request(&routes, gate.clone()).await;
             assert!(pending.read_u8().await.is_err());
             let next = Fixture::new().await;
-            routes.resume(next.entry.clone());
+            routes.resume(next.entry.clone(), Default::default());
             let (mut third, _) = dns_request(&routes, gateway(next.ca.transport())).await;
             let mut server = dns_server(&next).await;
             dns_reply(&mut server, &mut third).await;
@@ -761,7 +870,7 @@ pub(crate) mod tests {
             "idle revoke",
             "idle timeout",
         ] {
-            routes.resume(f.entry.clone());
+            routes.resume(f.entry.clone(), Default::default());
             let (mut client, cancel) = dns_request(&routes, gate.clone()).await;
             let mut server = within(dns_server(&f)).await;
             if reason.starts_with("idle") {
@@ -801,6 +910,7 @@ pub(crate) mod tests {
         let (_client, stream) = UnixStream::pair().unwrap();
         let route = Arc::new(Route {
             entry: f.entry.clone(),
+            routing: Default::default(),
             dns: Pool::default(),
         });
         let (ready, _rx) = oneshot::channel();

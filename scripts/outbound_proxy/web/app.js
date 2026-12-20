@@ -122,6 +122,7 @@ async function request(path, data) {
     csrf = "";
     clearUpstreamRates();
     window.wireguard?.reset();
+    el("routing-dialog").close();
     el("panel").hidden = true;
     el("login").hidden = localSession;
     if (localSession) throw new Error("Local session expired. Reload this page to reopen the panel.");
@@ -509,3 +510,130 @@ async function reopen() {
   }
 }
 window.addEventListener("DOMContentLoaded", reopen);
+
+(() => {
+  const dialog = el("routing-dialog");
+  const list = el("routing-list");
+  const fields = el("routing-assignments");
+  const error = el("routing-error");
+  const save = el("routing-save");
+  let generation;
+  let profiles = [];
+  let assignments = [];
+
+  function options(rows = assignments) {
+    for (const {select} of rows) {
+      const selected = select.value;
+      select.replaceChildren(new Option("No profile · PROXY", ""));
+      for (const row of profiles) select.add(new Option(row.name.value.trim() || "New profile", row.id));
+      select.value = selected;
+    }
+    el("routing-add").disabled = profiles.length >= 32;
+  }
+
+  function assign(label, selected, device) {
+    const field = document.createElement("label");
+    const select = document.createElement("select");
+    field.append(label, select);
+    fields.append(field);
+    assignments.push({select, device});
+    options([{select}]);
+    select.value = profiles.find(row => row.name.value === selected)?.id || "";
+  }
+
+  function add(profile) {
+    const item = el("routing-profile").content.firstElementChild.cloneNode(true);
+    const name = item.querySelector("input");
+    const route = item.querySelector("select");
+    const domains = item.querySelector("textarea");
+    const row = {name, route, domains, id: String(Number(profiles.at(-1)?.id || 0) + 1)};
+    profiles.push(row);
+    name.value = profile.name;
+    route.value = profile.default;
+    domains.value = profile.domains.join("\n");
+    const describe = () => {
+      item.querySelector("span").textContent = route.value === "proxy" ? "DIRECT domains" : "PROXY domains";
+    };
+    describe();
+    route.onchange = describe;
+    name.oninput = () => options();
+    item.querySelector("button").onclick = () => {
+      if (assignments.some(a => a.select.value === row.id)) {
+        error.textContent = "Unassign this profile before removing it.";
+        error.hidden = false;
+        return;
+      }
+      error.hidden = true;
+      profiles = profiles.filter(p => p !== row);
+      item.remove();
+      options();
+    };
+    list.append(item);
+    options();
+    return name;
+  }
+
+  el("routing-add").onclick = () => add({name: "", default: "proxy", domains: []}).focus();
+  el("routing-edit").onclick = () => perform(async () => {
+    const edit = await request("/api/routing");
+    generation = edit.generation;
+    const routing = edit.routing;
+    profiles = [];
+    assignments = [];
+    list.replaceChildren();
+    fields.replaceChildren();
+    error.hidden = true;
+    for (const profile of routing.profiles) add(profile);
+    assign("Published forwarding endpoints", routing.published);
+    assign("Docker bridge", routing.docker);
+    await window.wireguard?.refresh();
+    if (!csrf) return;
+    const devices = window.wireguard?.devices();
+    for (const d of devices || routing.devices) {
+      const {id, key_fingerprint} = d;
+      const binding = routing.devices.find(b => b.id === id && b.key_fingerprint === key_fingerprint);
+      assign("VPN · " + (d.name || "Device #" + id), binding?.profile, {id, key_fingerprint});
+    }
+    el("routing-vpn-note").textContent = devices
+      ? "Replacing a device key resets its assignment. Saving removes obsolete assignments."
+      : "Refresh WireGuard status to see current devices. Existing assignments are retained.";
+    dialog.showModal();
+  });
+  el("routing-cancel").onclick = () => dialog.close();
+  dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+  dialog.onclose = () => {
+    list.replaceChildren();
+    fields.replaceChildren();
+    profiles = [];
+    assignments = [];
+  };
+  el("routing-form").onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const selected = a => profiles.find(p => p.id === a.select.value)?.name.value.trim() || null;
+    const routing = {
+      profiles: profiles.map(p => ({
+        name: p.name.value.trim(),
+        default: p.route.value,
+        domains: p.domains.value.split("\n").map(s => s.trim()).filter(Boolean)
+          .map(s => s.toLowerCase().replace(/^\*\./, "").replace(/\.$/, ""))
+      })),
+      published: selected(assignments[0]),
+      docker: selected(assignments[1]),
+      devices: assignments.filter(a => a.device && selected(a)).map(a => ({...a.device, profile: selected(a)}))
+    };
+    error.hidden = true;
+    save.disabled = dialog.inert = true;
+    try {
+      await request("/api/routing", {generation, routing});
+      dialog.close();
+      await perform(refresh);
+    } catch (failure) {
+      error.textContent = failure.message;
+      error.hidden = false;
+    } finally {
+      save.disabled = dialog.inert = false;
+    }
+  };
+  window.addEventListener("pagehide", () => dialog.close());
+})();

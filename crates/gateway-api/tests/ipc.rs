@@ -9,6 +9,7 @@ use tokio::{
 
 const PEER: Instance = Instance {
     id: 8,
+    key_fingerprint: [0; 32],
     nonce: [12; 16],
 };
 

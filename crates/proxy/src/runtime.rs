@@ -283,6 +283,7 @@ impl Management {
 
 struct Route {
     entry: Arc<Entry>,
+    routing: Arc<gateway_api::Routing>,
     docker: bool,
     sockets: Vec<(Arc<Listener>, Frontend)>,
 }
@@ -290,6 +291,7 @@ struct Route {
 impl Route {
     fn matches(&self, state: &State, network: &Network) -> bool {
         state.enabled
+            && self.routing.as_ref() == &state.routing
             && self.docker == (state.docker && network.docker_supported())
             && state.upstreams.iter().any(|entry| {
                 Some(&entry.name) == state.selected.as_ref()
@@ -371,15 +373,44 @@ impl Routes {
             ip: LOCAL,
             sources: vec![LOCAL.into()],
         };
+        // The in-container failover probe must always exercise the upstream.
         add(&local, &self.host)?;
+        let mut policy = self
+            .network
+            .vpn
+            .clone()
+            .unwrap_or_else(|| gateway_api::Policy {
+                dns: Ipv4Addr::UNSPECIFIED,
+                excluded: Vec::new(),
+            });
+        for endpoint in [&self.network.forward, &self.network.management]
+            .into_iter()
+            .chain(&self.network.client)
+        {
+            policy.excluded.push(endpoint.ip.into());
+            policy.excluded.extend(&endpoint.sources);
+        }
+        policy.excluded.extend(self.network.lan.map(Ipv4Net::from));
+        let routing = &state.routing;
         if self.network.forward.ip != LOCAL {
-            add(&self.network.forward, &self.host)?;
+            add(
+                &self.network.forward,
+                &self
+                    .host
+                    .with_profile(routing.profile(routing.published.as_deref()), &policy),
+            )?;
         }
         if let Some(client) = self.network.client.as_ref().filter(|_| state.docker) {
-            add(client, &self.client)?;
+            add(
+                client,
+                &self
+                    .client
+                    .with_profile(routing.profile(routing.docker.as_deref()), &policy),
+            )?;
         }
         Ok(Some(Route {
             entry: Arc::new(entry.clone()),
+            routing: Arc::new(state.routing.clone()),
             docker: state.docker && self.network.docker_supported(),
             sockets,
         }))
@@ -420,7 +451,7 @@ impl Routes {
                 }
             }
             if running && route.matches(state, &self.network) {
-                vpn.resume(route.entry.clone());
+                vpn.resume(route.entry.clone(), route.routing.clone());
                 return;
             }
         }

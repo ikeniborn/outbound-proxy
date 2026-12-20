@@ -33,10 +33,11 @@
           <div><dt>Configured forwarding</dt><dd id="enabled"></dd></div>
           <div><dt>Boot startup</dt><dd id="boot"></dd></div>
         </dl>
-        <small class="proxy-dns">HTTP proxy · The upstream resolves hostnames it receives. Apps can also resolve names locally.</small>
+        <small class="proxy-dns">HTTP proxy · The upstream resolves PROXY destinations. The service resolves DIRECT destinations. Apps can also resolve names locally.</small>
         <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
         <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
-          <button type="button" id="disable">Disable forwarding</button></div>
+          <button type="button" id="disable">Disable forwarding</button>
+          <button type="button" id="routing-edit">Routing profiles</button></div>
       </section>
       <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
         <div class="section-head">
@@ -135,6 +136,38 @@
       </section>
     </fieldset>
   </main>
+  <dialog id="routing-dialog" aria-labelledby="routing-title">
+    <form id="routing-form" method="post" autocomplete="off">
+      <h2 id="routing-title">Routing profiles</h2>
+      <p>PROXY uses the selected upstream. DIRECT connects from this server, including for devices inside the VPN.</p>
+      <p class="warning">Unknown names use the profile default. A hidden VPN hostname can bypass a PROXY exception if the default is DIRECT.</p>
+      <div class="section-head">
+        <h3>Profiles</h3>
+        <button type="button" id="routing-add">Add profile</button>
+      </div>
+      <div id="routing-list"></div>
+      <template id="routing-profile">
+        <fieldset>
+          <legend>Profile</legend>
+          <label>Name<input required maxlength="64" autocomplete="off"></label>
+          <label>Default route<select><option value="proxy">PROXY</option><option value="direct">DIRECT</option></select></label>
+          <label><span></span><textarea rows="3" spellcheck="false" autocapitalize="off" placeholder="example.org"></textarea></label>
+          <small>One domain per line, including subdomains. Up to 128 names in ASCII or Punycode.</small>
+          <button type="button">Remove profile</button>
+        </fieldset>
+      </template>
+      <h3>Assignments</h3>
+      <small>Without a profile, all connections use PROXY. VPN rules use visible TLS or HTTP names. VPN DNS still uses the upstream.</small>
+      <div id="routing-assignments"></div>
+      <small id="routing-vpn-note"></small>
+      <p id="routing-error" role="alert" class="warning" hidden></p>
+      <small>Saving changes closes active forwarding sessions. Applications must reconnect.</small>
+      <div class="dialog-actions">
+        <button type="button" id="routing-cancel">Cancel</button>
+        <button type="submit" class="primary" id="routing-save">Save routing</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="dns-dialog" aria-labelledby="dns-title">
     <form id="dns-form" method="post" autocomplete="off">
       <h2 id="dns-title">VPN DNS</h2>
