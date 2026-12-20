@@ -77,6 +77,9 @@ pub(crate) enum Command {
     },
     Remove {
         name: String,
+        #[arg(skip)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation: Option<String>,
     },
     Check {
         name: String,
@@ -108,7 +111,9 @@ impl Command {
             Self::Update { name, uri, .. } => {
                 !name.is_empty() && uri.as_ref().is_none_or(|s| !s.is_empty())
             }
-            Self::Use { name } | Self::Remove { name } | Self::Check { name } => !name.is_empty(),
+            Self::Use { name } | Self::Remove { name, .. } | Self::Check { name } => {
+                !name.is_empty()
+            }
             Self::Port { value } => (1024..=65535).contains(value),
             _ => true,
         };
@@ -145,7 +150,10 @@ impl Command {
             },
             Self::Priority { name, position } => Action::Priority { name, position },
             Self::Use { name } => Action::Use(name),
-            Self::Remove { name } => Action::Remove(name),
+            Self::Remove { name, generation } => match generation {
+                Some(generation) => Action::RemoveAt { name, generation },
+                None => Action::Remove(name),
+            },
             Self::Check { name } => Action::Check(name),
             Self::Port { .. } => Action::Port,
             Self::Docker { value } => Action::Docker(value),

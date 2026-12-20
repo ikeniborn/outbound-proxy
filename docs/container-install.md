@@ -165,7 +165,9 @@ Check status and compare the running image and port with the recorded settings.
 A visible active record can reflect the new settings. A visible pending record requires recovery.
 If management isolation fails, keep the service stopped.
 Wrapper status reports `recovery_required` for a pending transaction. The application CLI reports its own `recovery_pending` separately.
-The next installation, reconfiguration or rollback first attempts recovery. Removal can stop a pending deployment without restarting it.
+The next installation, reconfiguration or rollback first attempts recovery.
+If an interrupted upgrade disabled Docker clients, recovery can restore their previous access setting even after automatic creation of the **Default** VPN profile.
+If the catalog no longer matches either expected version, recovery skips this repair. Check Docker access and review later edits before changing it. Removal can stop a pending deployment without restarting it.
 A hard interruption can leave private bootstrap staging files. Preserve them for inspection.
 For a failed cleanup, retry on the same daemon. Cleanup checks the recorded container identity, label, image and stopped state.
 Do not remove unrelated containers.

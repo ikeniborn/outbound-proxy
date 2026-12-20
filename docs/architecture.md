@@ -127,7 +127,7 @@ The [gateway](../crates/gateway/src/) uses the same immutable image as the proxy
 | `/run/op-control/gateway.sock` | Gateway | The proxy reads status and manages peers for the local panel. |
 | `/run/op-data/proxy.sock` | Proxy | The gateway requests permitted TCP connections and DNS resolution. |
 
-The proxy serializes WireGuard activation with edits that could remove the final usable profile. It reads gateway status outside the catalog lock. The panel stops the gateway by revision after confirmation, then retries the rejected edit. A conflicting catalog edit leaves the gateway off. The data listener requires a usable committed profile even when an older gateway restores its enabled state first.
+The proxy serializes WireGuard activation with edits that could remove the final usable profile. It reads gateway status outside the catalog lock. The panel stops the gateway by revision after confirmation, then retries the rejected edit with the original catalog generation. The proxy checks that generation under the catalog lock, including for upstream removal. A conflicting catalog edit leaves the gateway off. The data listener requires a usable committed profile even when an older gateway restores its enabled state first.
 
 On startup, an enabled gateway without a usable profile needs a catalog upgrade. With upstreams available, the proxy archives inactive profiles privately and commits a single `Default` profile for `*` through the usual activation journal. Existing usable profiles take precedence. An unavailable gateway delays migration. An empty catalog cannot authorize device data.
 

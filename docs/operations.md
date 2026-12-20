@@ -140,7 +140,7 @@ DIRECT uses permitted public IPv4 TCP from the service. The device still sends t
 
 If an older installation has WireGuard on without a usable profile, startup creates **Default** with `*` and every upstream in catalog order. It keeps existing usable profiles unchanged. Before replacing inactive profiles it saves their rules in the private catalog as `routing-before-generation-<id>.json`. Keep that file private. If the catalog is empty, device traffic stays blocked. Add an upstream, save a profile and enable the rules.
 
-To return published endpoints and Docker clients to the selected upstream, click **Domain rules on**. If WireGuard is on, disabling rules or removing the last usable profile requires confirmation. Cancel to leave both settings unchanged. Confirm to disconnect every device before saving. CLI users must stop WireGuard from the panel first. If the save then fails, check both settings before retrying. WireGuard stays off until you enable it again. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
+To return published endpoints and Docker clients to the selected upstream, click **Domain rules on**. If WireGuard is on, disabling rules or removing the last usable profile requires confirmation. Cancel to leave both settings unchanged. Confirm to disconnect every device before saving. If the catalog changes during confirmation, refresh the status and review the upstream or profile before retrying. CLI users must stop WireGuard from the panel first. If the save then fails, check both settings before retrying. WireGuard stays off until you enable it again. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
 
 ## Read domain analytics
 
@@ -262,7 +262,7 @@ The proxy matches the DNS question first. Split DNS then chooses a provider with
 
 An empty or exhausted profile fails the query. A refused CONNECT stops the attempt. Check **Recent routing errors** for the VPN DNS failure. The domain analytics table excludes DNS queries.
 
-On upgrade, existing active profiles inherit a copy of the previously selected DNS policy. The next catalog commit saves the copies. Newly enabled profiles without a saved policy also start with the selected policy. Changing the global selection later preserves the profile policies.
+On upgrade, existing active profiles inherit a copy of the previously selected DNS policy. A profile or upstream edit can save these copies. Startup normalization and Docker access changes preserve the legacy profile format. Newly enabled profiles without a saved policy also start with the selected policy. Changing the global selection later preserves the profile policies.
 
 Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolver or router rule is required.
 

@@ -40,6 +40,10 @@ pub enum Action {
         position: usize,
     },
     Remove(String),
+    RemoveAt {
+        name: String,
+        generation: String,
+    },
     Docker(bool),
     Failover(bool),
     Port,
@@ -594,7 +598,9 @@ impl Owner {
     }
 
     pub async fn run(&self, action: Action) -> Result<View, Error> {
-        let (transition, enabled) = if self.vpn_installed() && matches!(action, Action::Remove(_)) {
+        let (transition, enabled) = if self.vpn_installed()
+            && matches!(action, Action::Remove(_) | Action::RemoveAt { .. })
+        {
             let guard = self.vpn_transition().await;
             (Some(guard), crate::wireguard::gateway_enabled().await)
         } else {
@@ -707,6 +713,11 @@ fn begin(
             activation::recover(store, routes)?;
         }
     }
+    // A confirmed VPN shutdown can span an edit in another panel. The
+    // original name alone no longer identifies the upstream in that case.
+    if let Action::RemoveAt { generation, .. } = &action {
+        current(store, generation)?;
+    }
     let source = store.current()?;
     // Boot normalization and the installer's Docker repair must not add
     // DNS fields that the previous image cannot read during rollback.
@@ -781,7 +792,7 @@ fn begin(
                 entry.name = next;
             }
         }
-        Action::Remove(name) => {
+        Action::Remove(name) | Action::RemoveAt { name, .. } => {
             let item = index(&state, &name)?;
             if state.selected.as_ref() == Some(&name) {
                 return Err(Error::SelectedUpstream);

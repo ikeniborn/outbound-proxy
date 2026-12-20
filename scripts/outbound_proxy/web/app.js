@@ -260,7 +260,9 @@ function rowFor(entry, index, entries) {
   addButton(t("Edit"), () => openEditor(entry.name));
   const remove = addButton(t("Remove"), () => {
     if (window.confirm(t("Remove upstream {0}?", entry.name))) {
-      mutate({action: "remove", name: entry.name});
+      const generation = routingPanel.generation();
+      if (!generation) return notice(t("Settings changed. Refresh status and try again."), true);
+      mutate({action: "remove", name: entry.name, generation});
     }
   });
   const cell = document.createElement("td");
@@ -382,7 +384,7 @@ async function saveWithVpnStop(path, data) {
   if (!view.available || !view.status) throw new Error(t("Could not verify WireGuard status. No routing changes were saved."));
   const current = view.dns_settings?.[0]?.generation;
   if (data.generation && current && current !== data.generation) {
-    throw new Error(t("Settings changed. Cancel and select Refresh profiles to see the latest version."));
+    throw new Error(t("Settings changed. Refresh status and try again."));
   }
   if (!view.status.enabled) return request(path, data);
   if (!window.confirm(t("This leaves no usable VPN profile. Turn off WireGuard and disconnect all devices before saving?"))) return null;

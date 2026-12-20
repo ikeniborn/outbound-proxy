@@ -1685,3 +1685,37 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
     "###,
     )
 }
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Preserve a concurrent upstream change after stopping WireGuard",
+        r###"
+      const original=window.fetch;
+      upstreams=[{name:"first",host:"one.example",port:443},{name:"next",host:"two.example",port:443}];
+      qa.status.enabled=true;
+      qa.dns_settings=[{generation:"empty"}];
+      const removals=[];
+      window.confirm=()=>true;
+      window.fetch=async(path,opts)=>{
+        if(path==="/api/action"){
+          const edit=JSON.parse(opts.body);
+          removals.push(edit);
+          if(qa.status.enabled) return Response.json({code:"vpn_active",error:"VPN active"},{status:409});
+          return Response.json({error:"Invalid proxy generation"},{status:409});
+        }
+        const response=await original(path,opts);
+        if(path==="/api/wireguard" && opts.method==="POST") qa.dns_settings=[{generation:"replacement"}];
+        return response;
+      };
+      await refresh();
+      click('[aria-label="Remove next"]');
+      if(!await until(()=>removals.length===2 && !$("#panel").disabled)) return false;
+      return posts.length===1 && !qa.status.enabled && removals.every(r=>r.generation==="empty")
+        && $("#notice").textContent.includes("Check WireGuard");
+    "###,
+    )
+}
