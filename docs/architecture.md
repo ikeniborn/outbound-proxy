@@ -38,7 +38,7 @@ If setup fails, the request fails. The relay never replays an interrupted reques
 
 ## Optional routing profiles
 
-The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
+The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
 
 With rules disabled, traffic uses the selected upstream. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
 
@@ -57,13 +57,17 @@ The [base Compose file](../compose.yaml) starts the proxy with a read-only root 
 | Caller | Path | Access boundary |
 | --- | --- | --- |
 | Host application | `127.0.0.1:18888` → `172.29.240.2:18888` | The host port can change. The container port stays fixed. |
-| Host browser | `127.0.0.1:18890` → `172.29.240.2:18890` | The panel can change routes. Keep it on loopback. |
+| Host browser | `127.0.0.1:18890` → `172.29.240.2:18890` | The panel can change routes and reveal provider credentials. Keep it on loopback. |
 | Container CLI | `/tmp/outbound-proxy/control.sock` | Private socket inside the proxy container. |
 | LAN client | Host LAN address and configured forwarding port | Optional host policy restricts the source subnet. |
 | Docker client | `172.29.241.2:18888` on `outbound-proxy-clients` | Requires the deployment option, attachment to the internal bridge and enabled Docker forwarding. |
 | WireGuard client | Configured host IPv4 address, UDP 51821 by default | Optional gateway on native Linux Engine. Only its UDP endpoint needs router forwarding. |
 
 The browser opens a local session with an HTTP-only cookie and a CSRF token. The [panel](../crates/proxy/src/panel.rs), [CLI](../crates/proxy/src/control.rs) and automatic checks share an [operation owner](../crates/proxy/src/operations.rs). This gives all three paths the same validation and commit rules. Public views omit provider credentials.
+
+The local session grants access to saved links. **Show** sends a same-origin `POST /api/upstream/uri` with the upstream name and catalog generation.
+The owner checks the committed generation under the catalog lock and rejects pending recovery. Only this request returns one full URI in a no-store response.
+The editor discards stale replies and excludes the read-only preview from updates. The language selector stores only `en` or `ru` under `panel-language` in local storage.
 
 The base proxy runs as UID 10001 without a Docker socket. Optional [inventory](container-install.md#docker-clients-and-inventory) starts a separate helper as UID 10002. The bootstrap process drops privileges before starting the panel. The helper inspects the configured network. Access to the Docker socket is privileged even with a read-only mount.
 
@@ -98,10 +102,17 @@ The first passing eligible candidate wins. If no candidate passes, the current s
 | --- | --- | --- |
 | [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. HTTPS measures CONNECT through verified TLS. VLESS requires an end-to-end HTTPS probe. | Updates the panel and informs profile priority. It preserves the global selection. |
 | Route validation | Selection, activation and the failover scheduler check CONNECT and an HTTPS response from `example.com`. | Can reject a candidate or commit a verified replacement. |
+| Profile choices | The authenticated health response uses the live routing snapshot and the same candidate ordering as forwarding. | Shows the first candidate for each active profile, including a retry warning if all members previously failed. |
+| [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes on the VPN, published and Docker paths. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
 | [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |
 
 A rename keeps the same link counters. Restarting the process, removing an entry or replacing its link resets the corresponding totals. A hidden panel or a gap in readings can reset the graph while the service continues counting.
+
+[Domain analytics](../crates/proxy/src/analytics.rs) uses a shared in-memory list of at most 500 routes ordered by last use.
+Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
+The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
+The browser fetches rows only when the block is open. It persists no analytics data.
 
 ## Optional WireGuard gateway
 

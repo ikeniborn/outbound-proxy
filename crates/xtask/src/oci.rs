@@ -35,6 +35,7 @@ pub fn assets() -> Result<BTreeMap<String, Vec<u8>>> {
             "web",
             &[
                 "app.js",
+                "language.js",
                 "index.html",
                 "style.css",
                 "wireguard.js",

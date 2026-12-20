@@ -44,6 +44,7 @@ pub(crate) const HEAD_LIMIT: usize = 32768;
 pub struct Transport {
     tls_connector: TlsConnector,
     pub(crate) channels: Arc<Channels>,
+    pub(crate) analytics: Arc<crate::analytics::Analytics>,
     errors: Arc<Mutex<VecDeque<serde_json::Value>>>,
 }
 
@@ -78,15 +79,7 @@ impl Transport {
         profile: Option<&gateway_api::Profile>,
         reason: &str,
     ) {
-        let host = if host.len() <= 254
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        {
-            host
-        } else {
-            ""
-        };
+        let host = crate::analytics::safe_host(host);
         let mut errors = self.errors.lock().unwrap();
         if errors.len() == 100 {
             errors.pop_back();
@@ -102,15 +95,11 @@ impl Transport {
         self.errors.lock().unwrap().clone()
     }
 
-    /// Try only profile members, in catalog order within each availability group.
-    /// A failed measurement lowers priority but cannot permanently disable a route.
-    pub(crate) async fn prepare_profile(
+    pub(crate) fn profile_candidates<'a>(
         &self,
-        entries: &[Entry],
+        entries: &'a [Entry],
         members: &[String],
-        target: Option<&str>,
-        budget: Duration,
-    ) -> Result<Prepared, Error> {
+    ) -> Vec<(bool, &'a Entry, Arc<crate::upstream::Channel>)> {
         let mut candidates: Vec<_> = entries
             .iter()
             .filter(|entry| members.contains(&entry.name))
@@ -120,6 +109,20 @@ impl Transport {
             })
             .collect();
         candidates.sort_by_key(|(unavailable, ..)| *unavailable);
+        candidates
+    }
+
+    /// Try only profile members, in catalog order within each availability group.
+    /// A failed measurement lowers priority but cannot permanently disable a route.
+    pub(crate) async fn prepare_profile<'a>(
+        &self,
+        entries: &'a [Entry],
+        route: &mut crate::analytics::Attempt<'a>,
+        target: Option<&str>,
+        budget: Duration,
+    ) -> Result<Prepared, Error> {
+        let members = &route.profile.ok_or(Error::InvalidSettings)?.upstreams;
+        let candidates = self.profile_candidates(entries, members);
         let deadline = Instant::now() + budget;
         let mut last = Error::Upstream;
         let count = candidates.len();
@@ -128,6 +131,12 @@ impl Transport {
             if remaining.is_zero() {
                 return Err(Error::Timeout);
             }
+            // Reaching the next candidate proves that the previous setup failed.
+            // The caller records the last attempt once the response is known.
+            if route.upstream.is_some() {
+                self.analytics.record(route, false);
+            }
+            route.upstream = Some(&entry.name);
             let attempt = async {
                 let (stream, auth) = self.authenticated(entry).await?;
                 let Some(target) = target else {
@@ -182,6 +191,7 @@ impl Transport {
         Ok(Self {
             tls_connector: TlsConnector::from(Arc::new(config)),
             channels: Arc::default(),
+            analytics: Arc::default(),
             errors: Arc::default(),
         })
     }
@@ -383,9 +393,27 @@ mod tests {
                 entry("two", backup.local_addr().unwrap()),
             ];
             transport.channels.sync(&entries);
-            let members = ["two".to_owned(), "one".to_owned()];
-            let open =
-                || transport.prepare_profile(&entries, &members, Some("example.com:443"), SETUP);
+            let profile = gateway_api::Profile {
+                name: "example".into(),
+                domains: vec!["example.com".into()],
+                upstreams: vec!["two".into(), "one".into()],
+            };
+            let open = async || {
+                let mut route = crate::analytics::Attempt {
+                    source: "Docker",
+                    host: "example.com",
+                    profile: Some(&profile),
+                    upstream: None,
+                };
+                let result = transport
+                    .prepare_profile(&entries, &mut route, Some("example.com:443"), SETUP)
+                    .await;
+                transport.analytics.record(
+                    &route,
+                    matches!(result, Ok(Prepared::Tunnel(StatusCode::OK, ..))),
+                );
+                result
+            };
             let reply = async |server: &tokio::net::TcpListener, status: u16| {
                 let mut tls = ca
                     .server("127.0.0.1")
@@ -405,6 +433,12 @@ mod tests {
                 reply(&backup, 200).await;
             });
             assert!(matches!(result, Ok(Prepared::Tunnel(StatusCode::OK, ..))));
+            let rows = serde_json::to_value(transport.analytics.rows()).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 2);
+            assert_eq!(rows[0]["upstream"], "two");
+            assert_eq!(rows[0]["successes"], 1);
+            assert_eq!(rows[1]["upstream"], "one");
+            assert_eq!(rows[1]["failures"], 1);
             let (result, ()) = tokio::join!(open(), reply(&backup, 403));
             assert!(matches!(
                 result,

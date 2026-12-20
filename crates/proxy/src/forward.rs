@@ -100,13 +100,11 @@ impl Frontend {
     ) -> Self {
         Self {
             slots: self.slots.clone(),
-            routing: routes.rules.enabled.then(|| {
-                Arc::new(Routing {
-                    routes: routes.clone(),
-                    policy: policy.clone(),
-                    source,
-                })
-            }),
+            routing: Some(Arc::new(Routing {
+                routes: routes.clone(),
+                policy: policy.clone(),
+                source,
+            })),
         }
     }
 
@@ -423,21 +421,43 @@ async fn serve(
     let (driver, mut drivers) = mpsc::channel(1);
     let service = service_fn(|request: Request<Incoming>| async {
         let connect = request.method() == Method::CONNECT;
-        let host = routing.and_then(|_| request.uri().host().map(str::to_owned));
-        let reply = match relay(request, entry, transport, &tunnel, &driver, routing).await {
+        let host = request.uri().host().unwrap_or_default().to_owned();
+        let enabled = routing.filter(|r| r.routes.rules.enabled);
+        let profile = enabled.and_then(|r| r.routes.rules.matching(&host));
+        let selected = routing
+            .filter(|_| enabled.is_none())
+            .map(|_| transport.channels.current_name(entry));
+        let mut attempt = crate::analytics::Attempt {
+            source: routing.map_or("", |r| r.source),
+            host: &host,
+            profile,
+            upstream: selected.as_deref(),
+        };
+        let reply = match relay(
+            request,
+            entry,
+            transport,
+            &tunnel,
+            &driver,
+            enabled,
+            &mut attempt,
+        )
+        .await
+        {
             Ok(reply) => reply,
             Err(Error::Timeout) => empty(StatusCode::GATEWAY_TIMEOUT),
             Err(Error::InvalidUri) => return Ok(empty(StatusCode::BAD_REQUEST)),
             Err(_) => empty(StatusCode::BAD_GATEWAY),
         };
-        if let (Some(route), Some(host)) = (routing, host) {
+        // The private failover probe has no external listener context.
+        if let Some(route) = routing {
             let status = reply.status();
-            if (connect && !status.is_success())
+            let failed = (connect && !status.is_success())
                 || status.is_server_error()
                 || status == StatusCode::FORBIDDEN
-                || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
-            {
-                let profile = route.routes.rules.matching(&host);
+                || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+            transport.analytics.record(&attempt, !failed);
+            if failed && enabled.is_some() {
                 transport.record_failure(route.source, &host, profile, &status.to_string());
             }
         }
@@ -586,24 +606,25 @@ pub fn prepare<B>(request: &mut Request<B>) -> Result<(), Error> {
     Ok(())
 }
 
-async fn relay(
+async fn relay<'a>(
     mut request: Request<Incoming>,
     entry: &Entry,
     transport: &Transport,
     tunnel: &OnceLock<Tunnel>,
     driver: &mpsc::Sender<Driver>,
-    routing: Option<&Routing>,
+    routing: Option<&'a Routing>,
+    attempt: &mut crate::analytics::Attempt<'a>,
 ) -> Result<Reply, Error> {
     prepare(&mut request)?;
     let target = request.uri().authority().ok_or(Error::InvalidUri)?;
     let connect = request.method() == Method::CONNECT;
     let mut member = None;
     let (tls, auth) = if let Some(route) = routing {
-        if let Some(profile) = route.routes.rules.matching(target.host()) {
+        if attempt.profile.is_some() {
             match transport
                 .prepare_profile(
                     &route.routes.entries,
-                    &profile.upstreams,
+                    attempt,
                     connect.then_some(target.as_str()),
                     SETUP,
                 )

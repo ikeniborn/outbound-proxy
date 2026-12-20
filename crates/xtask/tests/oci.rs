@@ -33,13 +33,14 @@ fn add(tar: &mut Tar, path: &str, mode: u32, kind: EntryType, data: &[u8]) {
     tar.append_data(&mut header, path, data).unwrap();
 }
 
-const ASSETS: [(&str, &str); 8] = [
+const ASSETS: [(&str, &str); 9] = [
     (
         "licenses/xray-license.txt",
         "docs/security/xray-license.txt",
     ),
     ("web/index.html", "scripts/outbound_proxy/web/index.html"),
     ("web/style.css", "scripts/outbound_proxy/web/style.css"),
+    ("web/language.js", "scripts/outbound_proxy/web/language.js"),
     ("web/app.js", "scripts/outbound_proxy/web/app.js"),
     (
         "web/wireguard.js",

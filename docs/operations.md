@@ -2,7 +2,7 @@
 
 Open [the local panel](http://127.0.0.1:18890/) on the Docker host or use the container CLI.
 Both act on the same live catalog. Keep management private to the host.
-Local access can change routes. Do not expose the panel through a reverse proxy or shared port.
+**Local access can change routes and reveal saved credentials.** Do not expose the panel through a reverse proxy or shared port.
 
 ## Add an upstream and verify the route
 
@@ -50,7 +50,13 @@ The panel remains available when forwarding is disabled. The upstream list's **C
 
 The separate [WireGuard internet check](#check-internet-from-the-wireguard-card) requires an active route.
 
-Select **Edit** to rename an entry. Leave the URI blank to preserve the link.
+Select **English** or **Русский** in the header. The browser stores only the language preference for this feature.
+The default is English. The language setting leaves catalog values and WireGuard configuration files unchanged.
+
+Select **Edit** to rename an entry. The dots indicate a saved link. Change only the name to preserve it.
+Select **Show** to request the full HTTPS or VLESS URI. Anyone with local panel access can read the credentials.
+Avoid screen sharing and browser network captures. The saved preview is read-only. **Hide**, closing the dialog, hiding the tab or waiting 30 seconds clears it.
+To replace the URI, hide the preview and paste a new value. The button then shows the replacement.
 The saved selection, priority and VPN DNS policy follow the new name. An active VPN route refresh can reconnect device flows.
 A duplicate name rejects the entire edit. Replacing the active URI while forwarding requires a successful check.
 
@@ -84,10 +90,10 @@ Keep a private pre-change catalog backup. Older builds reject catalogs containin
 
 Domain rules are off by default, including after an upgrade. The service uses the selected upstream until you enable rules. Every VPN device, published host or LAN endpoint and Docker bridge client then uses the same profiles.
 
-1. Open **Forwarding → Routing profiles**. Select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
-2. Enter one domain per line. For example, enter `example.org` in **Work** and `*.ru` in **Regional**.
-3. Under **Upstreams**, assign each catalog entry to one profile. Assign multiple entries to **Work** for redundancy. Use **Priority** in the catalog to order them.
-4. Select **Enable domain rules** and **Save routing**. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Saving drafts while rules are off keeps connections open. After a conflicting or uncertain save, reopen the dialog and check the saved rules.
+1. In **Routing profiles**, select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
+2. Separate domains with commas or new lines. For example, enter `example.org` in **Work**. Select one or more upstreams and choose **Save profile**.
+3. Save **Regional** separately with `*.ru`. Assign every remaining upstream to a profile. To transfer an upstream, edit its destination profile, select the upstream and confirm the move. A profile without members retains its rules and fails matching requests.
+4. Click **Domain rules off** to turn the rules on. Confirm the change. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Drafts saved while rules are off keep connections open. After a conflict, cancel the edit and select **Refresh profiles** before retrying.
 5. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
 
 | Destination | Route with these rules enabled |
@@ -100,6 +106,9 @@ To proxy all remaining traffic, add `*` on its own line to one profile. Use `*` 
 
 For example, add a third profile named **Default** with `*`. Work and Regional keep their domains. Default handles other names, IP addresses and unknown VPN names. Without `*`, these use DIRECT. An unavailable Work profile still fails its requests. The service never retries those requests through Default.
 
+You can paste `*.com, *.ai` into one field. Use `*.telegram.org` with a dot after the star.
+The editor also displays previously saved bare suffixes with a leading `*.`. The single rule `*` stays distinct.
+
 The panel allows up to 32 profiles. Each accepts 128 ASCII or Punycode domains and up to 8,192 domain bytes. Case, a trailing dot and a leading `*.` do not change the match. A rule includes the name and its subdomains. Adding `home.ru` and `*.ru` together fails in either order, even in different profiles.
 
 When rules are enabled, choose a profile in **Add upstream**. The service saves the new upstream and its membership together. The equivalent CLI command for a profile named Work is
@@ -110,13 +119,45 @@ sudo docker exec -it outbound-proxy-proxy-1 outbound-proxy add reserve --profile
 
 A rename preserves membership. Removing the last member leaves the rule in place. An empty or unreachable profile fails matching requests. The service tries only members of that profile. It prefers entries without known failures in catalog order. Setup can retry before application data is sent. The service never replays an HTTP request or falls back to DIRECT on proxy failure.
 
-Open **Recent routing errors** in the routing dialog. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Reopen to refresh. A service restart clears the log. It excludes request paths, bodies, headers and credentials.
+The arrows on each profile show catalog priority. Use **Priority** in **Upstreams** to change it.
+With three members, the service tries those without known failures first, in catalog order. It tries the others last.
+A recovered first choice regains priority for new connections. The service does not migrate open streams.
+With one member, there is no backup. A failure cannot select another profile. Global **Automatic failover** controls the selected upstream separately.
+
+With rules and forwarding on, check **First choice for new connections** under **Forwarding** or on the profile itself.
+The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
+**Retry** means that every member has a known failure. The service can still try those members in priority order.
+**No upstream** means the profile has no members. **No data** means a current choice is unavailable.
+The global selection still handles VPN DNS and service checks. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
+
+Open **Recent routing errors** in **Routing profiles**. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Choose **Refresh profiles** to update the log. A service restart clears it. It excludes request paths, bodies, headers and credentials.
 
 **DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
 
 DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS keeps the selected upstream and its encrypted resolver policy. The HTTP proxy resolves DIRECT names from the service network.
 
-To restore the selected upstream for all requests, clear **Enable domain rules** and save. Before downgrading to a build without routing support, also unassign the upstreams and remove all profiles. Save and reopen the dialog to confirm it is empty.
+To restore the selected upstream for all requests, click **Domain rules on** and confirm. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
+
+## Read domain analytics
+
+1. Open **Domain analytics** and choose **Show**. The panel refreshes every 15 seconds while visible.
+2. Enter a domain, input, profile or upstream in the filter. The totals reflect the visible rows. Unknown names do not increase the domain count.
+3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The time uses the browser's local clock settings.
+4. To discard all rows, choose **Clear analytics** and confirm. This also clears hidden rows. The separate routing error log remains available.
+
+Each row groups a destination name, input (VPN, Published or Docker), profile and actual exit.
+If setup fails through one upstream and succeeds through a backup, the first row records an error and the backup records a success.
+**DIRECT** identifies an attempt from the service. **No upstream** identifies a failed match to an empty profile.
+**Global selection** identifies traffic with domain rules off. Names reflect each attempt, so renames can produce separate rows.
+
+Counts cover completed setup attempts for VPN TCP and CONNECT, and responses or forwarding errors for ordinary HTTP.
+A refused tunnel, a setup failure or HTTP 403, 407 or 5xx counts as an error. Success does not guarantee a completed download.
+DNS, health checks and internal probes are excluded. With rules off, VPN skips name inspection. Hidden or missing VPN names appear as **Unknown name**.
+
+**Anyone with panel access can see recent destinations.** Keep access private.
+The service collects data even when the block is closed. It keeps up to 500 recently used routes in memory for a rolling 24 hours.
+Counts expire by minute, including on active routes. New routes can evict older ones sooner. A service restart clears all rows.
+Analytics excludes request paths, query strings, credentials, headers, payloads and device identifiers.
 
 ## Read upstream traffic
 
@@ -238,7 +279,7 @@ With WireGuard installed, [automatic failover](#automatic-failover) requires ide
 
 This check measures the active resolver path and HTTPS exit on the server. Test each device separately.
 
-1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** under **Forwarding**.
+1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** or **Global selection · VPN DNS** under **Forwarding**.
 2. Check that WireGuard is **On** and **Proxy forwarding** is **Ready**. Ready means the proxy has a committed forwarding route.
 3. Select **Check internet** once. **Checking…** clears the previous IP. Allow up to 15 seconds for the server check. Device controls remain available.
 4. Read **Last check**. A pass shows the tested upstream, the public exit IPv4 address, elapsed milliseconds and local completion time.
