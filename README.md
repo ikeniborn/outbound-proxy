@@ -88,7 +88,7 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Rename a link | Choose **Edit** and change only the name. The masked URI, priority and VPN DNS policy stay in place. |
 | Inspect a saved link | Choose **Edit** and **Show**. The complete link includes credentials. **Hide** clears the preview. |
 | Save one routing profile | Use **Routing profiles → Add profile** or **Edit**. Enter domains separated by commas or new lines, select upstreams and choose **Save profile**. |
-| Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. The global selection still handles VPN DNS. |
+| Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. VPN DNS follows the same profile order. Choose its provider in **Routing profiles → Edit → VPN DNS**. |
 | Trace a domain | Open [**Domain analytics**](docs/operations.md#read-domain-analytics). Filter by domain to see attempts through each upstream or DIRECT in the last 24 hours. |
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
 | Change the global selection | Choose **Select**. A route change can close existing connections. |
@@ -96,13 +96,13 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
 
 For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. When `office` recovers, choose **Select** to return.
-With WireGuard installed, [automatic failover](docs/operations.md#automatic-failover) skips entries with different VPN DNS settings.
+With WireGuard installed, [automatic failover](docs/operations.md#automatic-failover) skips entries with different per-upstream DNS settings for the global selection. Profile members share one resolver policy.
 
 ## Connect other clients
 
 - **Docker containers** use the [dedicated client bridge](docs/container-install.md#docker-clients-and-inventory). The standard address is `http://172.29.241.2:18888`. Inside a client container, `127.0.0.1` points to that container.
 - **Other computers** can use a permitted LAN address after you configure forwarding on [Linux](docs/container-install.md#lan-forwarding-on-linux-engine), [Windows](docs/windows-lan.md) or [macOS](docs/container-install.md#lan-forwarding-on-macos-desktop).
-- **Remote devices** can use the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) on Linux Engine. [Enroll each device](docs/operations.md#connect-one-wireguard-device) with a QR code or profile. Forward only the gateway's UDP port at the router. Keep TCP 18888 and 18890 private.
+- **Remote devices** can use the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) on Linux Engine. Enable domain rules with at least one profile containing both a domain or `*` and an upstream. [Enroll each device](docs/operations.md#connect-one-wireguard-device) with a QR code or profile. Forward only the gateway's UDP port at the router. Keep TCP 18888 and 18890 private.
 
 WireGuard carries permitted public IPv4 TCP and protected DNS. IPv6, ICMP and other UDP traffic, including QUIC, are blocked.
 [VPN DNS policies](docs/operations.md#configure-vpn-dns) apply to WireGuard clients. Ordinary HTTP proxy applications can still resolve names locally.

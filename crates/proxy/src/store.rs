@@ -192,7 +192,7 @@ impl Directory {
             .ok_or(Error::InvalidGeneration)?;
         let mut bytes = Zeroizing::new(Vec::new());
         file.read_to_end(&mut bytes)?;
-        crate::catalog::decode(&bytes)
+        crate::catalog::decode_stored(&bytes)
     }
 
     fn fresh(&self) -> Result<bool, Error> {
@@ -256,6 +256,10 @@ impl Store {
     }
 
     pub fn read(&self, id: &str) -> Result<State, Error> {
+        Ok(self.read_stored(id)?.with_inherited_dns())
+    }
+
+    pub(crate) fn read_stored(&self, id: &str) -> Result<State, Error> {
         self.root.directory(&generation(id)?)?.state()
     }
 
@@ -263,6 +267,19 @@ impl Store {
         #[cfg(test)]
         activation_faults::check(c"current", activation_faults::Step::RecoverySync)?;
         Ok(self.root.0.sync_all()?)
+    }
+
+    // A catch-all needs every upstream. Keep inactive assignments privately
+    // before replacing them and pruning their generation.
+    pub(crate) fn preserve_routing(
+        &self,
+        id: &str,
+        rules: &gateway_api::Routing,
+    ) -> Result<(), Error> {
+        generation(id)?;
+        let name = CString::new(format!("routing-before-{id}.json"))
+            .map_err(|_| Error::InvalidGeneration)?;
+        self.root.write(&name, rules)
     }
 
     pub fn stage(&self, state: &State) -> Result<String, Error> {

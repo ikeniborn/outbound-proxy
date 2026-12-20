@@ -482,6 +482,14 @@ impl Routes {
                     route.entry = Arc::new(selected.clone());
                 }
             }
+            // Only a DNS-only profile edit can replace the snapshot here.
+            // Domain and membership changes require a forwarding cutover.
+            if state.routing.enabled
+                && route.routing.rules != state.routing
+                && route.routing.rules.same_routes(&state.routing)
+            {
+                route.routing = Arc::new(ProfileRoutes::from_state(state));
+            }
             if running && route.matches(state, &self.network) {
                 vpn.resume(route.entry.clone(), route.routing.clone());
                 return;

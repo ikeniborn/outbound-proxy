@@ -216,7 +216,7 @@ impl Origins {
 }
 
 use crate::{
-    gateway::{device, edit, enroll, panel, secret, state, toggle, Peer},
+    gateway::{device, edit, enroll, fixture_route, panel, secret, state, toggle, Peer},
     oci, rehearsal as site,
 };
 use serde_json::{json, Value};
@@ -645,10 +645,17 @@ fn delayed(peer: &Peer, fixture: &Fixture, change: impl FnOnce() -> Result) -> R
     )
 }
 
-fn routes(id: &str, peer: &Peer, fixture: &Fixture, p: &mut Value, observer: &Observer) -> Result {
+fn routes(
+    browser: &crate::browser::Browser,
+    id: &str,
+    peer: &Peer,
+    fixture: &Fixture,
+    p: &mut Value,
+    observer: &Observer,
+) -> Result {
     let lab = &fixture.1;
     lab.invalid_upstream.store(true, SeqCst);
-    cli(id, &["add", "invalid"], load::THIRD)?;
+    cli(id, &["add", "invalid", "--profile", "Reserve"], load::THIRD)?;
     let before = lab.bad_tls.load(SeqCst);
     let result = command(&["docker", "exec", id, "outbound-proxy", "use", "invalid"]).output()?;
     require(
@@ -658,11 +665,14 @@ fn routes(id: &str, peer: &Peer, fixture: &Fixture, p: &mut Value, observer: &Ob
         "Invalid upstream was not rejected",
     )?;
     transfer(Some(peer), "https", "retained", 26443)?;
-    routed_dns(peer, fixture, 26443)?;
     delayed(peer, fixture, || {
         cli(id, &["use", "second"], "")?;
         Ok(())
     })?;
+    // The global selection must not override a profile for TCP or DNS.
+    transfer(Some(peer), "https", "profile-retained", 26443)?;
+    routed_dns(peer, fixture, 26443)?;
+    fixture_route(browser, Some("second"))?;
     transfer(Some(peer), "https", "switched", 26444)?;
     p["second_exit"] = 26444.into();
     routed_dns(peer, fixture, 26444)?;
@@ -703,6 +713,7 @@ fn routes(id: &str, peer: &Peer, fixture: &Fixture, p: &mut Value, observer: &Ob
             .output()?,
         "Reset active checks",
     )?;
+    fixture_route(browser, Some("first"))?;
     transfer(Some(peer), "https", "alternate", 26443)?;
     routed_dns(peer, fixture, 26443)?;
     cli(id, &["failover", "off"], "")?;
@@ -1082,6 +1093,7 @@ pub(crate) fn connect(image: &str, report: &mut Value) -> Result {
         "Disabled gateway authenticated a peer",
     )?;
     drop(disabled);
+    fixture_route(&browser, Some("first"))?;
     toggle(&browser, true)?;
     let one = Peer::import("qa1", &first, &status)?;
     let two = Peer::import("qa2", &second, &status)?;
@@ -1102,7 +1114,7 @@ pub(crate) fn connect(image: &str, report: &mut Value) -> Result {
     eprintln!("Checking HTTP, TLS, allowed and refused TCP and protected DNS");
     protocols(&one, &fixture, &mut p)?;
     eprintln!("Checking manual selection, TLS rejection, outage, failover and forwarding");
-    routes(&proxy, &one, &fixture, &mut p, &proxy_view)?;
+    routes(&browser, &proxy, &one, &fixture, &mut p, &proxy_view)?;
     eprintln!("Checking live isolation controls");
     isolation(&one, &two, &fixture, &mut p)?;
     eprintln!("Checking concurrent revocation and delayed responses");

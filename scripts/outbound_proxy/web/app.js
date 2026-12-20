@@ -137,6 +137,7 @@ async function request(path, data) {
   if (!response.ok) {
     const error = new Error(t(result.error) || t("Request failed."));
     error.status = response.status;
+    error.code = result.code;
     throw error;
   }
   return result;
@@ -259,7 +260,9 @@ function rowFor(entry, index, entries) {
   addButton(t("Edit"), () => openEditor(entry.name));
   const remove = addButton(t("Remove"), () => {
     if (window.confirm(t("Remove upstream {0}?", entry.name))) {
-      mutate({action: "remove", name: entry.name});
+      const generation = routingPanel.generation();
+      if (!generation) return notice(t("Settings changed. Refresh status and try again."), true);
+      mutate({action: "remove", name: entry.name, generation});
     }
   });
   const cell = document.createElement("td");
@@ -369,10 +372,38 @@ async function perform(work) {
   }
 }
 
+// Only retry a catalog operation after the server explicitly declined it
+// without writing. Never repeat an ambiguous WireGuard change.
+async function saveWithVpnStop(path, data) {
+  try {
+    return await request(path, data);
+  } catch (failure) {
+    if (failure.status !== 409 || failure.code !== "vpn_active") throw failure;
+  }
+  const view = await request("/api/wireguard");
+  if (!view.available || !view.status) throw new Error(t("Could not verify WireGuard status. No routing changes were saved."));
+  const current = view.dns_settings?.[0]?.generation;
+  if (data.generation && current && current !== data.generation) {
+    throw new Error(t("Settings changed. Refresh status and try again."));
+  }
+  if (!view.status.enabled) return request(path, data);
+  if (!window.confirm(t("This leaves no usable VPN profile. Turn off WireGuard and disconnect all devices before saving?"))) return null;
+  try {
+    const stopped = await request("/api/wireguard", {revision: view.status.revision, action: {kind: "gateway", enabled: false}});
+    if (stopped.status?.enabled !== false) throw new Error(t("Could not verify WireGuard status. No routing changes were saved."));
+    return await request(path, data);
+  } catch (failure) {
+    throw new Error(t("Check WireGuard and routing settings before retrying.") + " " + failure.message);
+  } finally {
+    await window.wireguard.refresh();
+  }
+}
+
 async function mutate(action) {
   await perform(async () => {
     try {
-      const state = await request("/api/action", action);
+      const state = action.action === "remove" ? await saveWithVpnStop("/api/action", action) : await request("/api/action", action);
+      if (!state) return;
       // The public endpoint cannot reveal a change to the saved credentials.
       await draw(state, action.action === "update" && action.uri ? (action.new_name || action.name) : undefined);
     } catch (failure) {
@@ -604,6 +635,46 @@ const routingPanel = (() => {
   const log = el("routing-errors");
   let snapshot;
 
+  const mode = el("dns-mode");
+  const dnsSection = el("profile-dns");
+  function dnsFields() {
+    const custom = mode.value !== "default", split = mode.value === "split";
+    el("dns-provider").hidden = !custom;
+    el("dns-split").hidden = !split;
+    el("dns-ips").required = el("dns-host").required = custom;
+    el("dns-domains").required = split;
+  }
+
+  function policyLabel({mode, provider, block_dot}) {
+    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: "Smart DNS", split: t("Split DNS")}[mode];
+    const via = provider ? " · " + provider.tls_name + " · " + (provider.protocol === "dot" ? "DoT" : "DoH") : "";
+    return label + via + (block_dot ? " · " + t("Device TCP 853 blocked") : "");
+  }
+
+  function loadDns(rules) {
+    dnsSection.hidden = dnsSection.disabled = !rules;
+    if (!rules) return;
+    const {provider, domains, block_dot} = rules;
+    mode.value = rules.mode;
+    el("dns-protocol").value = provider?.protocol || "doh";
+    el("dns-host").value = provider?.tls_name || "";
+    el("dns-ips").value = provider?.addresses.join(", ") || "";
+    el("dns-domains").value = domains.join("\n");
+    el("dns-block").checked = block_dot;
+    dnsFields();
+  }
+  mode.addEventListener("change", dnsFields);
+
+  function readDns() {
+    const words = id => el(id).value.trim().split(/[\s,]+/);
+    const canonical = name => name.trim().toLowerCase().replace(/\.$/, "");
+    const provider = mode.value === "default" ? null : {
+      protocol: el("dns-protocol").value, tls_name: canonical(el("dns-host").value), addresses: words("dns-ips")
+    };
+    const domains = mode.value === "split" ? words("dns-domains").map(canonical) : [];
+    return {mode: mode.value, provider, domains, block_dot: el("dns-block").checked};
+  }
+
   // Older panel versions stored suffixes without the wildcard.
   const display = rule => rule === "*" || rule.startsWith("*.") ? rule : "*." + rule;
   const owner = (routing, upstream) => routing.profiles.find(p => p.upstreams.includes(upstream));
@@ -640,6 +711,12 @@ const routingPanel = (() => {
     const item = el("routing-profile").content.firstElementChild.cloneNode(true);
     item.querySelector("h3").textContent = profile.name;
     item.querySelector(".domains").textContent = profile.domains.map(display).join(", ") || t("No domains");
+    const dns = profile.dns ?? snapshot.dns_default;
+    if (dns && snapshot.dns_default) {
+      const summary = item.querySelector(".profile-dns");
+      summary.textContent = t("VPN DNS") + " · " + policyLabel(dns);
+      summary.hidden = false;
+    }
     const members = snapshot.upstreams.filter(u => profile.upstreams.includes(u));
     item.querySelector(".priority").textContent = members.join(" → ") || t("No upstream");
     item.querySelector(".backup").textContent = members.length > 1 ? t("Catalog priority")
@@ -651,13 +728,16 @@ const routingPanel = (() => {
     remove.setAttribute("aria-label", t("Remove profile") + " " + profile.name);
     remove.onclick = () => {
       const {enabled, profiles} = snapshot.routing;
-      if (enabled && members.length) {
+      const remaining = profiles.filter(p => p !== profile);
+      const turnOff = enabled && members.length > 0;
+      if (turnOff && remaining.some(p => p.domains.length && p.upstreams.length)) {
         message(notice, t("Move these upstreams to another profile first, or turn off domain rules."));
         return;
       }
-      const effect = enabled ? " " + t("Its domains may go DIRECT. Active sessions will close.") : "";
-      if (window.confirm(t("Remove profile {0}?", profile.name) + effect)) {
-        commit(snapshot.generation, {enabled, profiles: profiles.filter(p => p !== profile)});
+      const effect = turnOff ? t("Domain rules will turn off. Active sessions will close.")
+        : enabled ? t("Its domains may go DIRECT. Active sessions will close.") : "";
+      if (window.confirm(t("Remove profile {0}?", profile.name) + " " + effect)) {
+        commit(snapshot.generation, {enabled: enabled && !turnOff, profiles: remaining});
       }
     };
     return item;
@@ -666,7 +746,7 @@ const routingPanel = (() => {
   let choices;
   function showChoices() {
     const rules = snapshot?.routing;
-    el("selection-label").textContent = rules?.enabled ? t("Global selection · VPN DNS")
+    el("selection-label").textContent = rules?.enabled ? t("Global selection · Service checks")
       : rules ? t("Selected upstream") : t("Global selection");
     el("failover-note").hidden = !rules?.enabled;
     const active = rules?.enabled && el("service-dot").classList.contains("online");
@@ -714,8 +794,8 @@ const routingPanel = (() => {
       const fallback = routing.profiles.find(p => p.domains.includes("*"));
       const remaining = fallback ? t("Other destinations use {0}.", fallback.name) : t("Other destinations go DIRECT from this server.");
       el("routing-summary").textContent = routing.enabled
-        ? t("VPN, published endpoints and Docker use these profiles. {0} VPN DNS uses the selected upstream.", remaining)
-        : t("All traffic uses the selected upstream. Save profiles separately before turning on rules.");
+        ? t("Profiles route VPN connections, VPN DNS, published endpoints and Docker. {0}", remaining)
+        : t("Published endpoints and Docker use the selected upstream. Enable rules to use VPN.");
       message(el("routing-unassigned"), free.length ? t("Assign before enabling rules: {0}", free.join(", ")) : "");
       list.replaceChildren(...routing.profiles.map(row));
       showChoices();
@@ -733,13 +813,13 @@ const routingPanel = (() => {
     return perform(async () => {
       dialog.inert = true;
       try {
-        await request("/api/routing", {generation, routing});
+        if (!await saveWithVpnStop("/api/routing", {generation, routing})) return;
         dialog.close();
         await refresh();
       } catch (failure) {
         const text = failure.status === 409
           ? t("Settings changed. Cancel and select Refresh profiles to see the latest version.")
-          : failure.status === 400 ? failure.message : t("Could not confirm the save. Select Refresh profiles to check.");
+          : failure.message || t("Could not confirm the save. Select Refresh profiles to check.");
         message(dialog.open ? error : notice, text);
       } finally {
         dialog.inert = false;
@@ -785,12 +865,13 @@ const routingPanel = (() => {
     const profile = routing.profiles[index];
     el("routing-title").textContent = profile ? t("Edit profile") : t("Add profile");
     name.value = profile?.name || "";
+    loadDns(snapshot.dns_default && (profile?.dns ?? snapshot.dns_default));
     const saved = new Map(profile?.domains.map(rule => [display(rule), rule]));
     domains.value = [...saved.keys(), host].filter(Boolean).join("\n");
     message(error, "");
     message(notice, "");
     el("routing-impact").textContent = routing.enabled
-      ? t("Saving changes closes active forwarding sessions.") : t("Rules are off. Saving keeps current connections open.");
+      ? t("DNS-only changes close VPN sessions. Other routing changes close all forwarding sessions.") : t("Rules are off. Saving keeps current connections open.");
     el("routing-membership").textContent = routing.enabled
       ? t("To move a member, select it in the destination profile.") : t("Each upstream can belong to one profile.");
     fields.replaceChildren();
@@ -814,7 +895,8 @@ const routingPanel = (() => {
       // Preserve bare suffixes and member order on an unchanged save. A rewrite can close live sessions.
       const rules = domains.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean).map(rule => saved.get(rule) || rule);
       const unchanged = profile && members.length === profile.upstreams.length && members.every(u => profile.upstreams.includes(u));
-      const changed = {name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
+      const changed = {...profile, name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
+      if (!dnsSection.disabled) changed.dns = readDns();
       const moves = members.filter(u => !profile?.upstreams.includes(u) && owner(routing, u));
       const profiles = routing.profiles.map(p => p === profile ? changed
         : {...p, upstreams: p.upstreams.filter(u => !moves.includes(u))});
@@ -831,8 +913,8 @@ const routingPanel = (() => {
 
   enabled.onclick = () => {
     const routing = snapshot.routing;
-    const prompt = routing.enabled ? t("Turn off rules and use the selected upstream for all traffic?")
-      : t("Enable rules for VPN, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”. VPN DNS keeps the selected upstream.");
+    const prompt = routing.enabled ? t("Turn off rules and use the selected upstream for published endpoints and Docker?")
+      : t("Enable rules for VPN, VPN DNS, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”.");
     if (window.confirm(prompt + " " + t("Active sessions will close."))) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
   };
   el("routing-refresh").onclick = () => perform(load);

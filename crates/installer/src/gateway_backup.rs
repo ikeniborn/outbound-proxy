@@ -30,7 +30,7 @@ struct Device {
 #[derive(Deserialize, PartialEq, Eq)]
 pub(crate) struct Evidence {
     revision: u64,
-    enabled: bool,
+    pub(crate) enabled: bool,
     devices: Vec<Device>,
     #[serde(skip)]
     digest: [u8; 32],

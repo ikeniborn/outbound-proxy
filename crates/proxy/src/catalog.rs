@@ -67,13 +67,36 @@ impl Drop for Endpoint {
     }
 }
 
-pub fn decode(bytes: &[u8]) -> Result<State, Error> {
+pub(crate) fn decode_stored(bytes: &[u8]) -> Result<State, Error> {
     let state: State = crate::strict_json(bytes).ok_or(Error::InvalidSettings)?;
     state.validate()?;
     Ok(state)
 }
 
+pub fn decode(bytes: &[u8]) -> Result<State, Error> {
+    Ok(decode_stored(bytes)?.with_inherited_dns())
+}
+
 impl State {
+    // Snapshot the legacy resolver before a change of selection.
+    pub(crate) fn with_inherited_dns(mut self) -> Self {
+        if let Some(selected) = self
+            .upstreams
+            .iter()
+            .find(|e| Some(&e.name) == self.selected.as_ref())
+        {
+            self.routing.inherit_dns(&selected.dns);
+        }
+        self
+    }
+
+    pub(crate) fn selected_dns(&self) -> Option<gateway_api::DnsRules> {
+        self.upstreams
+            .iter()
+            .find(|e| Some(&e.name) == self.selected.as_ref())
+            .map(|e| e.dns.clone())
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         if !self
             .routing

@@ -182,114 +182,7 @@ window.wireguard = (() => {
     }
   }
 
-  const dnsDialog = el("dns-dialog");
-  const mode = el("dns-mode");
-  const dnsRoute = el("dns-route");
-  let policies = [];
-
-  function dnsFields() {
-    const custom = mode.value !== "default", split = mode.value === "split";
-    el("dns-provider").hidden = !custom;
-    el("dns-split").hidden = !split;
-    el("dns-ips").required = el("dns-host").required = custom;
-    el("dns-domains").required = split;
-  }
-
-  function clearDns() {
-    dnsDialog.close();
-    el("dns-form").reset();
-    dnsRoute.replaceChildren();
-    message("dns-error");
-  }
-
-  function showDns(settings) {
-    if (policies[0]?.generation !== settings?.[0]?.generation) {
-      const stale = dnsDialog.open && !saving;
-      clearDns();
-      message("dns-message", stale ? t("Settings changed. Reopen DNS to edit the current upstream.") : "");
-    }
-    policies = settings || [];
-    const dns = policies.find(item => item.upstream === selected);
-    el("wg-dns").hidden = !policies.length;
-    if (!dns) {
-      el("dns-summary").textContent = el("dns-note").textContent = "";
-      return;
-    }
-    const {mode, provider, domains, block_dot} = dns.rules;
-    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: "Smart DNS", split: t("Split DNS")}[mode];
-    const via = provider ? " · " + provider.tls_name + " · " + (provider.protocol === "dot" ? "DoT" : "DoH") : "";
-    el("dns-summary").textContent = label + via + (block_dot ? " · " + t("Device TCP 853 blocked") : "");
-    el("dns-note").textContent = mode === "split"
-      ? t("Smart DNS for {0} and subdomains. Cloudflare for other names. Check internet tests both groups.", domains.length)
-      : t("All names sent to the VPN resolver use this service through the selected upstream.");
-  }
-
-  function loadDns() {
-    const dns = policies[dnsRoute.selectedIndex];
-    const {provider, domains, block_dot} = dns.rules;
-    message("dns-error");
-    mode.value = dns.rules.mode;
-    el("dns-protocol").value = provider?.protocol || "doh";
-    el("dns-host").value = provider?.tls_name || "";
-    el("dns-ips").value = provider?.addresses.join(", ") || "";
-    el("dns-domains").value = domains.join("\n");
-    el("dns-block").checked = block_dot;
-    dnsFields();
-  }
-  dnsRoute.addEventListener("change", loadDns);
-  el("dns-edit").addEventListener("click", () => {
-    if (!policies.length || !ready() || saving || checking) return;
-    for (const {upstream} of policies) {
-      const current = upstream === selected;
-      dnsRoute.add(new Option(upstream + (current ? " · " + t("Selected") : ""), upstream, current, current));
-    }
-    loadDns();
-    message("dns-message");
-    dnsDialog.showModal();
-  });
-  mode.addEventListener("change", dnsFields);
-  el("dns-cancel").addEventListener("click", clearDns);
-  dnsDialog.addEventListener("cancel", event => {
-    event.preventDefault();
-    if (!saving) clearDns();
-  });
-
-  el("dns-form").addEventListener("submit", async event => {
-    event.preventDefault();
-    const dns = policies[dnsRoute.selectedIndex];
-    if (!dns || !dnsDialog.open || !ready() || saving) return;
-    const words = id => el(id).value.trim().split(/[\s,]+/);
-    const canonical = name => name.trim().toLowerCase().replace(/\.$/, "");
-    const provider = mode.value === "default" ? null : {
-      protocol: el("dns-protocol").value, tls_name: canonical(el("dns-host").value), addresses: words("dns-ips")
-    };
-    const domains = mode.value === "split" ? words("dns-domains").map(canonical) : [];
-    const rules = {mode: mode.value, provider, domains, block_dot: el("dns-block").checked};
-    const owner = csrf;
-    saving = true;
-    reading++;
-    clearTimeout(poll);
-    controls();
-    message("dns-error");
-    let feedback = "";
-    try {
-      await request(path + "/dns", {...dns, rules});
-      clearDns();
-      feedback = t("DNS settings saved for {0}.", dns.upstream);
-    } catch (error) {
-      if (error.status === 400) {
-        message("dns-error", t("Check the TLS name, public addresses and unique domains. Use ASCII or Punycode, without wildcards."));
-      } else {
-        clearDns();
-        feedback = error.status === 409 ? t("Settings changed. Reopen DNS to review them.") : t("Save uncertain. Check the current DNS settings.");
-      }
-    } finally {
-      saving = false;
-      if (owner === csrf && await refresh() && feedback) message("dns-message", feedback);
-      controls();
-      schedule();
-    }
-  });
+  let profileReady = false;
 
   function ready() {
     return status && csrf && !suspended && Date.now() < deadline;
@@ -309,8 +202,7 @@ window.wireguard = (() => {
     for (const button of el("wireguard").querySelectorAll("button")) {
       button.disabled = button === checkButton ? !canCheck() : disabled;
     }
-    el("dns-edit").disabled = disabled || !policies.length || checking || revalidating;
-    for (const field of el("dns-form").elements) field.disabled = disabled;
+    el("wg-toggle").disabled = disabled || (!status?.enabled && !profileReady);
     el("wg-submit").disabled = disabled || restoring;
     el("wg-replace").disabled = disabled || restoring;
     file.disabled = disabled || restoring || draft?.kind !== "profile";
@@ -339,7 +231,6 @@ window.wireguard = (() => {
 
   async function checkInternet() {
     if (!canCheck()) return;
-    message("dns-message");
     resetCheck("Checking…");
     checking = true;
     controls();
@@ -483,7 +374,7 @@ window.wireguard = (() => {
   function unavailable(text) {
     clearTraffic();
     status = session = routeId = null;
-    showDns(null);
+    profileReady = false;
     revalidating = false;
     resetCheck();
     clearProfile();
@@ -528,7 +419,8 @@ window.wireguard = (() => {
     session = csrf;
     status = view.status;
     selected = view.selected;
-    showDns(view.dns_settings);
+    profileReady = view.profile_ready === true;
+    el("wg-profile-required").hidden = profileReady;
     if (!saving) revalidating = false;
     if (selected && !revalidating) showSelection(selected);
     el("wireguard").hidden = el("wg-details").hidden = el("wg-toggle").hidden = false;

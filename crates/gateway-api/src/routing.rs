@@ -8,6 +8,8 @@ pub struct Profile {
     pub name: String,
     pub domains: Vec<String>,
     pub upstreams: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::DnsRules>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -23,6 +25,44 @@ fn suffix(domain: &str) -> &str {
 }
 
 impl Routing {
+    /// Preserve the v0.7 catalog shape until the next operator edit. A
+    /// missing policy inherits the selected resolver when the catalog loads.
+    pub fn legacy_vpn(upstreams: Vec<String>) -> Self {
+        Self {
+            enabled: true,
+            profiles: vec![Profile {
+                name: "Default".into(),
+                domains: vec!["*".into()],
+                upstreams,
+                dns: None,
+            }],
+        }
+    }
+
+    pub fn inherit_dns(&mut self, policy: &crate::DnsRules) {
+        if self.enabled {
+            for profile in &mut self.profiles {
+                profile.dns.get_or_insert_with(|| policy.clone());
+            }
+        }
+    }
+
+    pub fn vpn_ready(&self) -> bool {
+        self.enabled
+            && self
+                .profiles
+                .iter()
+                .any(|p| !p.domains.is_empty() && !p.upstreams.is_empty())
+    }
+
+    pub fn same_routes(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.profiles.len() == other.profiles.len()
+            && self.profiles.iter().zip(&other.profiles).all(|(a, b)| {
+                a.name == b.name && a.domains == b.domains && a.upstreams == b.upstreams
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.enabled && self.profiles.is_empty()
     }
@@ -60,7 +100,8 @@ impl Routing {
         let mut names = HashSet::new();
         let mut domains = HashSet::new();
         for p in &self.profiles {
-            if p.name.is_empty()
+            if p.dns.as_ref().is_some_and(|dns| !dns.valid())
+                || p.name.is_empty()
                 || p.name.len() > 64
                 || p.name.trim() != p.name
                 || p.name.chars().any(char::is_control)
