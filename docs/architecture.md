@@ -16,10 +16,10 @@ flowchart TD
     proxy["Rust proxy"] --> profile{"Domain rules?"}
     profile -->|"Off, DNS or internal probe"| selected["Selected upstream"]
     selected --> route{"Upstream type?"}
-    profile -->|"Matching domain"| pool{"Profile member available?"}
+    profile -->|"Matching domain or *"| pool{"Profile member available?"}
     pool -->|"Yes"| route
     pool -->|"No"| failure["Fail and record error"]
-    profile -->|"Unmatched or unknown"| origin["DIRECT to public destination"]
+    profile -->|"No match and no *"| origin["DIRECT to public destination"]
     route -->|"VLESS"| helper["Private Xray process"]
     route -->|"HTTPS"| https["HTTPS proxy"]
     helper -->|"TCP with TLS or REALITY"| vless["VLESS server"]
@@ -44,9 +44,9 @@ With rules disabled, traffic uses the selected upstream. When enabled, each upst
 
 The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 ends the attempt. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
 
-Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. An unmatched target uses DIRECT. The service resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
+Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. If no domain matches, the service uses the single optional `*` profile. Without that rule, DIRECT resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
 
-The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses DIRECT. DNS stays on the selected upstream.
+The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. DNS stays on the selected upstream.
 
 The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
 

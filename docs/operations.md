@@ -96,6 +96,10 @@ Domain rules are off by default, including after an upgrade. The service uses th
 | `home.ru` | An available member of Regional |
 | `badexample.org`, an IP address or an unreadable VPN name | DIRECT from the service |
 
+To proxy all remaining traffic, add `*` on its own line to one profile. Use `*` as the only rule to send all permitted forwarding traffic through that profile. Do not enter `*.*`.
+
+For example, add a third profile named **Default** with `*`. Work and Regional keep their domains. Default handles other names, IP addresses and unknown VPN names. Without `*`, these use DIRECT. An unavailable Work profile still fails its requests. The service never retries those requests through Default.
+
 The panel allows up to 32 profiles. Each accepts 128 ASCII or Punycode domains and up to 8,192 domain bytes. Case, a trailing dot and a leading `*.` do not change the match. A rule includes the name and its subdomains. Adding `home.ru` and `*.ru` together fails in either order, even in different profiles.
 
 When rules are enabled, choose a profile in **Add upstream**. The service saves the new upstream and its membership together. The equivalent CLI command for a profile named Work is
@@ -108,7 +112,7 @@ A rename preserves membership. Removing the last member leaves the rule in place
 
 Open **Recent routing errors** in the routing dialog. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Reopen to refresh. A service restart clears the log. It excludes request paths, bodies, headers and credentials.
 
-**DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
+**DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
 
 DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS keeps the selected upstream and its encrypted resolver policy. The HTTP proxy resolves DIRECT names from the service network.
 

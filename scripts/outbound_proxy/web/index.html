@@ -141,7 +141,7 @@
       <h2 id="routing-title">Routing profiles</h2>
       <label class="routing-switch"><input id="routing-enabled" type="checkbox"> Enable domain rules</label>
       <small>Off uses the selected upstream for all traffic. On applies these profiles to VPN, published endpoints and the Docker bridge.</small>
-      <p class="warning">With rules on, unmatched or hidden names go DIRECT from this server. VPN DNS still uses the selected upstream.</p>
+      <p class="warning">With rules on, unmatched or hidden names go DIRECT from this server unless one profile contains <code>*</code>. VPN DNS still uses the selected upstream.</p>
       <div class="section-head">
         <h3>Profiles</h3>
         <button type="button" id="routing-add">Add profile</button>
@@ -152,7 +152,7 @@
           <legend>Profile</legend>
           <label>Name<input required maxlength="64" autocomplete="off"></label>
           <label>Domains<textarea rows="3" spellcheck="false" autocapitalize="off" placeholder="example.org"></textarea></label>
-          <small>Up to 128 ASCII or Punycode domains, one per line. Each includes all subdomains. Rules cannot overlap across or within profiles.</small>
+          <small>Up to 128 ASCII or Punycode domains, one per line. Each includes all subdomains. Domains cannot overlap. Use <code>*</code> on its own line in one profile for all remaining traffic, including IP addresses. Specific domains always win.</small>
           <button type="button">Remove profile</button>
         </fieldset>
       </template>

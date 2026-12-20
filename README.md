@@ -103,7 +103,7 @@ WireGuard carries permitted public IPv4 TCP and protected DNS. IPv6, ICMP and ot
 
 ## How a request reaches its destination
 
-By default, every request uses the selected provider. Enable [routing profiles](docs/operations.md#configure-routing-profiles) to send matching domains through specific groups of upstreams. All other destinations use DIRECT from the service. VPN, published endpoints and Docker clients share these rules. WireGuard devices still use the tunnel to reach the service.
+By default, every request uses the selected provider. Enable [routing profiles](docs/operations.md#configure-routing-profiles) to send matching domains through specific groups of upstreams. Add `*` to one profile to proxy all remaining destinations. Without it, those connections use DIRECT from the service. VPN, published endpoints and Docker clients share these rules. WireGuard devices still use the tunnel to reach the service.
 
 A failed PROXY request never retries directly. A later request can use a new provider after failover.
 

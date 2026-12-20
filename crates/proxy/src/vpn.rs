@@ -202,7 +202,7 @@ impl Gateway {
             // The gateway waits for this grant before sending the first application bytes.
             write_frame(&mut stream, &Ack::Tcp).await?;
             let host = crate::hostname::read(&mut stream, &mut prefix).await?;
-            let profile = host.as_deref().and_then(|h| rules.matching(h));
+            let profile = rules.matching(host.as_deref().unwrap_or_default());
             // Reserve time for inspection and error reporting within the session deadline.
             let budget = SETUP - Duration::from_secs(2);
             let connect = async {
@@ -563,6 +563,28 @@ pub(crate) mod tests {
             assert!(!failures[0].to_string().contains("private"));
             assert!(!failures[0].to_string().contains("secret"));
             f.no_extra_connections().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn vpn_catch_all_proxies_unknown_traffic_and_preserves_the_prefix() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone(), profiles(&f, "*"));
+            let mut client = authorized(&routes, f.ca.transport(), "93.184.216.34:80");
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+            client.write_all(b"\x01XX").await.unwrap();
+            let mut proxy = f.proxy().await;
+            let headers = head(&mut proxy).await;
+            assert!(headers.starts_with("CONNECT 93.184.216.34:80 HTTP/1.1"));
+            assert!(authenticated(&headers));
+            proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            proxy.flush().await.unwrap();
+            let mut buf = [0; 3];
+            proxy.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"\x01XX");
         })
         .await;
     }

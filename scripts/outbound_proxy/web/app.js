@@ -645,12 +645,18 @@ window.addEventListener("DOMContentLoaded", reopen);
         name: p.name.value.trim(),
         upstreams: assignments.filter(a => a.select.value === p.id).map(a => a.upstream),
         domains: p.domains.value.split("\n").map(s => s.trim()).filter(Boolean)
-          .map(s => s.toLowerCase().replace(/^\*\./, "").replace(/\.$/, ""))
       }))
     };
     const seen = new Map();
     for (const profile of routing.profiles) {
-      for (const domain of profile.domains) {
+      for (const [index, rule] of profile.domains.entries()) {
+        if (rule.includes("*") && rule !== "*" && !/^\*\.[^*]+$/.test(rule)) {
+          error.textContent = "Use * alone for all other traffic or a suffix such as *.example.org.";
+          error.hidden = false;
+          return;
+        }
+        const domain = rule.toLowerCase().replace(/^\*\./, "").replace(/\.$/, "");
+        profile.domains[index] = domain;
         if (seen.has(domain)) {
           error.textContent = "Duplicate domain " + domain + " in " + seen.get(domain) + " and " + profile.name + ".";
           error.hidden = false;

@@ -537,7 +537,7 @@ mod routing_tests {
             |data: &serde_json::Value| decode(&serde_json::to_vec(data).unwrap(), "gen");
         let before = decode_state(&data).unwrap();
         data["routing"] = serde_json::json!({
-            "enabled":true, "profiles":[{"name":"private","upstreams":[],"domains":["private.example"]}]});
+            "enabled":true, "profiles":[{"name":"private","upstreams":[],"domains":["private.example","*"]}]});
         let after = decode_state(&data).unwrap();
         assert!(before.view == after.view);
         assert!(before.credentials != after.credentials);

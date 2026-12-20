@@ -32,16 +32,24 @@ impl Routing {
             return None;
         }
         let host = host.strip_suffix('.').unwrap_or(host);
-        self.profiles.iter().find(|profile| {
-            profile.domains.iter().any(|domain| {
+        let mut fallback = None;
+        for profile in &self.profiles {
+            for domain in &profile.domains {
+                if domain == "*" {
+                    fallback = Some(profile);
+                    continue;
+                }
                 let mut labels = host.rsplit('.');
-                suffix(domain).rsplit('.').all(|part| {
+                if suffix(domain).rsplit('.').all(|part| {
                     labels
                         .next()
                         .is_some_and(|label| label.eq_ignore_ascii_case(part))
-                })
-            })
-        })
+                }) {
+                    return Some(profile);
+                }
+            }
+        }
+        fallback
     }
 
     pub fn valid<'a>(&self, upstreams: impl IntoIterator<Item = &'a str>) -> bool {
@@ -68,7 +76,7 @@ impl Routing {
             }
             for rule in &p.domains {
                 let domain = suffix(rule).to_ascii_lowercase();
-                if !crate::dns::domain_suffix(&domain) || !domains.insert(domain) {
+                if (rule != "*" && !crate::dns::domain_suffix(&domain)) || !domains.insert(domain) {
                     return false;
                 }
             }

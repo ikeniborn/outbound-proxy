@@ -1270,6 +1270,13 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         picks()[2].selectedIndex = 2;
         click("#routing-save");
         if (!shown("#routing-error") || !$("#routing-error").textContent.includes("home.ru")) return false;
+        other.value = "*.*";
+        click("#routing-save");
+        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("* alone")) return false;
+        $("#routing-list textarea").value += "\n*";
+        other.value = "*";
+        click("#routing-save");
+        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("Duplicate domain *")) return false;
         other.value = "";
         const log = $("#routing-errors select");
         log.onfocus();
@@ -1282,9 +1289,10 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         if (!await until(()=>!shown("#routing-save") && !$("#panel").disabled)) return false;
         const r = settings.routing;
         if (!r.enabled || r.profiles[0].name !== "Renamed" || r.profiles[0].upstreams.join() !== "a,b"
-            || r.profiles[0].domains.join() !== "example.org,ru" || r.profiles[1].upstreams.join() !== "c") return false;
+            || r.profiles[0].domains.join() !== "example.org,ru,*" || r.profiles[1].upstreams.join() !== "c") return false;
         click("#routing-edit");
         if (!await until(()=>shown("#routing-save")) || picks().map(s=>s.selectedIndex).join() !== "1,1,2") return false;
+        if ($("#routing-list textarea").value !== "example.org\nru\n*") return false;
         click("#routing-cancel");
         click("#add");
         if (!await until(()=>shown("#editor-profile"))) return false;

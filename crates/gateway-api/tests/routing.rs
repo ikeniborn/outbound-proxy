@@ -73,3 +73,26 @@ fn every_upstream_belongs_to_exactly_one_profile_when_enabled() {
     rules.profiles[1].name = "home".into();
     assert!(!valid(&rules));
 }
+
+#[test]
+fn one_catch_all_accepts_ips_and_unknown_names_after_specific_rules_only() {
+    let mut rules = profiles();
+    rules.profiles[0].domains.push("*".into());
+    for _ in 0..2 {
+        assert!(valid(&rules));
+        for host in ["", "1.2.3.4", "unlisted.test", "badexample.org", "home.ru"] {
+            assert_eq!(rules.matching(host).unwrap().name, "home");
+        }
+        assert_eq!(rules.matching("Mail.Example.org.").unwrap().name, "travel");
+        rules.profiles.reverse();
+    }
+    for index in 0..2 {
+        for invalid in ["*", "*.*", "*.", "foo.*", "*foo.org"] {
+            rules.profiles[index].domains.push(invalid.into());
+            assert!(!valid(&rules), "{invalid}");
+            rules.profiles[index].domains.pop();
+        }
+    }
+    rules.enabled = false;
+    assert!(rules.matching("unlisted.test").is_none());
+}
