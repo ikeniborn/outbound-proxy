@@ -1229,3 +1229,80 @@ fn upstream_rates_use_the_existing_health_poll() -> Result {
     "#,
     )
 }
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Assign upstreams, reject overlaps, use a logged domain and reopen profiles",
+        r###"
+        const original = window.fetch;
+        let settings = {generation:"current", routing:{enabled:false,profiles:[]}};
+        let action;
+        window.fetch = async (path, opts) => {
+          if (path === "/api/action") {
+            action = JSON.parse(opts.body);
+            return original("/api/state", {headers:opts.headers});
+          }
+          if (path !== "/api/routing") return original(path, opts);
+          if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
+          if (opts.method === "POST") settings = JSON.parse(opts.body);
+          return Response.json({...settings, upstreams:["a","b","c"],
+            errors:[{time:1,source:"VPN",host:"failed.test",profile:null,reason:"connection refused"}]});
+        };
+        click("#routing-edit");
+        if (!await until(()=>shown("#routing-save"))) return false;
+        const picks = () => [...document.querySelectorAll("#routing-assignments select")];
+        if (picks().length !== 3 || $("#routing-enabled").checked) return false;
+        click("#routing-enabled");
+        for (const name of ["First","Second"]) {
+          click("#routing-add");
+          const input = $("#routing-list fieldset:last-child input");
+          input.value = name;
+          input.dispatchEvent(new Event("input"));
+        }
+        $("#routing-list textarea").value = "Example.ORG.\n*.ru";
+        const other = $("#routing-list fieldset:last-child textarea");
+        other.value = "home.ru";
+        picks()[0].selectedIndex = picks()[1].selectedIndex = 1;
+        picks()[2].selectedIndex = 2;
+        click("#routing-save");
+        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("home.ru")) return false;
+        other.value = "*.*";
+        click("#routing-save");
+        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("* alone")) return false;
+        $("#routing-list textarea").value += "\n*";
+        other.value = "*";
+        click("#routing-save");
+        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("Duplicate domain *")) return false;
+        other.value = "";
+        const log = $("#routing-errors select");
+        log.onfocus();
+        log.selectedIndex = 2;
+        log.onchange();
+        if (other.value !== "failed.test") return false;
+        $("#routing-list input").value = "Renamed";
+        $("#routing-list input").dispatchEvent(new Event("input"));
+        click("#routing-save");
+        if (!await until(()=>!shown("#routing-save") && !$("#panel").disabled)) return false;
+        const r = settings.routing;
+        if (!r.enabled || r.profiles[0].name !== "Renamed" || r.profiles[0].upstreams.join() !== "a,b"
+            || r.profiles[0].domains.join() !== "example.org,ru,*" || r.profiles[1].upstreams.join() !== "c") return false;
+        click("#routing-edit");
+        if (!await until(()=>shown("#routing-save")) || picks().map(s=>s.selectedIndex).join() !== "1,1,2") return false;
+        if ($("#routing-list textarea").value !== "example.org\nru\n*") return false;
+        click("#routing-cancel");
+        click("#add");
+        if (!await until(()=>shown("#editor-profile"))) return false;
+        $("#name").value = "d";
+        $("#uri").value = "https://example.com";
+        $("#editor-form").requestSubmit();
+        if (action || !$("#editor-profile").required) return false;
+        $("#editor-profile").selectedIndex = 2;
+        $("#editor-form").requestSubmit();
+        return await until(()=>action?.profile === "Second" && action?.name === "d");
+    "###,
+    )
+}

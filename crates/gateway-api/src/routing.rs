@@ -1,0 +1,96 @@
+//! Private outgoing routes shared by the catalog and backup verifier.
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub name: String,
+    pub domains: Vec<String>,
+    pub upstreams: Vec<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Routing {
+    pub enabled: bool,
+    pub profiles: Vec<Profile>,
+}
+
+fn suffix(domain: &str) -> &str {
+    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+    domain.strip_suffix('.').unwrap_or(domain)
+}
+
+impl Routing {
+    pub fn is_empty(&self) -> bool {
+        !self.enabled && self.profiles.is_empty()
+    }
+
+    pub fn matching(&self, host: &str) -> Option<&Profile> {
+        if !self.enabled {
+            return None;
+        }
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let mut fallback = None;
+        for profile in &self.profiles {
+            for domain in &profile.domains {
+                if domain == "*" {
+                    fallback = Some(profile);
+                    continue;
+                }
+                let mut labels = host.rsplit('.');
+                if suffix(domain).rsplit('.').all(|part| {
+                    labels
+                        .next()
+                        .is_some_and(|label| label.eq_ignore_ascii_case(part))
+                }) {
+                    return Some(profile);
+                }
+            }
+        }
+        fallback
+    }
+
+    pub fn valid<'a>(&self, upstreams: impl IntoIterator<Item = &'a str>) -> bool {
+        if self.profiles.len() > 32 {
+            return false;
+        }
+        let mut available: HashSet<_> = upstreams.into_iter().collect();
+        let mut names = HashSet::new();
+        let mut domains = HashSet::new();
+        for p in &self.profiles {
+            if p.name.is_empty()
+                || p.name.len() > 64
+                || p.name.trim() != p.name
+                || p.name.chars().any(char::is_control)
+                || !names.insert(&p.name)
+                || p.domains.len() > 128
+                || p.domains.iter().map(String::len).sum::<usize>() > 8192
+                || !p
+                    .upstreams
+                    .iter()
+                    .all(|name| available.remove(name.as_str()))
+            {
+                return false;
+            }
+            for rule in &p.domains {
+                let domain = suffix(rule).to_ascii_lowercase();
+                if (rule != "*" && !crate::dns::domain_suffix(&domain)) || !domains.insert(domain) {
+                    return false;
+                }
+            }
+        }
+        // Collect first so nested rules conflict regardless of insertion order.
+        for domain in &domains {
+            let mut name = domain.as_str();
+            while let Some((_, parent)) = name.split_once('.') {
+                if domains.contains(parent) {
+                    return false;
+                }
+                name = parent;
+            }
+        }
+        !self.enabled || available.is_empty()
+    }
+}

@@ -33,10 +33,11 @@
           <div><dt>Configured forwarding</dt><dd id="enabled"></dd></div>
           <div><dt>Boot startup</dt><dd id="boot"></dd></div>
         </dl>
-        <small class="proxy-dns">HTTP proxy · The upstream resolves hostnames it receives. Apps can also resolve names locally.</small>
+        <small class="proxy-dns">HTTP proxy · The upstream resolves PROXY destinations. The service resolves DIRECT destinations. Apps can also resolve names locally.</small>
         <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
         <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
-          <button type="button" id="disable">Disable forwarding</button></div>
+          <button type="button" id="disable">Disable forwarding</button>
+          <button type="button" id="routing-edit">Routing profiles</button></div>
       </section>
       <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
         <div class="section-head">
@@ -135,6 +136,42 @@
       </section>
     </fieldset>
   </main>
+  <dialog id="routing-dialog" aria-labelledby="routing-title">
+    <form id="routing-form" method="post" autocomplete="off">
+      <h2 id="routing-title">Routing profiles</h2>
+      <label class="routing-switch"><input id="routing-enabled" type="checkbox"> Enable domain rules</label>
+      <small>Off uses the selected upstream for all traffic. On applies these profiles to VPN, published endpoints and the Docker bridge.</small>
+      <p class="warning">With rules on, unmatched or hidden names go DIRECT from this server unless one profile contains <code>*</code>. VPN DNS still uses the selected upstream.</p>
+      <div class="section-head">
+        <h3>Profiles</h3>
+        <button type="button" id="routing-add">Add profile</button>
+      </div>
+      <div id="routing-list"></div>
+      <template id="routing-profile">
+        <fieldset>
+          <legend>Profile</legend>
+          <label>Name<input required maxlength="64" autocomplete="off"></label>
+          <label>Domains<textarea rows="3" spellcheck="false" autocapitalize="off" placeholder="example.org"></textarea></label>
+          <small>Up to 128 ASCII or Punycode domains, one per line. Each includes all subdomains. Domains cannot overlap. Use <code>*</code> on its own line in one profile for all remaining traffic, including IP addresses. Specific domains always win.</small>
+          <button type="button">Remove profile</button>
+        </fieldset>
+      </template>
+      <h3>Upstreams</h3>
+      <small>Assign each upstream to one profile before enabling rules. Available members take priority in catalog order. If none work, matching requests fail.</small>
+      <div id="routing-assignments"></div>
+      <details id="routing-log">
+        <summary>Recent routing errors</summary>
+        <small>Last 100 errors in memory. Reopen to refresh. Restarting clears this list. Add a failed DIRECT domain to a profile below.</small>
+        <ol id="routing-errors"></ol>
+      </details>
+      <p id="routing-error" role="alert" class="warning" hidden></p>
+      <small>Enabling, disabling or changing active rules closes forwarding sessions. Saving drafts while rules are off keeps connections open.</small>
+      <div class="dialog-actions">
+        <button type="button" id="routing-cancel">Cancel</button>
+        <button type="submit" class="primary" id="routing-save">Save routing</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="dns-dialog" aria-labelledby="dns-title">
     <form id="dns-form" method="post" autocomplete="off">
       <h2 id="dns-title">VPN DNS</h2>
@@ -219,6 +256,7 @@
       <label for="uri">HTTPS or VLESS URI</label>
       <input id="uri" type="password" spellcheck="false" autocomplete="off" aria-describedby="uri-help">
       <small id="uri-help"></small>
+      <label id="editor-routing" hidden>Routing profile<select id="editor-profile"></select></label>
       <div class="dialog-actions"><button type="button" id="cancel">Cancel</button>
         <button type="submit" class="primary">Save upstream</button></div>
     </form>

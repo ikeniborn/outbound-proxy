@@ -29,6 +29,7 @@ pub enum Action {
     Check(String),
     Use(String),
     Add(Entry),
+    AddToProfile(Entry, String),
     Update {
         name: String,
         new_name: Option<String>,
@@ -65,6 +66,19 @@ pub(crate) struct DnsEdit {
     pub rules: gateway_api::DnsRules,
 }
 
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoutingEdit {
+    pub generation: String,
+    pub routing: gateway_api::Routing,
+}
+
+impl std::fmt::Debug for RoutingEdit {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        out.write_str("RoutingEdit { .. }")
+    }
+}
+
 impl std::fmt::Debug for DnsEdit {
     fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
         out.write_str("DnsEdit { .. }")
@@ -85,6 +99,8 @@ pub struct View {
     pub(crate) vpn: Option<CheckRoute>,
     #[serde(skip)]
     pub(crate) dns: Vec<DnsEdit>,
+    #[serde(skip)]
+    pub(crate) routing: Option<Box<RoutingEdit>>,
     pub boot_enabled: bool,
     pub docker_supported: bool,
     pub recovery_pending: bool,
@@ -95,6 +111,7 @@ pub struct View {
 impl View {
     fn read(store: &Store, routes: &Routes, state: &State) -> Result<Self, Error> {
         let network = &routes.network;
+        let recovery_pending = store.pending()?.is_some();
         let mut endpoints = vec![format!("127.0.0.1:{}", network.host_port)];
         if let Some(lan) = network.lan {
             endpoints.push(format!("{lan}:{}", network.host_port));
@@ -118,7 +135,15 @@ impl View {
             upstreams,
             running: routes.running(),
             vpn: routes.check_route(),
-            dns: if routes.network.vpn_installed() && store.pending()?.is_none() {
+            routing: if !recovery_pending {
+                Some(Box::new(RoutingEdit {
+                    generation: store.current()?,
+                    routing: state.routing.clone(),
+                }))
+            } else {
+                None
+            },
+            dns: if network.vpn_installed() && !recovery_pending {
                 let generation = store.current()?;
                 state
                     .upstreams
@@ -134,7 +159,7 @@ impl View {
             },
             boot_enabled: state.enabled,
             docker_supported: network.docker_supported(),
-            recovery_pending: store.pending()?.is_some(),
+            recovery_pending,
             deployment: Deployment {
                 image: network.image.clone(),
                 endpoints,
@@ -195,6 +220,10 @@ impl Owner {
             transport,
             entries: watch::channel(Vec::new()).0,
         }))
+    }
+
+    pub(crate) fn routing_errors(&self) -> std::collections::VecDeque<serde_json::Value> {
+        self.0.transport.routing_errors()
     }
 
     pub fn vpn_installed(&self) -> bool {
@@ -298,6 +327,29 @@ impl Owner {
         let source = source.to_owned();
         self.locked(move |store, _| {
             current(store, &source)?;
+            Ok(None)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn configure_routing(
+        &self,
+        edit: RoutingEdit,
+        expiry: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        self.locked(move |store, routes| {
+            current(store, &edit.generation)?;
+            let mut state = store.read(&edit.generation)?;
+            if tokio::time::Instant::now() >= expiry {
+                return Err(Error::InvalidGeneration);
+            }
+            if state.routing != edit.routing {
+                let effect = (state.enabled && (state.routing.enabled || edit.routing.enabled))
+                    .then_some(Effect::Forwarding);
+                state.routing = edit.routing;
+                activation::publish(store, routes, &edit.generation, &state, effect)?;
+            }
             Ok(None)
         })
         .await
@@ -437,7 +489,18 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
             state.port = FORWARD_PORT;
             state.docker &= routes.network.docker_supported();
         }
+        Action::Add(_) if state.routing.enabled => return Err(Error::MissingProfile),
         Action::Add(entry) => state.upstreams.push(entry),
+        Action::AddToProfile(entry, name) => {
+            let profile = state
+                .routing
+                .profiles
+                .iter_mut()
+                .find(|p| p.name == name)
+                .ok_or(Error::MissingProfile)?;
+            profile.upstreams.push(entry.name.clone());
+            state.upstreams.push(entry);
+        }
         Action::Priority { name, position } => {
             let item = index(&state, &name)?;
             if !(1..=state.upstreams.len()).contains(&position) {
@@ -474,6 +537,11 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
                 if selected {
                     state.selected = Some(next.clone());
                 }
+                for profile in &mut state.routing.profiles {
+                    if let Some(member) = profile.upstreams.iter_mut().find(|n| **n == entry.name) {
+                        *member = next.clone();
+                    }
+                }
                 entry.name = next;
             }
         }
@@ -483,6 +551,9 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
                 return Err(Error::SelectedUpstream);
             }
             state.upstreams.remove(item);
+            for profile in &mut state.routing.profiles {
+                profile.upstreams.retain(|n| n != &name);
+            }
         }
         Action::Check(name) => {
             let item = index(&state, &name)?;
@@ -539,6 +610,9 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
         Action::Status | Action::List | Action::Port => unreachable!(),
     }
     state.validate()?;
+    if state.enabled && state.routing.enabled && effect.is_none() {
+        effect = Some(Effect::Forwarding);
+    }
     if verify {
         let item = index(
             &state,
@@ -584,9 +658,14 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::with_forward_ip("127.0.0.1").await
+        }
+
+        async fn with_forward_ip(ip: &str) -> Self {
             let root = tempfile::tempdir().unwrap();
             let upstream = listener().await;
-            let address = listener().await.local_addr().unwrap();
+            let mut address = listener().await.local_addr().unwrap();
+            address.set_ip(ip.parse().unwrap());
             let store = Store::open(root.path().join("catalog")).unwrap();
             let active = State {
                 enabled: true,
@@ -602,7 +681,7 @@ mod tests {
             let env = HashMap::from([
                 ("OP_MANAGEMENT_IP".into(), "127.0.0.1".into()),
                 ("OP_MANAGEMENT_SOURCES".into(), "127.0.0.1".into()),
-                ("OP_FORWARD_IP".into(), "127.0.0.1".into()),
+                ("OP_FORWARD_IP".into(), ip.into()),
                 ("OP_FORWARD_SOURCES".into(), "127.0.0.1".into()),
             ]);
             let network = Network::configured(&env)
@@ -717,6 +796,144 @@ mod tests {
             );
             (stream, peer)
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_profiles_keep_vpn_available_across_member_edits() {
+        within(async {
+            let f = Fixture::with_vpn().await;
+            let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            edit.routing.profiles.push(gateway_api::Profile {
+                name: "draft".into(),
+                domains: vec!["example.org".into()],
+                upstreams: vec!["selected".into()],
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let (mut vpn, mut remote) = f.vpn_tunnel(&f.upstream).await;
+            let (mut client, mut peer) = f.tunnel().await;
+            f.owner.configure_routing(edit, deadline).await.unwrap();
+            client.write_u8(11).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 11);
+            let view = f
+                .owner
+                .run(Action::Update {
+                    name: "selected".into(),
+                    new_name: Some("renamed".into()),
+                    uri: None,
+                })
+                .await
+                .unwrap();
+            assert!(view.running);
+            assert_eq!(
+                view.routing.unwrap().routing.profiles[0].upstreams,
+                ["renamed"]
+            );
+            vpn.write_u8(21).await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), 21);
+            f.owner
+                .run(Action::AddToProfile(
+                    Entry {
+                        name: "reserve".into(),
+                        uri: "https://test:synthetic@proxy.invalid".into(),
+                        dns: Default::default(),
+                    },
+                    "draft".into(),
+                ))
+                .await
+                .unwrap();
+            vpn.write_u8(22).await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), 22);
+            f.owner.run(Action::Remove("reserve".into())).await.unwrap();
+            vpn.write_u8(23).await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), 23);
+            let (_new, _proxy) = f.vpn_tunnel(&f.upstream).await;
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn profiles_log_connect_refusals_with_the_requested_domain() {
+        within(async {
+            // The internal 127.0.0.1 listener is reserved for selected-upstream probes.
+            let f = Fixture::with_forward_ip("127.0.0.2").await;
+            let view = f.owner.run(Action::Boot).await.unwrap();
+            let mut edit = *view.routing.unwrap();
+            edit.routing = serde_json::from_value(serde_json::json!({
+                "enabled":true,"profiles":[{"name":"office","upstreams":["selected"],"domains":["example.org"]}]
+            }))
+            .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            f.owner.configure_routing(edit, deadline).await.unwrap();
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            client
+                .write_all(b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\n\r\n")
+                .await
+                .unwrap();
+            let mut peer = f
+                .ca
+                .server("127.0.0.1")
+                .accept(f.upstream.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(head(&mut peer)
+                .await
+                .starts_with("CONNECT api.example.org:443 "));
+            peer.write_all(b"HTTP/1.1 429 Slow down\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+            assert!(head(&mut client).await.starts_with("HTTP/1.1 429"));
+            let errors = f.owner.routing_errors();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0]["host"], "api.example.org");
+            assert_eq!(errors[0]["profile"], "office");
+            assert_eq!(errors[0]["source"], "Published");
+            assert!(errors[0]["reason"].as_str().unwrap().starts_with("429"));
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn routing_cutover_retires_http_and_vpn_only_after_a_valid_edit() {
+        within(async {
+            let f = Fixture::with_vpn().await;
+            let (mut client, mut peer) = f.tunnel().await;
+            let (mut vpn, mut remote) = f.vpn_tunnel(&f.upstream).await;
+            let edit = || async { *f.owner.run(Action::Status).await.unwrap().routing.unwrap() };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut invalid = edit().await;
+            invalid.routing.enabled = true;
+            assert_eq!(
+                f.owner.configure_routing(invalid, deadline).await,
+                Err(Error::InvalidSettings)
+            );
+            client.write_u8(11).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 11);
+            vpn.write_u8(12).await.unwrap();
+            assert_eq!(remote.read_u8().await.unwrap(), 12);
+            let mut valid = edit().await;
+            valid.routing = serde_json::from_value(serde_json::json!({
+                "enabled":true,"profiles":[{"name":"work","upstreams":["selected"],"domains":["example.org"]}]
+            }))
+            .unwrap();
+            f.owner.configure_routing(valid, deadline).await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(vpn.read(&mut [0]).await.unwrap(), 0);
+            assert!(edit().await.routing.enabled);
+            let mut client = f.vpn_request();
+            assert_eq!(gateway_api::read_frame::<gateway_api::Ack>(&mut client).await.unwrap(), gateway_api::Ack::Tcp);
+            client.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n").await.unwrap();
+            let _peer = f.upstream_connect(&f.upstream, "8.8.8.8:443").await;
+            let mut disabled = edit().await;
+            disabled.routing.enabled = false;
+            f.owner.configure_routing(disabled, deadline).await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            let (_legacy, _peer) = f.vpn_tunnel(&f.upstream).await;
+            f.owner.shutdown().await;
+        })
+        .await;
     }
 
     #[tokio::test]

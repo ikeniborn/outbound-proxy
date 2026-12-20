@@ -1,4 +1,4 @@
-//! Single-use proxy connections. No request pooling or retries.
+//! Single-use proxy connections. Never replay application requests.
 
 use crate::{
     catalog::{parse_uri, Endpoint, Entry},
@@ -19,7 +19,13 @@ use rustls::{
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, RootCertStore,
 };
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -38,6 +44,7 @@ pub(crate) const HEAD_LIMIT: usize = 32768;
 pub struct Transport {
     tls_connector: TlsConnector,
     pub(crate) channels: Arc<Channels>,
+    errors: Arc<Mutex<VecDeque<serde_json::Value>>>,
 }
 
 pub async fn connect(entry: &Entry) -> Result<TlsStream<TcpStream>, Error> {
@@ -57,7 +64,100 @@ pub(crate) async fn bounded<T>(
         .map_err(|_| Error::Timeout)?
 }
 
+pub(crate) enum Prepared {
+    Http(Stream, Option<HeaderValue>, Arc<crate::upstream::Channel>),
+    Tunnel(StatusCode, Stream, Bytes),
+}
+
 impl Transport {
+    // Visible only in the authenticated routing dialog. Never retain a URL, header or payload.
+    pub(crate) fn record_failure(
+        &self,
+        source: &str,
+        host: &str,
+        profile: Option<&gateway_api::Profile>,
+        reason: &str,
+    ) {
+        let host = if host.len() <= 254
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            host
+        } else {
+            ""
+        };
+        let mut errors = self.errors.lock().unwrap();
+        if errors.len() == 100 {
+            errors.pop_back();
+        }
+        errors.push_front(serde_json::json!({
+            "time": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "source": source, "host": host, "profile": profile.map(|p| &p.name),
+            "reason": if profile.is_some_and(|p| p.upstreams.is_empty()) { "No upstream in profile" } else { reason },
+        }));
+    }
+
+    pub(crate) fn routing_errors(&self) -> VecDeque<serde_json::Value> {
+        self.errors.lock().unwrap().clone()
+    }
+
+    /// Try only profile members, in catalog order within each availability group.
+    /// A failed measurement lowers priority but cannot permanently disable a route.
+    pub(crate) async fn prepare_profile(
+        &self,
+        entries: &[Entry],
+        members: &[String],
+        target: Option<&str>,
+        budget: Duration,
+    ) -> Result<Prepared, Error> {
+        let mut candidates: Vec<_> = entries
+            .iter()
+            .filter(|entry| members.contains(&entry.name))
+            .map(|entry| {
+                let channel = self.channels.get(entry);
+                (channel.unavailable(), entry, channel)
+            })
+            .collect();
+        candidates.sort_by_key(|(unavailable, ..)| *unavailable);
+        let deadline = Instant::now() + budget;
+        let mut last = Error::Upstream;
+        let count = candidates.len();
+        for (index, (_, entry, channel)) in candidates.into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Timeout);
+            }
+            let attempt = async {
+                let (stream, auth) = self.authenticated(entry).await?;
+                let Some(target) = target else {
+                    return Ok(Prepared::Http(stream, auth, channel.clone()));
+                };
+                let (status, parts) = tunnel(stream, target, auth).await?;
+                Ok(Prepared::Tunnel(
+                    status,
+                    parts.io.into_inner(),
+                    parts.read_buf,
+                ))
+            };
+            match bounded(remaining / (count - index) as u32, attempt).await {
+                Ok(Prepared::Tunnel(status, _, _)) if status.is_server_error() => {
+                    last = Error::Upstream;
+                }
+                Ok(result) => {
+                    // Policy refusals are final. Do not try to bypass a rejected CONNECT.
+                    if matches!(&result, Prepared::Tunnel(status, ..) if status.is_success()) {
+                        channel.observed(true);
+                    }
+                    return Ok(result);
+                }
+                Err(error) => last = error,
+            }
+            channel.observed(false);
+        }
+        Err(last)
+    }
+
     pub fn system() -> Result<Self, Error> {
         Self::from_pem(&std::fs::read(CA_FILE).map_err(|_| Error::TrustRoots)?)
     }
@@ -82,6 +182,7 @@ impl Transport {
         Ok(Self {
             tls_connector: TlsConnector::from(Arc::new(config)),
             channels: Arc::default(),
+            errors: Arc::default(),
         })
     }
 
@@ -249,4 +350,75 @@ pub(crate) async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     }
     .map_err(|_| Error::Upstream)?;
     Ok((response.status(), connection.into_parts()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[allow(dead_code)]
+    mod support {
+        use crate as proxy;
+        include!("../tests/support/mod.rs");
+    }
+    use support::{authenticated, head, listener, within, Ca};
+
+    #[tokio::test]
+    async fn profile_selection_respects_availability_and_never_escapes_the_pool() {
+        within(async {
+            let ca = Ca::new();
+            let transport = ca.transport();
+            let other = listener().await;
+            let primary = listener().await;
+            let backup = listener().await;
+            let entry = |name: &str, addr| Entry {
+                name: name.into(),
+                uri: format!("https://fixture:fixture%2Dpass@{addr}"),
+                dns: Default::default(),
+            };
+            let entries = [
+                entry("outside", other.local_addr().unwrap()),
+                entry("one", primary.local_addr().unwrap()),
+                entry("two", backup.local_addr().unwrap()),
+            ];
+            transport.channels.sync(&entries);
+            let members = ["two".to_owned(), "one".to_owned()];
+            let open =
+                || transport.prepare_profile(&entries, &members, Some("example.com:443"), SETUP);
+            let reply = async |server: &tokio::net::TcpListener, status: u16| {
+                let mut tls = ca
+                    .server("127.0.0.1")
+                    .accept(server.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                let headers = head(&mut tls).await;
+                assert!(headers.starts_with("CONNECT example.com:443 "));
+                assert!(authenticated(&headers));
+                tls.write_all(format!("HTTP/1.1 {status} Result\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                tls.flush().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(open(), async {
+                reply(&primary, 502).await;
+                reply(&backup, 200).await;
+            });
+            assert!(matches!(result, Ok(Prepared::Tunnel(StatusCode::OK, ..))));
+            let (result, ()) = tokio::join!(open(), reply(&backup, 403));
+            assert!(matches!(
+                result,
+                Ok(Prepared::Tunnel(StatusCode::FORBIDDEN, ..))
+            ));
+            let (result, ()) = tokio::join!(open(), async {
+                reply(&backup, 503).await;
+                reply(&primary, 503).await;
+            });
+            assert!(result.is_err());
+            assert!(timeout(Duration::from_millis(50), other.accept())
+                .await
+                .is_err());
+        })
+        .await;
+    }
 }

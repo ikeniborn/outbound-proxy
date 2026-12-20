@@ -1,8 +1,8 @@
 # Outbound Proxy architecture
 
-Applications keep one HTTP proxy address while the operator changes the route behind it. The Rust proxy owns the upstream catalog and chooses a single active entry. An optional Linux WireGuard gateway sends permitted device traffic through the same selection.
+Applications keep one HTTP proxy address while the operator changes the route behind it. The Rust proxy owns the upstream catalog and chooses a route for each connection. The optional Linux WireGuard gateway sends permitted device traffic to the proxy for routing.
 
-This guide describes the Docker edition in [v0.5.0](container-acceptance.md#upstream-management-in-v050). For installation and the first request, start with the [user guide](../README.md#docker-quick-start).
+Routing profiles extend the [v0.5.0 Docker edition](container-acceptance.md#upstream-management-in-v050) in the development build. For installation and the first request, start with the [user guide](../README.md#docker-quick-start).
 
 ## Request paths
 
@@ -13,7 +13,13 @@ flowchart TD
     client["Container"] -->|"Client bridge"| proxy
     device["Remote device"] -->|"WireGuard UDP"| wg["Linux gateway"]
     wg -->|"TCP or DNS over Unix socket"| proxy
-    proxy["Rust proxy"] --> route{"Upstream type?"}
+    proxy["Rust proxy"] --> profile{"Domain rules?"}
+    profile -->|"Off, DNS or internal probe"| selected["Selected upstream"]
+    selected --> route{"Upstream type?"}
+    profile -->|"Matching domain or *"| pool{"Profile member available?"}
+    pool -->|"Yes"| route
+    pool -->|"No"| failure["Fail and record error"]
+    profile -->|"No match and no *"| origin["DIRECT to public destination"]
     route -->|"VLESS"| helper["Private Xray process"]
     route -->|"HTTPS"| https["HTTPS proxy"]
     helper -->|"TCP with TLS or REALITY"| vless["VLESS server"]
@@ -28,7 +34,21 @@ The forwarding listener checks the source address before accepting a request. Ea
 
 Xray runs inside the proxy container. The Unix socket keeps its HTTP listener private and avoids publishing another port. Overlapping connections for one VLESS link share the helper. The process exits when the last stream closes. A new connection can incur startup time. The image includes the [pinned executable and license](image-channels.md#vless-runtime).
 
-If setup fails, the request fails. The relay never opens a direct connection to the destination or replays an interrupted request. A route change applies to new requests and can close existing streams.
+If setup fails, the request fails. The relay never replays an interrupted request or switches to DIRECT on upstream failure.
+
+## Optional routing profiles
+
+The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
+
+With rules disabled, traffic uses the selected upstream. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
+
+The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 or 429 ends the CONNECT attempt and appears in the routing log. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
+
+Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. If no domain matches, the service uses the single optional `*` profile. Without that rule, DIRECT resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
+
+The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. DNS stays on the selected upstream.
+
+The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
 
 ## Listeners and management
 
@@ -51,7 +71,7 @@ The [managed MiniPC](legacy-minipc.md) has its own Compose override, external vo
 
 ## Selection and failover
 
-The [catalog](../crates/proxy/src/catalog.rs) stores entries in priority order and records the selected name separately. An entry's position is its priority, so two entries cannot tie. Reordering the list changes the next search while the current listener keeps serving traffic.
+The [catalog](../crates/proxy/src/catalog.rs) stores entries in priority order and records the selected name separately. An entry's position is its priority, so two entries cannot tie. Reordering changes the next search and refreshes active domain routes.
 
 A rename updates the selected name when necessary. Leaving the URI blank preserves the credentials and per-entry DNS settings. Replacing the active URI during forwarding requires a successful probe.
 
@@ -76,7 +96,7 @@ The first passing eligible candidate wins. If no candidate passes, the current s
 
 | Signal | Producer | Effect |
 | --- | --- | --- |
-| [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. HTTPS measures CONNECT through verified TLS. VLESS requires an end-to-end HTTPS probe. | Updates the panel. It cannot change the route. |
+| [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. HTTPS measures CONNECT through verified TLS. VLESS requires an end-to-end HTTPS probe. | Updates the panel and informs profile priority. It preserves the global selection. |
 | Route validation | Selection, activation and the failover scheduler check CONNECT and an HTTPS response from `example.com`. | Can reject a candidate or commit a verified replacement. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
 | [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |

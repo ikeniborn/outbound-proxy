@@ -1,4 +1,4 @@
-//! Read-only measurements for the local panel, independent of routing and failover.
+//! Panel measurements also inform profile admission. They never change the saved selection.
 
 use crate::{
     catalog::{parse_uri, Entry},
@@ -297,6 +297,7 @@ impl Monitor {
                 continue;
             };
 
+            let channel = self.transport.channels.get(&entry);
             let measurement = measure(&self.transport, &entry, &row.host, row.port);
             tokio::pin!(measurement);
             loop {
@@ -311,6 +312,7 @@ impl Monitor {
                     }
                     health = &mut measurement => {
                         if let Some(slot) = self.slots().iter_mut().find(|slot| Arc::ptr_eq(&slot.entry, &entry)) {
+                            channel.observed(matches!(health.connect, Signal::Milliseconds(_)));
                             slot.row.health = Some(health);
                             slot.due = next_due(now, slot.due);
                             if row.checking {

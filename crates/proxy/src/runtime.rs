@@ -281,8 +281,40 @@ impl Management {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct ProfileRoutes {
+    pub rules: gateway_api::Routing,
+    pub entries: Vec<Entry>,
+}
+
+impl ProfileRoutes {
+    fn from_state(state: &State) -> Self {
+        if !state.routing.enabled {
+            return Self::default();
+        }
+        Self {
+            rules: state.routing.clone(),
+            entries: state.upstreams.clone(),
+        }
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        // Disabled profiles are drafts. Their membership can change without a cutover.
+        if !state.routing.enabled {
+            return !self.rules.enabled;
+        }
+        self.rules == state.routing
+            && self
+                .entries
+                .iter()
+                .map(|e| (&e.name, &e.uri))
+                .eq(state.upstreams.iter().map(|e| (&e.name, &e.uri)))
+    }
+}
+
 struct Route {
     entry: Arc<Entry>,
+    routing: Arc<ProfileRoutes>,
     docker: bool,
     sockets: Vec<(Arc<Listener>, Frontend)>,
 }
@@ -290,6 +322,7 @@ struct Route {
 impl Route {
     fn matches(&self, state: &State, network: &Network) -> bool {
         state.enabled
+            && self.routing.matches(state)
             && self.docker == (state.docker && network.docker_supported())
             && state.upstreams.iter().any(|entry| {
                 Some(&entry.name) == state.selected.as_ref()
@@ -371,15 +404,40 @@ impl Routes {
             ip: LOCAL,
             sources: vec![LOCAL.into()],
         };
+        // The in-container failover probe must always exercise the upstream.
         add(&local, &self.host)?;
+        let mut policy = self
+            .network
+            .vpn
+            .clone()
+            .unwrap_or_else(|| gateway_api::Policy {
+                dns: Ipv4Addr::UNSPECIFIED,
+                excluded: Vec::new(),
+            });
+        for endpoint in [&self.network.forward, &self.network.management]
+            .into_iter()
+            .chain(&self.network.client)
+        {
+            policy.excluded.push(endpoint.ip.into());
+            policy.excluded.extend(&endpoint.sources);
+        }
+        policy.excluded.extend(self.network.lan.map(Ipv4Net::from));
+        let routing = Arc::new(ProfileRoutes::from_state(state));
         if self.network.forward.ip != LOCAL {
-            add(&self.network.forward, &self.host)?;
+            add(
+                &self.network.forward,
+                &self.host.with_profiles(&routing, &policy, "Published"),
+            )?;
         }
         if let Some(client) = self.network.client.as_ref().filter(|_| state.docker) {
-            add(client, &self.client)?;
+            add(
+                client,
+                &self.client.with_profiles(&routing, &policy, "Docker"),
+            )?;
         }
         Ok(Some(Route {
             entry: Arc::new(entry.clone()),
+            routing,
             docker: state.docker && self.network.docker_supported(),
             sockets,
         }))
@@ -420,7 +478,7 @@ impl Routes {
                 }
             }
             if running && route.matches(state, &self.network) {
-                vpn.resume(route.entry.clone());
+                vpn.resume(route.entry.clone(), route.routing.clone());
                 return;
             }
         }

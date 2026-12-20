@@ -55,6 +55,9 @@ pub(crate) enum Command {
         name: String,
         #[arg(skip)]
         uri: String,
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     Priority {
         name: String,
@@ -101,7 +104,7 @@ impl Command {
             Self::Status {} | Self::List {} | Self::Recover {} | Self::Tick {} => !panel,
             Self::CheckAll {} => panel,
             Self::Ui {} => false,
-            Self::Add { name, uri } => !name.is_empty() && !uri.is_empty(),
+            Self::Add { name, uri, .. } => !name.is_empty() && !uri.is_empty(),
             Self::Update { name, uri, .. } => {
                 !name.is_empty() && uri.as_ref().is_none_or(|s| !s.is_empty())
             }
@@ -120,11 +123,17 @@ impl Command {
             Self::Disable {} => Action::Disable,
             Self::Recover {} => Action::Recover,
             Self::Tick {} => Action::Tick,
-            Self::Add { name, uri } => Action::Add(Entry {
-                name,
-                uri,
-                dns: Default::default(),
-            }),
+            Self::Add { name, uri, profile } => {
+                let entry = Entry {
+                    name,
+                    uri,
+                    dns: Default::default(),
+                };
+                match profile {
+                    Some(name) => Action::AddToProfile(entry, name),
+                    None => Action::Add(entry),
+                }
+            }
             Self::Update {
                 name,
                 new_name,

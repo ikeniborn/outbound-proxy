@@ -122,6 +122,7 @@ async function request(path, data) {
     csrf = "";
     clearUpstreamRates();
     window.wireguard?.reset();
+    el("routing-dialog").close();
     el("panel").hidden = true;
     el("login").hidden = localSession;
     if (localSession) throw new Error("Local session expired. Reload this page to reopen the panel.");
@@ -379,7 +380,7 @@ async function mutate(action) {
   });
 }
 
-function openEditor(name) {
+function openEditor(name, routing) {
   editing = name;
   const update = name !== null;
   el("editor-title").textContent = update ? "Edit upstream" : "Add upstream";
@@ -387,6 +388,14 @@ function openEditor(name) {
   el("uri").value = "";
   el("uri").required = !update;
   el("uri-help").textContent = update ? "Leave blank to keep the saved URI." : "Use authenticated https:// or vless:// with TCP and TLS or REALITY.";
+  const profile = el("editor-profile");
+  profile.required = !update && routing.enabled;
+  el("editor-routing").hidden = !profile.required;
+  profile.replaceChildren(new Option("Choose a profile", ""));
+  if (profile.required) {
+    if (!routing.profiles.length) throw new Error("Create a routing profile before adding an upstream.");
+    for (const p of routing.profiles) profile.add(new Option(p.name, p.name));
+  }
   el("editor").showModal();
   el(update ? "uri" : "name").focus();
 }
@@ -476,16 +485,20 @@ el("port-form").addEventListener("submit", event => {
   mutate({action: "port", value: el("port").valueAsNumber});
 });
 el("check-all").addEventListener("click", () => checkHealth({action: "check-all"}));
-el("add").addEventListener("click", () => openEditor(null));
+el("add").addEventListener("click", () => perform(async () => {
+  openEditor(null, (await request("/api/routing")).routing);
+}));
 el("cancel").addEventListener("click", () => el("editor").close());
 el("editor").addEventListener("close", () => {
   el("uri").value = "";
   el("name").value = "";
+  el("editor-profile").replaceChildren();
 });
 el("editor-form").addEventListener("submit", event => {
   event.preventDefault();
   const action = {action: editing === null ? "add" : "update", name: editing ?? el("name").value};
   if (editing !== null && editing !== el("name").value) action.new_name = el("name").value;
+  if (editing === null && el("editor-profile").required) action.profile = el("editor-profile").value;
   if (el("uri").value) action.uri = el("uri").value;
   el("uri").value = "";
   el("editor").close();
@@ -509,3 +522,172 @@ async function reopen() {
   }
 }
 window.addEventListener("DOMContentLoaded", reopen);
+
+(() => {
+  const dialog = el("routing-dialog");
+  const list = el("routing-list");
+  const fields = el("routing-assignments");
+  const error = el("routing-error");
+  const save = el("routing-save");
+  const enabled = el("routing-enabled");
+  const log = el("routing-errors");
+  let generation;
+  let profiles = [];
+  let assignments = [];
+
+  function options(rows = assignments) {
+    for (const {select} of rows) {
+      const selected = select.value;
+      select.replaceChildren(new Option("Unassigned", ""));
+      for (const row of profiles) select.add(new Option(row.name.value.trim() || "New profile", row.id));
+      select.value = selected;
+      select.required = enabled.checked;
+    }
+    el("routing-add").disabled = profiles.length >= 32;
+  }
+
+  enabled.onchange = () => options();
+
+  function assign(upstream, selected) {
+    const field = document.createElement("label");
+    const select = document.createElement("select");
+    field.append(upstream, select);
+    fields.append(field);
+    assignments.push({select, upstream});
+    options([{select}]);
+    select.value = profiles.find(row => row.name.value === selected)?.id || "";
+  }
+
+  function add(profile) {
+    const item = el("routing-profile").content.firstElementChild.cloneNode(true);
+    const name = item.querySelector("input");
+    const domains = item.querySelector("textarea");
+    const row = {name, domains, id: String(Number(profiles.at(-1)?.id || 0) + 1)};
+    profiles.push(row);
+    name.value = profile.name;
+    domains.value = profile.domains.join("\n");
+    name.oninput = () => options();
+    item.querySelector("button").onclick = () => {
+      if (assignments.some(a => a.select.value === row.id)) {
+        error.textContent = "Unassign this profile before removing it.";
+        error.hidden = false;
+        return;
+      }
+      error.hidden = true;
+      profiles = profiles.filter(p => p !== row);
+      item.remove();
+      options();
+    };
+    list.append(item);
+    options();
+    return name;
+  }
+
+  function showLog(errors) {
+    log.replaceChildren();
+    el("routing-log").open = false;
+    if (!errors.length) log.textContent = "No recent errors.";
+    for (const {time, source, host, profile, reason} of errors) {
+      const item = document.createElement("li");
+      const date = new Date(time * 1000).toLocaleString();
+      item.textContent = [date, source, host || "Unknown", profile || "DIRECT", reason].join(" · ");
+      if (!profile && /[a-z]/i.test(host.split(".").at(-1))) {
+        const select = document.createElement("select");
+        select.setAttribute("aria-label", "Add " + host + " to a profile");
+        select.onfocus = () => {
+          select.replaceChildren(new Option("Add to profile…", ""));
+          for (const row of profiles) select.add(new Option(row.name.value || "New profile", row.id));
+        };
+        select.onfocus();
+        select.onchange = () => {
+          const row = profiles.find(p => p.id === select.value);
+          if (row) {
+            row.domains.value = [row.domains.value.trim(), host].filter(Boolean).join("\n");
+            row.domains.focus();
+          }
+          select.value = "";
+        };
+        item.append(select);
+      }
+      log.append(item);
+    }
+  }
+
+  el("routing-add").onclick = () => add({name: "", domains: []}).focus();
+  el("routing-edit").onclick = () => perform(async () => {
+    const edit = await request("/api/routing");
+    generation = edit.generation;
+    const routing = edit.routing;
+    enabled.checked = routing.enabled;
+    error.hidden = true;
+    for (const profile of routing.profiles) add(profile);
+    for (const name of edit.upstreams) {
+      assign(name, routing.profiles.find(p => p.upstreams.includes(name))?.name);
+    }
+    showLog(edit.errors);
+    dialog.showModal();
+  });
+  el("routing-cancel").onclick = () => dialog.close();
+  dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+  dialog.onclose = () => {
+    list.replaceChildren();
+    fields.replaceChildren();
+    log.replaceChildren();
+    profiles = [];
+    assignments = [];
+  };
+  el("routing-form").onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const routing = {
+      enabled: enabled.checked,
+      profiles: profiles.map(p => ({
+        name: p.name.value.trim(),
+        upstreams: assignments.filter(a => a.select.value === p.id).map(a => a.upstream),
+        domains: p.domains.value.split("\n").map(s => s.trim()).filter(Boolean)
+      }))
+    };
+    const seen = new Map();
+    for (const profile of routing.profiles) {
+      for (const [index, rule] of profile.domains.entries()) {
+        if (rule.includes("*") && rule !== "*" && !/^\*\.[^*]+$/.test(rule)) {
+          error.textContent = "Use * alone for all other traffic or a suffix such as *.example.org.";
+          error.hidden = false;
+          return;
+        }
+        const domain = rule.toLowerCase().replace(/^\*\./, "").replace(/\.$/, "");
+        profile.domains[index] = domain;
+        if (seen.has(domain)) {
+          error.textContent = "Duplicate domain " + domain + " in " + seen.get(domain) + " and " + profile.name + ".";
+          error.hidden = false;
+          return;
+        }
+        seen.set(domain, profile.name);
+      }
+    }
+    for (const domain of seen.keys()) {
+      let parent = domain;
+      while (parent.includes(".")) {
+        parent = parent.slice(parent.indexOf(".") + 1);
+        if (seen.has(parent)) {
+          error.textContent = domain + " is already covered by " + parent + " in " + seen.get(parent) + ".";
+          error.hidden = false;
+          return;
+        }
+      }
+    }
+    error.hidden = true;
+    save.disabled = dialog.inert = true;
+    try {
+      await request("/api/routing", {generation, routing});
+      dialog.close();
+      await perform(refresh);
+    } catch (failure) {
+      error.textContent = failure.message;
+      error.hidden = false;
+    } finally {
+      save.disabled = dialog.inert = false;
+    }
+  };
+  window.addEventListener("pagehide", () => dialog.close());
+})();

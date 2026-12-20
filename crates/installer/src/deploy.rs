@@ -103,6 +103,7 @@ impl Host<'_> {
             return Err(STATUS);
         }
         let state = Catalog {
+            routing: Default::default(),
             selected: view.selected,
             port: view.port,
             enabled: view.enabled,
@@ -215,8 +216,14 @@ impl Host<'_> {
         Ok(reply["forwarding"].as_bool())
     }
 
-    fn route(&self, port: u16) -> Result<()> {
+    fn route(&self, port: u16, id: &str, live: &Evidence) -> Result<()> {
         self.runner.listener(port)?;
+        if live.profile_routing {
+            // The published probe can use another profile or DIRECT. Check the selection separately.
+            let name = live.view.selected.as_deref().ok_or(STATUS)?;
+            self.run(&["docker", "exec", id, "outbound-proxy", "check", name])
+                .map_err(|_| ROUTE)?;
+        }
         let result = self.run(&[
             self.curl(),
             "-q",
@@ -329,7 +336,7 @@ impl Host<'_> {
         if let Some(marker) = restore {
             if marker.matches(&live)? {
                 if live.view.enabled {
-                    self.route(config.port)?;
+                    self.route(config.port, id, &live)?;
                     // The probe can take 15 seconds. Discard its result on a newer generation.
                     if self.read_catalog(config, id)? != live {
                         return Err(CHANGED);
@@ -349,8 +356,10 @@ impl Host<'_> {
             self.compare(id, config, before, &live)?;
         }
         if live.view.enabled {
-            self.route(config.port)?;
-            if self.cli(config, id)? != live.view {
+            self.route(config.port, id, &live)?;
+            if self.cli(config, id)? != live.view
+                || !backup::still_current(self, id, &live.generation)?
+            {
                 return Err(CHANGED);
             }
         }
