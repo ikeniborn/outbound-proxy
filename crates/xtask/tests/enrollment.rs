@@ -1564,3 +1564,59 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
     "###,
     )
 }
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn late_panel_reads_cannot_rebase_open_edits_or_link_previews() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "An editor must use the catalog generation it opened with after a delayed refresh",
+        r###"
+        const original = window.fetch;
+        upstreams = [{name:"first",host:"proxy.test",port:443}];
+        let generation = "one", submitted, requested, confirmations = 0;
+        let routing = {enabled:false,profiles:[
+          {name:"ru",domains:["ru"],upstreams:["first"]},
+          {name:"notru",domains:["*"],upstreams:[]}
+        ]};
+        window.confirm = () => { confirmations++; return false; };
+        window.fetch = async (path, opts) => {
+          if (path === "/api/routing" && opts.method === "GET") {
+            return Response.json({generation,routing,upstreams:["first"],errors:[]});
+          }
+          if (path !== "/api/routing" && path !== "/api/upstream/uri") return original(path, opts);
+          const data = JSON.parse(opts.body);
+          if (path === "/api/routing") submitted = data.generation;
+          else requested = data.generation;
+          if (data.generation !== generation) return Response.json({error:"Settings changed."},{status:409});
+          if (path === "/api/upstream/uri") return Response.json("https://test:private@proxy.test");
+          routing = data.routing;
+          return Response.json({saved:true});
+        };
+        await refresh();
+        click(".profile-edit");
+        $("#routing-domains").value = "*.ru, *.su";
+        generation = "two";
+        routing.profiles[1].domains = ["com"];
+        // An outstanding status read can finish after the editor opens.
+        await refresh();
+        click("#routing-save");
+        if (!await until(()=>!$("#panel").disabled) || submitted !== "one" || confirmations
+            || !shown("#routing-error") || $("#routing-domains").value !== "*.ru, *.su"
+            || routing.profiles[1].domains[0] !== "com") return false;
+        click("#routing-cancel");
+        click(".profile-edit");
+        $("#routing-domains").value = "*.ru, *.su";
+        click("#routing-save");
+        if (!await until(()=>!$("#panel").disabled) || submitted !== "two" || confirmations
+            || routing.profiles[0].domains.length !== 2 || routing.profiles[1].domains[0] !== "com") return false;
+        click('[aria-label="Edit first"]');
+        generation = "three";
+        await refresh();
+        click("#uri-show");
+        return await until(()=>!$("#uri-show").disabled) && requested === "two" && !$("#uri").value
+          && $("#uri-help").textContent === "Settings changed.";
+    "###,
+    )
+}

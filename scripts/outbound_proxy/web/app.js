@@ -412,9 +412,8 @@ reveal.onclick = async () => {
     const token = ++preview;
     reveal.disabled = uri.readOnly = true;
     try {
-      const generation = routingPanel.generation();
-      if (!generation) throw new Error(t("Refresh status before showing the saved URI."));
-      const saved = await request("/api/upstream/uri", {name: editing, generation});
+      if (!editing.generation) throw new Error(t("Refresh status before showing the saved URI."));
+      const saved = await request("/api/upstream/uri", editing);
       if (token !== preview || !el("editor").open || document.hidden) return;
       uri.value = saved;
       el("uri-help").textContent = t("Saved URI · Read only. Hide it to paste a replacement.");
@@ -439,8 +438,8 @@ window.addEventListener("pagehide", () => {
 });
 
 function openEditor(name, routing) {
-  editing = name;
   const update = name !== null;
+  editing = update ? {name, generation: routingPanel.generation()} : null;
   el("editor-title").textContent = update ? t("Edit upstream") : t("Add upstream");
   el("name").value = name || "";
   hideUri();
@@ -565,8 +564,8 @@ el("editor").addEventListener("close", () => {
 });
 el("editor-form").addEventListener("submit", event => {
   event.preventDefault();
-  const action = {action: editing === null ? "add" : "update", name: editing ?? el("name").value};
-  if (editing !== null && editing !== el("name").value) action.new_name = el("name").value;
+  const action = {action: editing === null ? "add" : "update", name: editing?.name ?? el("name").value};
+  if (editing !== null && editing.name !== el("name").value) action.new_name = el("name").value;
   if (editing === null && el("editor-profile").required) action.profile = el("editor-profile").value;
   if (!uri.readOnly && uri.value) action.uri = uri.value;
   hideUri();
@@ -607,7 +606,7 @@ const routingPanel = (() => {
 
   // Older panel versions stored suffixes without the wildcard.
   const display = rule => rule === "*" || rule.startsWith("*.") ? rule : "*." + rule;
-  const owner = upstream => snapshot.routing.profiles.find(p => p.upstreams.includes(upstream));
+  const owner = (routing, upstream) => routing.profiles.find(p => p.upstreams.includes(upstream));
 
   function message(target, text) {
     target.textContent = text;
@@ -658,7 +657,7 @@ const routingPanel = (() => {
       }
       const effect = enabled ? " " + t("Its domains may go DIRECT. Active sessions will close.") : "";
       if (window.confirm(t("Remove profile {0}?", profile.name) + effect)) {
-        commit({enabled, profiles: profiles.filter(p => p !== profile)});
+        commit(snapshot.generation, {enabled, profiles: profiles.filter(p => p !== profile)});
       }
     };
     return item;
@@ -708,7 +707,7 @@ const routingPanel = (() => {
     try {
       snapshot = await request("/api/routing");
       const {routing, upstreams, errors} = snapshot;
-      const free = upstreams.filter(u => !owner(u));
+      const free = upstreams.filter(u => !owner(routing, u));
       enabled.disabled = !routing.enabled && (!routing.profiles.length || free.length > 0);
       enabled.textContent = routing.enabled ? t("Domain rules on") : t("Domain rules off");
       enabled.setAttribute("aria-checked", String(routing.enabled));
@@ -730,8 +729,7 @@ const routingPanel = (() => {
     }
   }
 
-  function commit(routing) {
-    const generation = snapshot.generation;
+  function commit(generation, routing) {
     return perform(async () => {
       dialog.inert = true;
       try {
@@ -782,7 +780,8 @@ const routingPanel = (() => {
   }
 
   function edit(index, host) {
-    const {routing, upstreams} = snapshot;
+    // A delayed refresh can replace the panel snapshot while this dialog is open.
+    const {generation, routing, upstreams} = snapshot;
     const profile = routing.profiles[index];
     el("routing-title").textContent = profile ? t("Edit profile") : t("Add profile");
     name.value = profile?.name || "";
@@ -797,7 +796,7 @@ const routingPanel = (() => {
     fields.replaceChildren();
     if (!upstreams.length) fields.textContent = t("No upstreams configured.");
     for (const [i, upstream] of upstreams.entries()) {
-      const current = owner(upstream);
+      const current = owner(routing, upstream);
       const label = document.createElement("label");
       const check = document.createElement("input");
       check.type = "checkbox";
@@ -816,7 +815,7 @@ const routingPanel = (() => {
       const rules = domains.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean).map(rule => saved.get(rule) || rule);
       const unchanged = profile && members.length === profile.upstreams.length && members.every(u => profile.upstreams.includes(u));
       const changed = {name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
-      const moves = members.filter(u => owner(u) && owner(u) !== profile);
+      const moves = members.filter(u => !profile?.upstreams.includes(u) && owner(routing, u));
       const profiles = routing.profiles.map(p => p === profile ? changed
         : {...p, upstreams: p.upstreams.filter(u => !moves.includes(u))});
       if (!profile) profiles.push(changed);
@@ -824,7 +823,7 @@ const routingPanel = (() => {
       if (problem) return message(error, problem);
       if (moves.length && !window.confirm(t("Move {0} to {1}? Profiles left without upstreams will fail matching requests.",
         moves.join(", "), changed.name))) return;
-      commit({enabled: routing.enabled, profiles});
+      commit(generation, {enabled: routing.enabled, profiles});
     };
     dialog.showModal();
     (host ? domains : name).focus();
@@ -834,7 +833,7 @@ const routingPanel = (() => {
     const routing = snapshot.routing;
     const prompt = routing.enabled ? t("Turn off rules and use the selected upstream for all traffic?")
       : t("Enable rules for VPN, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”. VPN DNS keeps the selected upstream.");
-    if (window.confirm(prompt + " " + t("Active sessions will close."))) commit({...routing, enabled: !routing.enabled});
+    if (window.confirm(prompt + " " + t("Active sessions will close."))) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
   };
   el("routing-refresh").onclick = () => perform(load);
   el("routing-add").onclick = () => edit(-1);
