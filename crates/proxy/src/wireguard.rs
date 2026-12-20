@@ -260,6 +260,14 @@ where
     (200, body)
 }
 
+pub(crate) async fn gateway_enabled() -> Result<bool, crate::Error> {
+    let request = Control::Status { instance: None };
+    match timeout(Duration::from_secs(3), control(&request)).await {
+        Ok(Ok(Ack::Status(status))) if valid_status(&status) => Ok(status.enabled),
+        _ => Err(crate::Error::GatewayUnavailable),
+    }
+}
+
 pub(crate) async fn request(
     owner: &Owner,
     slots: &Semaphore,
@@ -267,12 +275,53 @@ pub(crate) async fn request(
     expiry: Instant,
 ) -> (u16, Value) {
     let installed = owner.vpn_installed();
+    // Serialize the enable check and control write against operations that
+    // could remove the last usable route. Never hold the catalog lock over IPC.
+    let change = if installed
+        && matches!(
+            operation,
+            Control::Change(Change {
+                action: Mutation::Gateway { .. },
+                ..
+            })
+        ) {
+        let Ok(guard) = timeout_at(expiry, owner.vpn_transition()).await else {
+            return (403, json!({"error":"Request rejected."}));
+        };
+        if matches!(
+            operation,
+            Control::Change(Change {
+                action: Mutation::Gateway { enabled: true },
+                ..
+            })
+        ) {
+            let Ok(view) = owner.run(Action::Status).await else {
+                return (
+                    503,
+                    json!({"error":"Routing settings unavailable. Check recovery status."}),
+                );
+            };
+            if !view.profile_ready() {
+                return (
+                    409,
+                    json!({"error":"Enable domain rules and configure a profile with a domain and an upstream first."}),
+                );
+            }
+        }
+        if Instant::now() >= expiry {
+            return (403, json!({"error":"Request rejected."}));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let result = if installed {
         exchange(slots, &operation, control(&operation)).await
     } else {
         Err(Rejection::Unavailable)
     };
-    // Read the committed route after IPC. No inventory query or operation lock spans the call.
+    drop(change);
+    // Read the committed route after IPC. No inventory query or catalog lock spans the call.
     let view = owner.run(Action::Status).await.ok();
     let remaining = expiry.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -288,6 +337,7 @@ pub(crate) async fn request(
         "available": result.is_ok(),
         "forwarding": forwarding,
         "route_id": route_id,
+        "profile_ready": view.as_ref().is_some_and(|v|v.profile_ready()),
         "dns_settings": view.as_ref().map(|v| &v.dns),
         "selected": view.and_then(|v| v.selected),
         "session_remaining_secs": remaining.as_secs(),

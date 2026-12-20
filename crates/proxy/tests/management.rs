@@ -1077,6 +1077,23 @@ async fn routing_edits_bind_new_upstreams_atomically_and_track_catalog_changes()
 }
 
 #[tokio::test]
+async fn a_delayed_remove_cannot_delete_a_replacement_with_the_same_name() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    let add = json!({"action":"add","name":"work","uri":"https://test:fixture@first.test"});
+    server.action(&add.to_string(), &auth, 200).await;
+    let old = server.get("/api/routing", &auth, 200).await.json();
+    let mut remove = json!({"action":"remove","name":"work","generation":old["generation"]});
+    let update = json!({"action":"update","name":"work","uri":"https://test:fixture@second.test"});
+    server.action(&update.to_string(), &auth, 200).await;
+    server.action(&remove.to_string(), &auth, 409).await;
+    let current = server.get("/api/routing", &auth, 200).await.json();
+    assert_eq!(current["upstreams"], json!(["work"]));
+    remove["generation"] = current["generation"].clone();
+    server.action(&remove.to_string(), &auth, 200).await;
+}
+
+#[tokio::test]
 async fn reveal_only_one_saved_uri_in_a_current_local_session() {
     let server = Fixture::new(None).await;
     let auth = server.session().await;

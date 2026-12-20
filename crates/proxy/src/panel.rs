@@ -311,12 +311,15 @@ impl Panel {
             return Err(400);
         }
         let length = one(headers, "Content-Length").ok_or(400u16)?;
-        // A complete routing edit includes all profiles, domains and upstream names.
+        // A full edit carries both domain lists per profile, providers and member names.
         let size = if path == "/api/routing"
-            && length.len() <= 6
+            && length.len() <= 7
             && length.bytes().all(|b| b.is_ascii_digit())
         {
-            length.parse().ok().filter(|n| (1..=512 * 1024).contains(n))
+            length
+                .parse()
+                .ok()
+                .filter(|n| (1..=1024 * 1024).contains(n))
         } else {
             body_size(length)
         }
@@ -434,6 +437,14 @@ impl Panel {
                 _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
                 Ok(view) if view.routing.is_some() => {
                     let mut data = json!(view.routing);
+                    if self.service.owner.vpn_installed() {
+                        data["dns_default"] = json!(view
+                            .dns
+                            .iter()
+                            .find(|e| e.upstream.is_some() && e.upstream == view.selected)
+                            .map(|e| e.rules.clone())
+                            .unwrap_or_default());
+                    }
                     data["upstreams"] =
                         json!(view.upstreams.iter().map(|u| &u.name).collect::<Vec<_>>());
                     data["errors"] = json!(self.service.owner.routing_errors());
@@ -444,6 +455,16 @@ impl Panel {
             Request::Routing(Some(edit), expiry) => {
                 match self.service.owner.configure_routing(*edit, expiry).await {
                     Ok(()) => Reply::json(200, json!({"saved":true})),
+                    Err(crate::Error::VpnMustStop) => Reply::json(
+                        409,
+                        json!({"code":"vpn_active","error":crate::Error::VpnMustStop.to_string()}),
+                    ),
+                    Err(crate::Error::GatewayUnavailable) => {
+                        Reply::error(503, &crate::Error::GatewayUnavailable.to_string())
+                    }
+                    Err(crate::Error::InvalidDns) => {
+                        Reply::error(400, &crate::Error::InvalidDns.to_string())
+                    }
                     Err(crate::Error::InvalidSettings) => Reply::error(
                         400,
                         "Check profile names, overlapping domains and upstream membership.",
@@ -487,6 +508,10 @@ impl Panel {
             }
             Request::Run(action) => match self.service.run(action).await {
                 Ok(view) => Reply::json(200, json!(view)),
+                Err(crate::Error::VpnMustStop) => Reply::json(
+                    409,
+                    json!({"code":"vpn_active","error":crate::Error::VpnMustStop.to_string()}),
+                ),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
         }

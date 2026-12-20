@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 pub(crate) const ROUTE: DeployError =
     DeployError("The published host port failed the fresh HTTPS forwarding probe.");
 const STATUS: DeployError = DeployError("Invalid or inconsistent local service status.");
+const MIGRATING: DeployError = DeployError("WireGuard is waiting for a usable routing profile.");
 const CHANGED: DeployError = DeployError("The replacement changed the committed catalog or route.");
 const MISSING: DeployError = DeployError("The deployment catalog volume is missing.");
 const ACTIVE_ROUTE: DeployError = DeployError(
@@ -213,6 +214,10 @@ impl Host<'_> {
                 "The replacement changed the committed WireGuard state.",
             ));
         }
+        // Old images omit this field. Do not block withdrawal of a broken gateway.
+        if expected.is_some() && status.enabled && reply["profile_ready"] == false {
+            return Err(MIGRATING);
+        }
         Ok(reply["forwarding"].as_bool())
     }
 
@@ -250,10 +255,17 @@ impl Host<'_> {
         Ok(())
     }
 
-    fn compare(&self, id: &str, config: &Config, prior: &Evidence, live: &Evidence) -> Result<()> {
+    fn compare(
+        &self,
+        id: &str,
+        config: &Config,
+        prior: &Evidence,
+        live: &Evidence,
+        migrate_vpn: bool,
+    ) -> Result<()> {
         let before = &prior.view;
         let after = &live.view;
-        if prior.credentials != live.credentials
+        if !prior.matches_credentials(live, migrate_vpn)
             || before.upstreams != after.upstreams
             || before.enabled != after.enabled
             || before.failover != after.failover
@@ -293,7 +305,14 @@ impl Host<'_> {
         expected: Option<&GatewayEvidence>,
         enabled: bool,
     ) -> Result<()> {
-        let mut forwarding = self.gateway_status(config, cookie, expected)?;
+        let mut forwarding = match self.gateway_status(config, cookie, expected) {
+            // The proxy retries its startup migration after three seconds.
+            Err(MIGRATING) => {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                self.gateway_status(config, cookie, expected)?
+            }
+            result => result?,
+        };
         // The proxy retries binding the private data socket once per second.
         if enabled && forwarding == Some(false) {
             std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -329,7 +348,7 @@ impl Host<'_> {
         &self,
         config: &Config,
         id: &str,
-        expected: Option<&Evidence>,
+        expected: Option<(&Evidence, bool)>,
         restore: Option<&ClientRestore>,
     ) -> Result<Evidence> {
         let mut live = self.read_catalog(config, id)?;
@@ -352,8 +371,8 @@ impl Host<'_> {
                 }
             }
         }
-        if let Some(before) = expected {
-            self.compare(id, config, before, &live)?;
+        if let Some((before, migrate_vpn)) = expected {
+            self.compare(id, config, before, &live, migrate_vpn)?;
         }
         if live.view.enabled {
             self.route(config.port, id, &live)?;
@@ -384,9 +403,23 @@ impl Host<'_> {
         self.compose(config, &["up", "-d", "--pull", "never"])?;
         let proxy = self.verify_endpoints(config)?;
         let cookie = self.session()?;
-        let catalog = self.verify_catalog(config, &proxy, expected, restore)?;
+        // Let the proxy finish restoring a legacy gateway before probing a
+        // generation that the migration would retire during the HTTPS check.
+        let legacy = expected
+            .filter(|prior| prior.default_profile.is_some() && gateway.is_some_and(|g| g.enabled));
+        if let Some(prior) = legacy {
+            self.verify_gateway_ready(config, &cookie, gateway, prior.view.enabled)?;
+        }
+        let catalog = self.verify_catalog(
+            config,
+            &proxy,
+            expected.map(|e| (e, legacy.is_some())),
+            restore,
+        )?;
         if config.gateway.is_some() {
-            self.verify_gateway_ready(config, &cookie, gateway, catalog.view.enabled)?;
+            if legacy.is_none() || restore.is_some() {
+                self.verify_gateway_ready(config, &cookie, gateway, catalog.view.enabled)?;
+            }
             let id = self.compose(config, &["ps", "-q", "gateway"])?;
             let item = self.owned_container(&id)?;
             if item["Config"]["Labels"]["com.docker.compose.service"] != "gateway" {
@@ -750,9 +783,6 @@ pub fn execute(
                 return Err(CHANGED);
             }
         }
-        if let Some(prior) = expected.as_ref() {
-            journal.remember_preference(&record, prior)?;
-        }
         let mut gateway = None;
         if let Some(model) = std::iter::once(&candidate)
             .chain(active)
@@ -768,6 +798,13 @@ pub fn execute(
             if candidate.gateway.is_some() {
                 gateway = Some(current);
             }
+        }
+        if let Some(prior) = expected.as_ref() {
+            journal.remember_preference(
+                &record,
+                prior,
+                gateway.as_ref().is_some_and(|g| g.enabled),
+            )?;
         }
         host.start(&candidate, expected.as_ref(), None, gateway.as_ref())?;
         let mut committed = record.clone();

@@ -1,8 +1,8 @@
-//! DNS over verified HTTPS or TLS inside the route's authenticated CONNECT tunnel.
+//! Verified DNS over HTTPS or TLS for the chosen VPN route.
 use crate::{
     catalog::Entry,
     transport::{self, Transport},
-    vpn::{open, TunnelIo},
+    vpn::{open_checked, TunnelIo},
     Error,
 };
 use gateway_api::{dns_question, matches_question, DnsMode, DnsRules, Policy, Protocol};
@@ -32,6 +32,28 @@ const MEDIA: &str = "application/dns-message";
 struct Connection {
     sender: http1::SendRequest<Full<Bytes>>,
     driver: http1::Connection<TokioIo<TlsStream<TunnelIo>>, Full<Bytes>>,
+}
+
+// Routing suffixes contain only ASCII letters, digits and hyphens. Preserve
+// label boundaries even when the question contains binary data or literal dots.
+pub(crate) fn routing_name(wire: &[u8]) -> Result<String, Error> {
+    let mut name = dns_question(wire).ok_or(Error::Upstream)?;
+    let mut host = String::new();
+    while name[0] != 0 {
+        let end = 1 + usize::from(name[0]);
+        if !host.is_empty() {
+            host.push('.');
+        }
+        for &byte in &name[1..end] {
+            host.push(if byte.is_ascii_alphanumeric() || byte == b'-' {
+                byte as char
+            } else {
+                '_'
+            });
+        }
+        name = &name[end..];
+    }
+    Ok(host)
 }
 
 // Compare complete wire labels. A literal dot inside one label is not a separator.
@@ -72,7 +94,7 @@ pub(crate) fn allowed(rules: &DnsRules, policy: &Policy) -> bool {
 
 pub struct Resolver {
     transport: Transport,
-    entry: Arc<Entry>,
+    entry: Option<Arc<Entry>>,
     connection: Option<Box<Connection>>,
 }
 
@@ -83,13 +105,32 @@ impl Resolver {
         }
         Ok(Self {
             transport,
-            entry,
+            entry: Some(entry),
             connection: None,
         })
     }
 
+    pub(crate) fn direct(transport: Transport, policy: &Policy) -> Result<Self, Error> {
+        if !policy.allows_tcp(ADDRESS) {
+            return Err(Error::Upstream);
+        }
+        Ok(Self {
+            transport,
+            entry: None,
+            connection: None,
+        })
+    }
+
+    fn upstream(&self) -> Option<&str> {
+        self.entry.as_ref().map(|e| e.name.as_str())
+    }
+
     async fn tls(&self, address: SocketAddrV4, host: &str) -> Result<TlsStream<TunnelIo>, Error> {
-        let tunnel = open(&self.transport, &self.entry, address).await?;
+        let tunnel = match &self.entry {
+            Some(entry) => open_checked(&self.transport, entry, address).await?,
+            None if address == ADDRESS => TunnelIo::direct(address).await?,
+            None => return Err(Error::Upstream),
+        };
         self.transport.tls(host, tunnel).await
     }
 
@@ -118,21 +159,29 @@ impl Resolver {
 
     /// The VPN session owns the setup deadline and the peer grant.
     pub async fn query(&mut self, wire: &[u8]) -> Result<Vec<u8>, Error> {
-        self.query_with_pool(wire, None).await
+        self.query_with_pool(wire, None, transport::SETUP).await
     }
 
     pub(crate) async fn query_with_pool(
         &mut self,
         wire: &[u8],
         pool: Option<&Pool>,
+        budget: Duration,
     ) -> Result<Vec<u8>, Error> {
-        if !uses_provider(&self.entry.dns, wire)? {
+        let custom = match &self.entry {
+            Some(entry) => uses_provider(&entry.dns, wire)?,
+            None => {
+                dns_question(wire).ok_or(Error::Upstream)?;
+                false
+            }
+        };
+        if !custom {
             if let Some(pool) = pool {
                 pool.checkout(self).await;
             }
             return self.https(ADDRESS, HOSTNAME, wire).await;
         }
-        let entry = self.entry.clone();
+        let entry = self.entry.clone().ok_or(Error::Upstream)?;
         let p = entry.dns.provider.as_ref().ok_or(Error::Upstream)?;
         // The idle pool is exclusively for the built-in resolver.
         self.connection = None;
@@ -144,10 +193,9 @@ impl Resolver {
                     Protocol::Dot => self.dot(address, &p.tls_name, wire).await,
                 }
             };
-            let result =
-                transport::bounded(transport::SETUP / p.addresses.len() as u32, attempt).await;
+            let result = transport::bounded(budget / p.addresses.len() as u32, attempt).await;
             self.connection = None;
-            if result.is_ok() {
+            if result.is_ok() || matches!(result, Err(Error::Refused)) {
                 return result;
             }
         }
@@ -223,25 +271,36 @@ impl Resolver {
 type Checkout = oneshot::Sender<Box<Connection>>;
 
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<Option<oneshot::Sender<Checkout>>>);
+pub(crate) struct Pool(Mutex<Option<Idle>>);
+
+// Only the built-in provider can park here. Within a route snapshot each
+// upstream belongs to at most one profile and has a unique name.
+struct Idle {
+    upstream: Option<String>,
+    sender: oneshot::Sender<Checkout>,
+}
 
 impl Pool {
     pub async fn checkout(&self, resolver: &mut Resolver) {
         let idle = self.0.lock().unwrap().take();
         if let Some(idle) = idle {
             let (send, receive) = oneshot::channel();
-            if idle.send(send).is_ok() {
+            if idle.upstream.as_deref() == resolver.upstream() && idle.sender.send(send).is_ok() {
                 resolver.connection = receive.await.ok();
             }
         }
     }
 
     pub async fn park(&self, resolver: Resolver) {
+        let upstream = resolver.upstream().map(str::to_owned);
         let Some(mut connection) = resolver.connection else {
             return;
         };
         let (idle, request) = oneshot::channel();
-        *self.0.lock().unwrap() = Some(idle);
+        *self.0.lock().unwrap() = Some(Idle {
+            upstream,
+            sender: idle,
+        });
         tokio::select! {
             biased;
             _ = &mut connection.driver => {}

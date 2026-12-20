@@ -96,3 +96,19 @@ fn one_catch_all_accepts_ips_and_unknown_names_after_specific_rules_only() {
     rules.enabled = false;
     assert!(rules.matching("unlisted.test").is_none());
 }
+
+#[test]
+fn vpn_requires_domains_and_upstreams_in_the_same_enabled_profile() {
+    let mut rules = profiles();
+    assert!(rules.vpn_ready());
+    rules.enabled = false;
+    assert!(!rules.vpn_ready());
+    rules.enabled = true;
+    rules.profiles[0].domains.clear();
+    rules.profiles[1].upstreams.clear();
+    assert!(!rules.vpn_ready());
+    rules.profiles[0].domains.push("*".into());
+    assert!(rules.vpn_ready());
+    rules.profiles.clear();
+    assert!(!rules.vpn_ready());
+}

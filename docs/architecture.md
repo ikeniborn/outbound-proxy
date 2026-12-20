@@ -14,7 +14,7 @@ flowchart TD
     device["Remote device"] -->|"WireGuard UDP"| wg["Linux gateway"]
     wg -->|"TCP or DNS over Unix socket"| proxy
     proxy["Rust proxy"] --> profile{"Domain rules?"}
-    profile -->|"Off, DNS or internal probe"| selected["Selected upstream"]
+    profile -->|"Off or internal probe"| selected["Selected upstream"]
     selected --> route{"Upstream type?"}
     profile -->|"Matching domain or *"| pool{"Profile member available?"}
     pool -->|"Yes"| route
@@ -40,13 +40,17 @@ If setup fails, the request fails. The relay never replays an interrupted reques
 
 The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
 
-With rules disabled, traffic uses the selected upstream. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
+With rules disabled, published endpoints and Docker clients use the selected upstream. WireGuard activation requires enabled rules and a profile with both a domain and a member. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
 
 The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 or 429 ends the CONNECT attempt and appears in the routing log. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
 
 Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. If no domain matches, the service uses the single optional `*` profile. Without that rule, DIRECT resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
 
-The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. DNS stays on the selected upstream.
+The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. The VPN resolver matches the question independently. It preserves wire label boundaries and uses the same profile priority as TCP. A later connection can use a different member if availability changes.
+
+The proxy matches validated DNS questions against complete labels, independent of the question type. A match selects the profile resolver and restricts retries to that profile. A miss without `*` uses direct, verified Cloudflare DoH from the service. The deployment policy still excludes forbidden destinations. The service never sends a failed profile query through DIRECT.
+
+Only the built-in DoH resolver can reuse a connection. Each immutable route keeps one idle slot and checks the upstream name or DIRECT before checkout. The previous grant owns the slot until a fresh authorized query takes it. A committed DNS policy change drains VPN sessions and replaces the snapshot. The HTTP listeners stay open.
 
 The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
 
@@ -94,7 +98,7 @@ flowchart TD
 
 The [scheduler](../crates/proxy/src/failover.rs) is opt-in. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
 
-The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. A manual selection can switch DNS policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
+The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. A manual selection changes the DNS policy for service checks. VPN devices use the matching profile policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
 
 ## Measurements and traffic
 
@@ -123,7 +127,11 @@ The [gateway](../crates/gateway/src/) uses the same immutable image as the proxy
 | `/run/op-control/gateway.sock` | Gateway | The proxy reads status and manages peers for the local panel. |
 | `/run/op-data/proxy.sock` | Proxy | The gateway requests permitted TCP connections and DNS resolution. |
 
-The gateway accepts permitted public IPv4 TCP traffic and DNS over TCP or UDP at `10.83.0.1:53`. It blocks IPv6, ICMP and other UDP, including QUIC. The destination policy excludes peers, host and local networks. The proxy uses the selected route for [encrypted DNS](operations.md#configure-vpn-dns). Ordinary HTTP proxy applications retain their own DNS behavior.
+The proxy serializes WireGuard activation with edits that could remove the final usable profile. It reads gateway status outside the catalog lock. The panel stops the gateway by revision after confirmation, then retries the rejected edit with the original catalog generation. The proxy checks that generation under the catalog lock, including for upstream removal. A conflicting catalog edit leaves the gateway off. The data listener requires a usable committed profile even when an older gateway restores its enabled state first.
+
+On startup, an enabled gateway without a usable profile needs a catalog upgrade. With upstreams available, the proxy archives inactive profiles privately and commits a single `Default` profile for `*` through the usual activation journal. Existing usable profiles take precedence. An unavailable gateway delays migration. An empty catalog cannot authorize device data.
+
+The gateway accepts permitted public IPv4 TCP traffic and DNS over TCP or UDP at `10.83.0.1:53`. It blocks IPv6, ICMP and other UDP, including QUIC. The destination policy excludes peers, host and local networks. The proxy selects [encrypted DNS](operations.md#configure-vpn-dns) by profile. Ordinary HTTP proxy applications retain their own DNS behavior.
 
 The browser generates each device key pair locally. The gateway stores the device public key and its own private server state. Keep the downloaded profile private. The server cannot recreate a lost device private key.
 

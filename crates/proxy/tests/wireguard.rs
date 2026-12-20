@@ -153,7 +153,7 @@ async fn absent_installation_is_distinct_from_a_missing_service() {
     assert_eq!(state["forwarding"], false);
     assert_eq!(state["selected"], "selected");
     assert!((1790..=1800).contains(&state["session_remaining_secs"].as_u64().unwrap()));
-    raw(&f.panel, &post("wireguard", &f.auth, CHANGE), 503).await;
+    raw(&f.panel, &post("wireguard", &f.auth, CHANGE), 409).await;
     let state = raw(
         &f.panel,
         &post("action", &f.auth, r#"{"action":"disable"}"#),
@@ -423,4 +423,96 @@ async fn dns_settings_require_a_current_authenticated_catalog_and_preserve_legac
     assert!(serde_json::to_value(stored).unwrap()["upstreams"][0]
         .get("dns")
         .is_none());
+}
+
+#[tokio::test]
+async fn profile_dns_edits_are_private_generation_bound_and_independent() {
+    use serde_json::json;
+    let f = Fixture::new(true).await;
+    let legacy = f.get(503).await["dns_settings"][0].clone();
+    let mut routing = json!({"generation":legacy["generation"],"routing":{"enabled":true,"profiles":[
+        {"name":"one","domains":["*.ru"],"upstreams":["selected"]},
+        {"name":"two","domains":["*"],"upstreams":[]}
+    ]}});
+    let save_routing = |value: &Value| post("routing", &f.auth, &value.to_string());
+    raw(&f.panel, &save_routing(&routing), 200).await;
+    let snapshot = f.get(503).await;
+    let mut first = snapshot["dns_settings"][0].clone();
+    assert_eq!(first["profile"], "one");
+    assert!(first.get("upstream").is_none());
+    let mut wrong = legacy.clone();
+    wrong["generation"] = first["generation"].clone();
+    let save = |value: &Value| post("wireguard/dns", &f.auth, &value.to_string());
+    raw(&f.panel, &save(&wrong), 409).await;
+    first["rules"] = json!({"mode":"custom","provider":{"protocol":"dot","tls_name":"dns.example.org","addresses":["8.8.8.8"]},"domains":[],"block_dot":true});
+    raw(&f.panel, &save(&first), 200).await;
+    raw(&f.panel, &save(&first), 409).await;
+    let updated = f.get(503).await;
+    let current = &updated["dns_settings"];
+    assert_eq!(current[0]["rules"], first["rules"]);
+    assert_eq!(current[1]["rules"], legacy["rules"]);
+    let public = f.owner.run(Action::Status).await.unwrap();
+    assert!(public.running);
+    assert!(!serde_json::to_string(&public)
+        .unwrap()
+        .contains("dns.example.org"));
+    routing["generation"] = current[0]["generation"].clone();
+    routing["routing"]["profiles"][0]["dns"] = first["rules"].clone();
+    routing["routing"]["profiles"][0]["dns"]["provider"]["addresses"] = json!(["127.0.0.1"]);
+    raw(&f.panel, &save_routing(&routing), 400).await;
+    routing["routing"]["profiles"][0]["dns"] = first["rules"].clone();
+    routing["routing"]["enabled"] = json!(false);
+    // Loss of the final route must fail closed when gateway status is unknown.
+    raw(&f.panel, &save_routing(&routing), 503).await;
+    assert_eq!(f.get(503).await["dns_settings"][0]["rules"], first["rules"]);
+    let state = Store::open(f.dir.path().join("catalog"))
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(state.upstreams[0].dns.is_default());
+}
+
+#[test]
+fn legacy_profiles_keep_their_resolver_across_selection_changes() {
+    use serde_json::json;
+    let policy = json!({"mode":"smart","provider":{"protocol":"doh","tls_name":"resolver.test","addresses":["8.8.8.8"]},"domains":[],"block_dot":true});
+    let old = json!({"port":18888,"enabled":true,"docker":false,"failover":false,"interval":60,
+        "selected":"one","upstreams":[{"name":"one","uri":"https://user:pass@one.test:443","dns":policy},
+                                   {"name":"two","uri":"https://user:pass@two.test:443"}],
+        "routing":{"enabled":true,"profiles":[{"name":"local","upstreams":["one"],"domains":["ru"]},
+            {"name":"other","upstreams":["two"],"domains":["*"]}]}});
+    let mut state = proxy::catalog::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+    state.selected = Some("two".into());
+    let saved = proxy::catalog::decode(&serde_json::to_vec(&state).unwrap()).unwrap();
+    for p in saved.routing.profiles {
+        assert_eq!(serde_json::to_value(p.dns).unwrap(), policy);
+    }
+    assert!(saved.upstreams[1].dns.is_default());
+}
+
+#[tokio::test]
+async fn cannot_start_gateway_until_a_profile_has_both_domains_and_members() {
+    use serde_json::json;
+    let f = Fixture::new(true).await;
+    let enable = post("wireguard", &f.auth, CHANGE);
+    for (enabled, domains, ready) in [
+        (false, json!(["*"]), false),
+        (true, json!([]), false),
+        (true, json!(["*"]), true),
+    ] {
+        let view = f.get(503).await;
+        let payload = json!({"generation":view["dns_settings"][0]["generation"],"routing":{
+            "enabled":enabled,"profiles":[{"name":"profile","domains":domains,"upstreams":["selected"]}]}});
+        raw(
+            &f.panel,
+            &post("routing", &f.auth, &payload.to_string()),
+            200,
+        )
+        .await;
+        assert_eq!(f.get(503).await["profile_ready"], ready);
+        // Only a valid profile can reach this fixture's unavailable gateway socket.
+        raw(&f.panel, &enable, if ready { 503 } else { 409 }).await;
+    }
+    let off = post("wireguard", &f.auth, &CHANGE.replace("true", "false"));
+    raw(&f.panel, &off, 503).await;
 }

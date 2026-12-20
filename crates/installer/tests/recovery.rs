@@ -788,8 +788,28 @@ impl Runner for Fixture {
                             self.live.borrow_mut()["docker"] = false.into();
                             self.generation.set("normalized");
                         }
+                        if failure.starts_with("profile-upgrade") && (next.port == 19999 || !next.clients && failure == "profile-upgrade-interruption") {
+                            let mut live = self.live.borrow_mut();
+                            live["routing"] = json!({"enabled":true,"profiles":[
+                                {"name":"Default","domains":["*"],"upstreams":["one"]}
+                            ]});
+                            if failure == "profile-upgrade-rules" {
+                                live["routing"]["profiles"][0]["domains"] = json!(["other.example"]);
+                            }
+                            if failure == "profile-upgrade-dns" {
+                                live["routing"]["profiles"][0]["dns"] = json!({
+                                    "mode":"default","provider":null,"domains":[],"block_dot":true
+                                });
+                            }
+                            if failure == "profile-upgrade-secret" {
+                                live["upstreams"][0]["uri"] = json!("https://test:changed@proxy.invalid");
+                            }
+                            if failure != "profile-upgrade-stale" {
+                                self.generation.set("normalized");
+                            }
+                        }
                         *self.running.borrow_mut() = Some(next);
-                        if failure == "interrupt-clients" {
+                        if failure == "interrupt-clients" || failure == "profile-upgrade-interruption" {
                             panic!("simulated interruption after normalization");
                         }
                         self.volume.set(true);
@@ -819,7 +839,7 @@ impl Runner for Fixture {
                 self.cli(service.unwrap()).to_string()
             }
             ["docker", "exec", CID, "outbound-proxy", "check", name] => {
-                if (*name == "one" && failure != "healthy-prior") || (*name == "two" && failure == "bad-alternate") {
+                if (*name == "one" && failure != "healthy-prior" && !failure.starts_with("profile-upgrade")) || (*name == "two" && failure == "bad-alternate") {
                     return Err(FAIL);
                 }
                 self.cli(service.unwrap()).to_string()
@@ -868,7 +888,12 @@ impl Runner for Fixture {
                     "gateway-late-data" if self.events.borrow().iter().filter(|e| **e=="gateway-status").count()==1 => json!(false),
                     _ => self.live.borrow()["enabled"].clone(),
                 };
-                json!({"installed":true,"available":true,"forwarding":forwarding,"status":{"server_public":WG_PUBLIC,
+                let ready = if failure.starts_with("profile-upgrade") {
+                    json!(self.live.borrow()["routing"]["enabled"] == true)
+                } else {
+                    Value::Null
+                };
+                json!({"installed":true,"available":true,"forwarding":forwarding,"profile_ready":ready,"status":{"server_public":WG_PUBLIC,
                     "enabled":state["enabled"],"revision":state["revision"],"devices":devices,
                     "dns":"10.83.0.1","endpoint":"93.184.216.34:51821"}}).to_string()
             }
@@ -2251,6 +2276,31 @@ fn gateway_readiness_allows_startup_delay_and_explicitly_disabled_forwarding() {
 }
 
 #[test]
+fn recovering_a_legacy_gateway_migration_preserves_docker_opt_in() {
+    for changed in [false, true] {
+        let f = client_fixture();
+        f.action(&WG_REQUEST).unwrap();
+        revoke(&f);
+        f.failure.set("profile-upgrade-interruption");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.action(&DISCONNECT)))
+                .is_err()
+        );
+        assert_eq!(f.live.borrow()["docker"], false);
+        assert_eq!(f.live.borrow()["routing"]["enabled"], true);
+        if changed {
+            f.generation.set("edited");
+            f.live.borrow_mut()["routing"]["profiles"][0]["domains"] = json!(["later.example"]);
+        }
+        f.failure.set("profile-upgrade-recover");
+        f.action(&["restore-lan"]).unwrap();
+        assert_eq!(f.live.borrow()["docker"], !changed);
+        assert_eq!(f.docker_on.get(), usize::from(!changed));
+        assert!(f.record().pending.is_none());
+    }
+}
+
+#[test]
 fn gateway_readiness_follows_recovery_of_the_docker_client_preference() {
     let f = client_fixture();
     f.action(&WG_REQUEST).unwrap();
@@ -2400,6 +2450,34 @@ fn backup_validates_vless_transport_and_preserves_last_good_archive() {
     f.live.borrow_mut()["upstreams"][0]["uri"] = json!(format!("{link}&allowInsecure=1"));
     assert!(f.backup().is_err());
     assert!(fs::read(f.file()).unwrap() == good);
+}
+
+#[test]
+fn only_the_exact_enabled_gateway_profile_migration_is_allowed() {
+    for fault in [
+        "profile-upgrade",
+        "profile-upgrade-off",
+        "profile-upgrade-secret",
+        "profile-upgrade-rules",
+        "profile-upgrade-dns",
+        "profile-upgrade-stale",
+    ] {
+        let f = deployed_gateway();
+        if fault != "profile-upgrade-off" {
+            revoke(&f);
+        }
+        f.failure.set(fault);
+        let result = f.upgrade();
+        assert_eq!(
+            result.is_ok(),
+            fault == "profile-upgrade",
+            "{fault}: {result:?}"
+        );
+        if result.is_ok() {
+            assert_eq!(f.record().active.unwrap().port, 19999);
+            assert_eq!(f.gateway_state.borrow()["revision"], 9);
+        }
+    }
 }
 
 #[test]
