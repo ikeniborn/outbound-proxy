@@ -6,12 +6,18 @@
   <meta name="color-scheme" content="light">
   <title>Outbound Proxy</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/language.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/qrcodegen.js" defer></script>
   <script src="/wireguard.js" defer></script>
 </head>
 <body>
-  <header><div class="wrap"><span class="mark" aria-hidden="true">↗</span><h1>Outbound Proxy</h1></div></header>
+  <header><div class="wrap"><span class="mark" aria-hidden="true">↗</span><h1>Outbound Proxy</h1>
+    <select id="language" aria-label="Language / Язык" autocomplete="off">
+      <option value="en" lang="en">English</option>
+      <option value="ru" lang="ru">Русский</option>
+    </select>
+  </div></header>
   <main class="wrap">
     <div id="notice" role="status" aria-live="polite"></div>
     <section id="login" class="card login">
@@ -36,8 +42,42 @@
         <small class="proxy-dns">HTTP proxy · The upstream resolves PROXY destinations. The service resolves DIRECT destinations. Apps can also resolve names locally.</small>
         <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
         <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
-          <button type="button" id="disable">Disable forwarding</button>
-          <button type="button" id="routing-edit">Routing profiles</button></div>
+          <button type="button" id="disable">Disable forwarding</button></div>
+      </section>
+      <section class="card" id="routing" aria-labelledby="routing-heading">
+        <div class="section-head">
+          <h2 id="routing-heading">Routing profiles</h2>
+          <div class="routing-actions">
+            <button type="button" id="routing-refresh">Refresh profiles</button>
+            <button type="button" id="routing-add" class="primary" disabled>Add profile</button>
+          </div>
+        </div>
+        <p id="routing-notice" class="warning" role="alert" hidden></p>
+        <div id="routing-content" hidden>
+          <div class="routing-mode">
+            <button type="button" id="routing-enabled" role="switch" aria-label="Domain rules" aria-checked="false"></button>
+            <small id="routing-summary"></small>
+          </div>
+          <div id="routing-list"></div>
+          <template id="routing-profile">
+            <article>
+              <div><h3></h3><small class="domains"></small></div>
+              <div><small class="backup"></small><div class="priority"></div></div>
+              <div class="routing-actions">
+                <button type="button" class="profile-edit">Edit</button>
+                <button type="button" class="profile-remove">Remove</button>
+              </div>
+            </article>
+          </template>
+          <small id="routing-unassigned" hidden></small>
+          <small id="routing-priority">For each new connection, upstreams without known failures come first, in Priority order.
+            Setup failures can try the next member. No working member means an error, never DIRECT. Use the arrows in Upstreams to change priority.</small>
+          <details id="routing-log">
+            <summary>Recent routing errors</summary>
+            <small>Last 100 errors since restart. Refresh profiles to update. Choose a profile to add a failed DIRECT domain.</small>
+            <ol id="routing-errors"></ol>
+          </details>
+        </div>
       </section>
       <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
         <div class="section-head">
@@ -128,7 +168,7 @@
           </div>
         </div>
         <p id="empty">No upstreams configured.</p>
-        <small>Priority 1 is checked first after a failure. Reordering keeps the current route.</small>
+        <small>Priority 1 comes first. Reordering keeps the global selection and refreshes active domain routes.</small>
         <div class="table-scroll" id="catalog" hidden><table aria-label="Configured upstreams">
           <thead><tr><th scope="col">Priority</th><th scope="col">Name</th><th scope="col">Endpoint</th><th scope="col">Availability <small>· hourly</small></th><th scope="col">Traffic · 5 min</th><th scope="col">Actions</th></tr></thead>
           <tbody id="upstreams"></tbody>
@@ -138,37 +178,23 @@
   </main>
   <dialog id="routing-dialog" aria-labelledby="routing-title">
     <form id="routing-form" method="post" autocomplete="off">
-      <h2 id="routing-title">Routing profiles</h2>
-      <label class="routing-switch"><input id="routing-enabled" type="checkbox"> Enable domain rules</label>
-      <small>Off uses the selected upstream for all traffic. On applies these profiles to VPN, published endpoints and the Docker bridge.</small>
-      <p class="warning">With rules on, unmatched or hidden names go DIRECT from this server unless one profile contains <code>*</code>. VPN DNS still uses the selected upstream.</p>
-      <div class="section-head">
-        <h3>Profiles</h3>
-        <button type="button" id="routing-add">Add profile</button>
-      </div>
-      <div id="routing-list"></div>
-      <template id="routing-profile">
-        <fieldset>
-          <legend>Profile</legend>
-          <label>Name<input required maxlength="64" autocomplete="off"></label>
-          <label>Domains<textarea rows="3" spellcheck="false" autocapitalize="off" placeholder="example.org"></textarea></label>
-          <small>Up to 128 ASCII or Punycode domains, one per line. Each includes all subdomains. Domains cannot overlap. Use <code>*</code> on its own line in one profile for all remaining traffic, including IP addresses. Specific domains always win.</small>
-          <button type="button">Remove profile</button>
-        </fieldset>
-      </template>
-      <h3>Upstreams</h3>
-      <small>Assign each upstream to one profile before enabling rules. Available members take priority in catalog order. If none work, matching requests fail.</small>
-      <div id="routing-assignments"></div>
-      <details id="routing-log">
-        <summary>Recent routing errors</summary>
-        <small>Last 100 errors in memory. Reopen to refresh. Restarting clears this list. Add a failed DIRECT domain to a profile below.</small>
-        <ol id="routing-errors"></ol>
-      </details>
+      <h2 id="routing-title">Add profile</h2>
+      <label for="routing-name">Profile name</label>
+      <input id="routing-name" required maxlength="64">
+      <label for="routing-domains">Domains</label>
+      <textarea id="routing-domains" rows="4" spellcheck="false" autocapitalize="off" placeholder="*.com, *.ai" aria-describedby="routing-help"></textarea>
+      <small id="routing-help">Separate domains with commas or new lines. Both <code>example.org</code> and <code>*.example.org</code> include the domain and its subdomains.
+        Use <code>*</code> for all remaining traffic, including IPs. Up to 128 ASCII or Punycode domains. No overlaps.</small>
+      <fieldset>
+        <legend>Upstreams by priority</legend>
+        <small id="routing-membership"></small>
+        <div id="routing-assignments"></div>
+      </fieldset>
+      <small id="routing-impact"></small>
       <p id="routing-error" role="alert" class="warning" hidden></p>
-      <small>Enabling, disabling or changing active rules closes forwarding sessions. Saving drafts while rules are off keeps connections open.</small>
       <div class="dialog-actions">
         <button type="button" id="routing-cancel">Cancel</button>
-        <button type="submit" class="primary" id="routing-save">Save routing</button>
+        <button type="submit" class="primary" id="routing-save">Save profile</button>
       </div>
     </form>
   </dialog>
@@ -254,7 +280,10 @@
       <h2 id="editor-title">Add upstream</h2>
       <label for="name">Upstream name</label><input id="name" required spellcheck="false" autocomplete="off">
       <label for="uri">HTTPS or VLESS URI</label>
-      <input id="uri" type="password" spellcheck="false" autocomplete="off" aria-describedby="uri-help">
+      <div class="uri-input">
+        <input id="uri" type="password" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="uri-help">
+        <button type="button" id="uri-show" aria-controls="uri">Show</button>
+      </div>
       <small id="uri-help"></small>
       <label id="editor-routing" hidden>Routing profile<select id="editor-profile"></select></label>
       <div class="dialog-actions"><button type="button" id="cancel">Cancel</button>

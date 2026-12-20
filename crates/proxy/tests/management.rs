@@ -516,6 +516,10 @@ async fn local_assets_and_session_do_not_expose_pairing_or_private_state() {
         include_str!("../../../scripts/outbound_proxy/web/style.css")
     );
     assert_eq!(
+        server.get("/language.js", "", 200).await.body,
+        include_str!("../../../scripts/outbound_proxy/web/language.js")
+    );
+    assert_eq!(
         server.get("/app.js", "", 200).await.body,
         include_str!("../../../scripts/outbound_proxy/web/app.js")
     );
@@ -1070,4 +1074,63 @@ async fn routing_edits_bind_new_upstreams_atomically_and_track_catalog_changes()
         .await;
     let current = server.get(path, &auth, 200).await.json();
     assert_eq!(current["routing"]["profiles"][0]["upstreams"], json!(["b"]));
+}
+
+#[tokio::test]
+async fn reveal_only_one_saved_uri_in_a_current_local_session() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    let https = "https://test:private@localhost";
+    let vless =
+        "vless://12345678-1234-1234-1234-123456789abc@proxy.test:443?security=tls&sni=hidden.test";
+    let path = "/api/upstream/uri";
+    for (name, uri) in [("web", https), ("vpn", vless)] {
+        let action = json!({"action":"add","name":name,"uri":uri});
+        let view = server.action(&action.to_string(), &auth, 200).await;
+        assert!(!view.to_string().contains(uri));
+    }
+    let routing = server.get("/api/routing", &auth, 200).await.json();
+    let body = |name| json!({"generation":routing["generation"],"name":name}).to_string();
+    let web = body("web");
+    for url in ["/api/state", "/api/health", "/api/routing"] {
+        let reply = server.get(url, &auth, 200).await;
+        assert!(!reply.body.contains("private") && !reply.body.contains("12345678"));
+    }
+    server.get(path, &auth, 404).await;
+    server.post(path, &web, "", 403).await;
+    server
+        .post(path, &web, auth.split_once("X-CSRF").unwrap().0, 403)
+        .await;
+    server
+        .raw(
+            &format!(
+                "POST {path} HTTP/1.1\r\n{HOST}{MIME}{auth}Content-Length: {}\r\n\r\n{web}",
+                web.len()
+            ),
+            403,
+        )
+        .await;
+    for invalid in [
+        r#"{"name":"web"}"#,
+        r#"{"name":"web","name":"vpn","generation":"x"}"#,
+        r#"{"generation":"x","name":"web","uri":null}"#,
+    ] {
+        server.post(path, invalid, &auth, 400).await;
+    }
+    for (name, uri) in [("web", https), ("vpn", vless)] {
+        let reply = server.post(path, &body(name), &auth, 200).await;
+        assert_eq!(reply.json(), uri);
+    }
+    server.post(path, &body("absent"), &auth, 409).await;
+    server
+        .action(
+            r#"{"action":"update","name":"web","uri":"https://test:test-private-value@localhost"}"#,
+            &auth,
+            200,
+        )
+        .await;
+    server.post(path, &web, &auth, 409).await;
+    time::pause();
+    time::advance(Duration::from_secs(1801)).await;
+    server.post(path, &web, &auth, 403).await;
 }

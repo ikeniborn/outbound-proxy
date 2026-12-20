@@ -333,6 +333,26 @@ impl Owner {
         .map(|_| ())
     }
 
+    // Read one committed URI under the catalog lock. Never attach credentials to View.
+    pub(crate) async fn saved_uri(
+        &self,
+        generation: String,
+        name: String,
+    ) -> Result<zeroize::Zeroizing<String>, Error> {
+        let inner = self.0.clone();
+        spawn_blocking(move || {
+            let store = Store::open(&inner.root)?;
+            current(&store, &generation)?;
+            let mut state = store.read(&generation)?;
+            let i = index(&state, &name)?;
+            Ok(zeroize::Zeroizing::new(std::mem::take(
+                &mut state.upstreams[i].uri,
+            )))
+        })
+        .await
+        .map_err(|_| Error::RecoveryFailed)?
+    }
+
     pub(crate) async fn configure_routing(
         &self,
         edit: RoutingEdit,

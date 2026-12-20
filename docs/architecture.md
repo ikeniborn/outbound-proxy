@@ -38,7 +38,7 @@ If setup fails, the request fails. The relay never replays an interrupted reques
 
 ## Optional routing profiles
 
-The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
+The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
 
 With rules disabled, traffic uses the selected upstream. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
 
@@ -57,13 +57,17 @@ The [base Compose file](../compose.yaml) starts the proxy with a read-only root 
 | Caller | Path | Access boundary |
 | --- | --- | --- |
 | Host application | `127.0.0.1:18888` → `172.29.240.2:18888` | The host port can change. The container port stays fixed. |
-| Host browser | `127.0.0.1:18890` → `172.29.240.2:18890` | The panel can change routes. Keep it on loopback. |
+| Host browser | `127.0.0.1:18890` → `172.29.240.2:18890` | The panel can change routes and reveal provider credentials. Keep it on loopback. |
 | Container CLI | `/tmp/outbound-proxy/control.sock` | Private socket inside the proxy container. |
 | LAN client | Host LAN address and configured forwarding port | Optional host policy restricts the source subnet. |
 | Docker client | `172.29.241.2:18888` on `outbound-proxy-clients` | Requires the deployment option, attachment to the internal bridge and enabled Docker forwarding. |
 | WireGuard client | Configured host IPv4 address, UDP 51821 by default | Optional gateway on native Linux Engine. Only its UDP endpoint needs router forwarding. |
 
 The browser opens a local session with an HTTP-only cookie and a CSRF token. The [panel](../crates/proxy/src/panel.rs), [CLI](../crates/proxy/src/control.rs) and automatic checks share an [operation owner](../crates/proxy/src/operations.rs). This gives all three paths the same validation and commit rules. Public views omit provider credentials.
+
+The local session grants access to saved links. **Show** sends a same-origin `POST /api/upstream/uri` with the upstream name and catalog generation.
+The owner checks the committed generation under the catalog lock and rejects pending recovery. Only this request returns one full URI in a no-store response.
+The editor discards stale replies and excludes the read-only preview from updates. The language selector stores only `en` or `ru` under `panel-language` in local storage.
 
 The base proxy runs as UID 10001 without a Docker socket. Optional [inventory](container-install.md#docker-clients-and-inventory) starts a separate helper as UID 10002. The bootstrap process drops privileges before starting the panel. The helper inspects the configured network. Access to the Docker socket is privileged even with a read-only mount.
 
