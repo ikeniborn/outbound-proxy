@@ -124,6 +124,12 @@ With three members, the service tries those without known failures first, in cat
 A recovered first choice regains priority for new connections. The service does not migrate open streams.
 With one member, there is no backup. A failure cannot select another profile. Global **Automatic failover** controls the selected upstream separately.
 
+With rules and forwarding on, check **First choice for new connections** under **Forwarding** or on the profile itself.
+The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
+**Retry** means that every member has a known failure. The service can still try those members in priority order.
+**No upstream** means the profile has no members. **No data** means a current choice is unavailable.
+The global selection still handles VPN DNS and service checks. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
+
 Open **Recent routing errors** in **Routing profiles**. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Choose **Refresh profiles** to update the log. A service restart clears it. It excludes request paths, bodies, headers and credentials.
 
 **DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
@@ -131,6 +137,27 @@ Open **Recent routing errors** in **Routing profiles**. The authenticated panel 
 DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS keeps the selected upstream and its encrypted resolver policy. The HTTP proxy resolves DIRECT names from the service network.
 
 To restore the selected upstream for all requests, click **Domain rules on** and confirm. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
+
+## Read domain analytics
+
+1. Open **Domain analytics** and choose **Show**. The panel refreshes every 15 seconds while visible.
+2. Enter a domain, input, profile or upstream in the filter. The totals reflect the visible rows. Unknown names do not increase the domain count.
+3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The time uses the browser's local clock settings.
+4. To discard all rows, choose **Clear analytics** and confirm. This also clears hidden rows. The separate routing error log remains available.
+
+Each row groups a destination name, input (VPN, Published or Docker), profile and actual exit.
+If setup fails through one upstream and succeeds through a backup, the first row records an error and the backup records a success.
+**DIRECT** identifies an attempt from the service. **No upstream** identifies a failed match to an empty profile.
+**Global selection** identifies traffic with domain rules off. Names reflect each attempt, so renames can produce separate rows.
+
+Counts cover completed setup attempts for VPN TCP and CONNECT, and responses or forwarding errors for ordinary HTTP.
+A refused tunnel, a setup failure or HTTP 403, 407 or 5xx counts as an error. Success does not guarantee a completed download.
+DNS, health checks and internal probes are excluded. With rules off, VPN skips name inspection. Hidden or missing VPN names appear as **Unknown name**.
+
+**Anyone with panel access can see recent destinations.** Keep access private.
+The service collects data even when the block is closed. It keeps up to 500 recently used routes in memory for a rolling 24 hours.
+Counts expire by minute, including on active routes. New routes can evict older ones sooner. A service restart clears all rows.
+Analytics excludes request paths, query strings, credentials, headers, payloads and device identifiers.
 
 ## Read upstream traffic
 
@@ -252,7 +279,7 @@ With WireGuard installed, [automatic failover](#automatic-failover) requires ide
 
 This check measures the active resolver path and HTTPS exit on the server. Test each device separately.
 
-1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** under **Forwarding**.
+1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** or **Global selection · VPN DNS** under **Forwarding**.
 2. Check that WireGuard is **On** and **Proxy forwarding** is **Ready**. Ready means the proxy has a committed forwarding route.
 3. Select **Check internet** once. **Checking…** clears the previous IP. Allow up to 15 seconds for the server check. Device controls remain available.
 4. Read **Last check**. A pass shows the tested upstream, the public exit IPv4 address, elapsed milliseconds and local completion time.

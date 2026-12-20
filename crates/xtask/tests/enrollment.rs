@@ -1455,3 +1455,112 @@ fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Resu
     "###,
     )
 }
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Display the successful reserve separately from failures and DIRECT",
+        r###"
+      const original = window.fetch;
+      let calls = 0, cleared = 0;
+      const item = {host:"work.test",source:"VPN",profile:"Office",upstream:"ft5",successes:0,failures:1,last_seen:42};
+      const data = [
+        item,{...item,upstream:"ft1",successes:5,failures:0},
+        {...item,source:"Docker",host:"free.test",profile:null,upstream:null,successes:3,failures:0},
+        {...item,source:"Published",host:"empty.test",profile:"<img src=x>",upstream:null},
+        {...item,host:"",profile:null,upstream:"ft6",successes:2,failures:0}
+      ];
+      window.fetch = async (path,opts) => {
+        if (path !== "/api/analytics") return original(path,opts);
+        if (opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
+        calls++;
+        if (opts.method === "POST") {
+          if (opts.body !== '{"clear":true}') throw new Error();
+          cleared++;
+          return Response.json({cleared:true});
+        }
+        return Response.json(cleared ? [] : data);
+      };
+      const rows = () => [...$("#analytics-rows").rows];
+      const filter = text => {
+        $("#analytics-filter").value = text;
+        $("#analytics-filter").dispatchEvent(new Event("input"));
+      };
+      if (shown("#analytics-filter")) return false;
+      click("#analytics-toggle");
+      if (!await until(()=>rows().length === 5) || $("#analytics-rows img") || calls !== 1) return false;
+      if (!rows()[2].innerText.includes("DIRECT") || rows()[3].innerText.includes("DIRECT")
+          || !rows()[3].innerText.includes("No upstream") || !rows()[4].innerText.includes("Unknown")) return false;
+      filter("WORK.test");
+      if (rows().length !== 2 || !rows()[0].innerText.includes("ft5") || !rows()[1].innerText.includes("ft1")
+          || $("#analytics-success").textContent !== "5" || $("#analytics-failed").textContent !== "1") return false;
+      filter("ft1");
+      if (rows().length !== 1) return false;
+      $("#language").value = "ru";
+      $("#language").dispatchEvent(new Event("change"));
+      if (!await until(()=>!$("#panel").disabled) || $("#analytics-filter").value !== "ft1" ||
+          !$("#analytics-title").innerText.includes("Аналитика") || rows().length !== 1) return false;
+      window.confirm = () => false;
+      click("#analytics-clear");
+      if (cleared) return false;
+      window.confirm = () => true;
+      click("#analytics-clear");
+      if (!await until(()=>cleared === 1 && rows().length === 0)) return false;
+      click("#analytics-toggle");
+      return !shown("#analytics-filter") && !$("#analytics-filter").value
+        && !JSON.stringify(localStorage).includes("work.test") && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Show each current profile choice, retries, empty profiles and DIRECT",
+        r###"
+        const original = window.fetch;
+        upstreams = ["first", "second", "third"].map(name=>({name,host:name+".test",port:443}));
+        const profiles = [
+          {name:"Work",domains:["com"],upstreams:["second","first"]},
+          {name:"Other",domains:["ru"],upstreams:["third"]},
+          {name:"Empty",domains:["empty.test"],upstreams:[]}
+        ];
+        let enabled=true;
+        const choices = [
+          {name:"Work",upstream:"second",retry:false},
+          {name:"Other",upstream:"third",retry:true},
+          {name:"Empty",upstream:null,retry:false}
+        ];
+        window.fetch = async (path,opts) => {
+          if (path === "/api/routing") return Response.json({generation:"demo",routing:{enabled,profiles},
+            upstreams:upstreams.map(u=>u.name),errors:[]});
+          if (path === "/api/health") return Response.json({rows:[],choices:enabled && qa.forwarding ? choices : null});
+          return original(path,opts);
+        };
+        qa.forwarding = true;
+        await refresh();
+        const exits = () => [...document.querySelectorAll("#profile-choices dd")].map(x=>x.textContent);
+        if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
+            || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || $("#selected").textContent !== "first"
+            || !$("#selection-label").textContent.includes("VPN DNS") || !$(".preferred").textContent.includes("second")) return false;
+        choices[0].upstream="first";
+        await refreshHealth();
+        if (exits()[0] !== "first" || !$(".preferred").textContent.includes("first")) return false;
+        profiles[1].domains.push("*");
+        await refresh();
+        if (exits().length !== 3 || exits().includes("DIRECT")) return false;
+        qa.forwarding=false;
+        await refresh();
+        if (shown("#profile-choices") || $(".preferred").textContent) return false;
+        enabled=false;
+        await refresh();
+        return !shown("#profile-choices") && $("#selection-label").textContent === "Selected upstream" && !posts.length;
+    "###,
+    )
+}

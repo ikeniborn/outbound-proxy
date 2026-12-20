@@ -122,6 +122,7 @@ async function request(path, data) {
     csrf = "";
     clearUpstreamRates();
     window.wireguard?.reset();
+    domainAnalytics.close();
     el("routing-dialog").close();
     el("editor").close();
     el("panel").hidden = true;
@@ -173,6 +174,7 @@ async function refreshHealth() {
   try {
     const state = await request("/api/health");
     if (rows !== healthRows) return;
+    routingPanel.updateChoices(state.choices);
     checking(state.rows.some(item => item.checking), state.rows.every(item => item.checking));
     const results = new Map(state.rows.map(item => [item.name, item]));
     clearTimeout(upstreamExpiry);
@@ -196,6 +198,7 @@ async function refreshHealth() {
   } catch (error) {
     if (rows !== healthRows) return;
     clearUpstreamRates();
+    routingPanel.updateChoices(null);
     if (!csrf) {
       // Sessions expire before the next hourly measurement. Repeat the normal sign-in.
       await reopen();
@@ -335,6 +338,7 @@ function draw(state, updatedUpstream) {
   healthRows = [];
   el("upstreams").replaceChildren(...state.upstreams.map(rowFor));
   showSelection(state.selected);
+  routingPanel.updateChoices(null);
   checking(false);
   refreshHealth();
   window.wireguard?.refresh(state, replaced);
@@ -660,8 +664,44 @@ const routingPanel = (() => {
     return item;
   }
 
+  let choices;
+  function showChoices() {
+    const rules = snapshot?.routing;
+    el("selection-label").textContent = rules?.enabled ? t("Global selection · VPN DNS")
+      : rules ? t("Selected upstream") : t("Global selection");
+    el("failover-note").hidden = !rules?.enabled;
+    const active = rules?.enabled && el("service-dot").classList.contains("online");
+    el("profile-status").hidden = !active;
+    const summary = el("profile-choices");
+    summary.replaceChildren();
+    function add(label, value, failed) {
+      const item = document.createElement("div");
+      const title = document.createElement("dt");
+      const exit = document.createElement("dd");
+      title.textContent = label;
+      exit.textContent = value;
+      exit.classList.toggle("failed", failed);
+      item.append(title, exit);
+      summary.append(item);
+    }
+    for (const [index, profile] of (rules?.profiles || []).entries()) {
+      const field = list.children[index].querySelector(".preferred");
+      const choice = choices?.find(item => item.name === profile.name);
+      const value = !choice ? t("No data") : !choice.upstream ? t("No upstream")
+        : choice.retry ? t("Retry {0} (all failed)", choice.upstream) : choice.upstream;
+      const failed = Boolean(choice && (!choice.upstream || choice.retry));
+      field.textContent = active ? t("First choice: {0}", value) : "";
+      field.classList.toggle("failed", failed);
+      if (active) add(profile.name, value, failed);
+    }
+    if (active && !rules.profiles.some(p => p.domains.includes("*"))) {
+      add(t("Other destinations"), "DIRECT", false);
+    }
+  }
+
   async function load() {
     snapshot = null;
+    showChoices();
     el("routing-add").disabled = true;
     el("routing-content").hidden = true;
     message(notice, "");
@@ -679,11 +719,13 @@ const routingPanel = (() => {
         : t("All traffic uses the selected upstream. Save profiles separately before turning on rules.");
       message(el("routing-unassigned"), free.length ? t("Assign before enabling rules: {0}", free.join(", ")) : "");
       list.replaceChildren(...routing.profiles.map(row));
+      showChoices();
       el("routing-priority").hidden = !routing.profiles.length;
       el("routing-add").disabled = routing.profiles.length >= 32;
       showLog(errors);
       el("routing-content").hidden = false;
     } catch (failure) {
+      if (!csrf) throw failure;
       message(notice, t(failure.message) + " " + t("Refresh profiles to retry."));
     }
   }
@@ -799,5 +841,119 @@ const routingPanel = (() => {
   el("routing-cancel").onclick = () => dialog.close();
   dialog.oncancel = event => { if (dialog.inert) event.preventDefault(); };
   window.addEventListener("pagehide", () => dialog.close());
-  return {refresh: load, generation: () => snapshot?.generation};
+  return {
+    refresh: load,
+    generation: () => snapshot?.generation,
+    updateChoices(next) { choices = next; showChoices(); }
+  };
+})();
+
+const domainAnalytics = (() => {
+  const toggle = el("analytics-toggle");
+  const details = el("analytics-details");
+  const filter = el("analytics-filter");
+  const clear = el("analytics-clear");
+  const refresh = el("analytics-refresh");
+  const error = el("analytics-error");
+  let rows = [];
+  let timer, revision = 0;
+
+  function render() {
+    toggle.textContent = details.hidden ? t("Show") : t("Hide");
+    toggle.setAttribute("aria-expanded", String(!details.hidden));
+    const query = filter.value.trim().toLowerCase();
+    const headers = [...el("analytics-table").querySelectorAll("th")].map(cell => cell.textContent);
+    const body = el("analytics-rows");
+    body.replaceChildren();
+    const domains = new Set();
+    let successes = 0, failures = 0;
+    const date = new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle:"short", timeStyle:"medium"});
+    for (const row of rows) {
+      const fields = [row.host || t("Unknown name"), t(row.source),
+        row.profile || (row.upstream ? t("Global selection") : "—"),
+        row.upstream ? t("Via {0}", row.upstream) : (row.profile ? t("No upstream") : "DIRECT")];
+      if (query && !fields.some(value => value.toLowerCase().includes(query))) continue;
+      if (row.host) domains.add(row.host);
+      successes += row.successes;
+      failures += row.failures;
+      const tr = body.insertRow();
+      for (const [i, value] of [...fields, row.successes, row.failures].entries()) {
+        const cell = tr.insertCell();
+        cell.dataset.label = headers[i];
+        cell.textContent = value;
+      }
+      tr.cells[5].classList.toggle("failed", row.failures > 0);
+      const time = document.createElement("time");
+      time.textContent = date.format(row.last_seen * 1000);
+      const last = tr.insertCell();
+      last.dataset.label = headers[6];
+      last.append(time);
+    }
+    el("analytics-domains").textContent = domains.size;
+    el("analytics-success").textContent = successes;
+    el("analytics-failed").textContent = failures;
+    el("analytics-table").hidden = !body.rows.length;
+    el("analytics-empty").hidden = body.rows.length > 0;
+    el("analytics-empty").textContent = rows.length ? t("No matching routes.") : t("No traffic recorded yet.");
+  }
+
+  async function load(reset = false) {
+    clearTimeout(timer);
+    if (!csrf || document.hidden || details.hidden) return;
+    const token = ++revision;
+    refresh.disabled = clear.disabled = true;
+    error.hidden = true;
+    try {
+      const result = await request("/api/analytics", reset ? {clear: true} : undefined);
+      if (token !== revision) return;
+      rows = reset || document.hidden ? [] : result;
+      render();
+    } catch (failure) {
+      if (!csrf) return notice(t(failure.message), true);
+      if (token !== revision) return;
+      rows = [];
+      render();
+      el("analytics-empty").hidden = true;
+      error.hidden = false;
+      error.textContent = t(failure.message);
+    } finally {
+      if (token === revision) {
+        refresh.disabled = false;
+        clear.disabled = !rows.length;
+        timer = setTimeout(() => load(), 15000);
+      }
+    }
+  }
+
+  function close() {
+    revision++;
+    clearTimeout(timer);
+    filter.value = "";
+    rows = [];
+    details.hidden = true;
+    error.hidden = true;
+    render();
+  }
+
+  toggle.onclick = () => {
+    if (!details.hidden) return close();
+    details.hidden = false;
+    render();
+    load();
+  };
+  filter.oninput = render;
+  refresh.onclick = () => load();
+  clear.onclick = () => {
+    if (window.confirm(t("Clear all domain analytics, including routes hidden by the filter?"))) load(true);
+  };
+  el("language").addEventListener("change", render);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearTimeout(timer);
+      rows = [];
+      render();
+    } else if (!refresh.disabled) load();
+  });
+  window.addEventListener("pagehide", close);
+  return {close};
 })();

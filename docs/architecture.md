@@ -102,10 +102,17 @@ The first passing eligible candidate wins. If no candidate passes, the current s
 | --- | --- | --- |
 | [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. HTTPS measures CONNECT through verified TLS. VLESS requires an end-to-end HTTPS probe. | Updates the panel and informs profile priority. It preserves the global selection. |
 | Route validation | Selection, activation and the failover scheduler check CONNECT and an HTTPS response from `example.com`. | Can reject a candidate or commit a verified replacement. |
+| Profile choices | The authenticated health response uses the live routing snapshot and the same candidate ordering as forwarding. | Shows the first candidate for each active profile, including a retry warning if all members previously failed. |
+| [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes on the VPN, published and Docker paths. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
 | [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |
 
 A rename keeps the same link counters. Restarting the process, removing an entry or replacing its link resets the corresponding totals. A hidden panel or a gap in readings can reset the graph while the service continues counting.
+
+[Domain analytics](../crates/proxy/src/analytics.rs) uses a shared in-memory list of at most 500 routes ordered by last use.
+Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
+The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
+The browser fetches rows only when the block is open. It persists no analytics data.
 
 ## Optional WireGuard gateway
 

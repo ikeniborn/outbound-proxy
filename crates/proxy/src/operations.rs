@@ -222,6 +222,34 @@ impl Owner {
         }))
     }
 
+    // Never block a health poll on a catalog change. Only publish committed, live choices.
+    pub(crate) fn profile_choices(&self) -> Option<Vec<serde_json::Value>> {
+        let routes = self.0.routes.try_lock().ok()?.as_ref()?.active_profiles()?;
+        Some(
+            routes
+                .rules
+                .profiles
+                .iter()
+                .map(|profile| {
+                    let candidates = self
+                        .0
+                        .transport
+                        .profile_candidates(&routes.entries, &profile.upstreams);
+                    let first = candidates.first();
+                    serde_json::json!({
+                        "name": profile.name,
+                        "upstream": first.map(|(_, entry, _)| &entry.name),
+                        "retry": first.is_some_and(|(failed, _, _)| *failed),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn analytics(&self) -> &crate::analytics::Analytics {
+        &self.0.transport.analytics
+    }
+
     pub(crate) fn routing_errors(&self) -> std::collections::VecDeque<serde_json::Value> {
         self.0.transport.routing_errors()
     }
@@ -236,10 +264,10 @@ impl Owner {
     }
 
     pub async fn supervise(&self) {
-        failover::supervise(self, self.0.schedule.subscribe(), |message| {
-            eprintln!("{message}")
-        })
-        .await;
+        tokio::select! {
+            _ = failover::supervise(self, self.0.schedule.subscribe(), |message| eprintln!("{message}")) => {}
+            _ = self.analytics().expire_idle() => {}
+        }
     }
 
     /// Drain all forwarding work without changing the saved boot preference.
@@ -678,16 +706,17 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
-            Self::with_forward_ip("127.0.0.1").await
+            Self::with_listeners("127.0.0.1", false).await
         }
 
-        async fn with_forward_ip(ip: &str) -> Self {
+        async fn with_listeners(ip: &str, docker: bool) -> Self {
             let root = tempfile::tempdir().unwrap();
             let upstream = listener().await;
             let mut address = listener().await.local_addr().unwrap();
             address.set_ip(ip.parse().unwrap());
             let store = Store::open(root.path().join("catalog")).unwrap();
             let active = State {
+                docker,
                 enabled: true,
                 selected: Some("selected".into()),
                 upstreams: vec![Entry {
@@ -698,12 +727,16 @@ mod tests {
                 ..State::default()
             };
             store.commit(&store.stage(&active).unwrap()).unwrap();
-            let env = HashMap::from([
+            let mut env = HashMap::from([
                 ("OP_MANAGEMENT_IP".into(), "127.0.0.1".into()),
                 ("OP_MANAGEMENT_SOURCES".into(), "127.0.0.1".into()),
                 ("OP_FORWARD_IP".into(), ip.into()),
                 ("OP_FORWARD_SOURCES".into(), "127.0.0.1".into()),
             ]);
+            if docker {
+                env.insert("OP_CLIENT_IP".into(), "127.0.1.2".into());
+                env.insert("OP_CLIENT_SUBNET".into(), "127.0.1.0/28".into());
+            }
             let network = Network::configured(&env)
                 .unwrap()
                 .loopback_only(address.port(), 0)
@@ -873,10 +906,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn analytics_uses_renamed_global_selection_without_retiring_sessions() {
+        within(async {
+            let f = Fixture::with_listeners("127.0.0.2", false).await;
+            let (mut client, mut peer) = f.tunnel().await;
+            f.owner
+                .run(Action::Update {
+                    name: "selected".into(),
+                    new_name: Some("renamed".into()),
+                    uri: None,
+                })
+                .await
+                .unwrap();
+            client.write_u8(22).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 22);
+            let mut next = TcpStream::connect(f.address).await.unwrap();
+            next.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .await
+                .unwrap();
+            let _remote = f.upstream_connect(&f.upstream, "example.com:443").await;
+            assert!(head(&mut next).await.starts_with("HTTP/1.1 200"));
+            let stats = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(stats[0]["upstream"], "renamed");
+            assert_eq!(stats[1]["upstream"], "selected");
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn analytics_tracks_the_actual_http_backup_and_direct_without_paths_or_probes() {
+        within(async {
+            let f = Fixture::with_listeners("127.0.0.2", true).await;
+            let (client, peer) = f.tunnel().await;
+            drop((client, peer));
+            let original = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(original[0]["upstream"], "selected");
+            assert!(original[0]["profile"].is_null());
+            assert!(f.owner.profile_choices().is_none());
+            f.owner.analytics().clear();
+
+            let backup = listener().await;
+            f.owner
+                .run(Action::Add(Entry {
+                    name: "backup".into(),
+                    uri: format!("https://test:synthetic@{}", backup.local_addr().unwrap()),
+                    dns: Default::default(),
+                }))
+                .await
+                .unwrap();
+            let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            edit.routing = gateway_api::Routing {
+                enabled: true,
+                profiles: vec![
+                    gateway_api::Profile {
+                        name: "office".into(),
+                        upstreams: vec!["backup".into(), "selected".into()],
+                        domains: vec!["example.org".into()],
+                    },
+                    gateway_api::Profile {
+                        name: "empty".into(),
+                        upstreams: vec![],
+                        domains: vec!["empty.test".into()],
+                    },
+                ],
+            };
+            f.owner
+                .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            let choices = || f.owner.profile_choices().unwrap();
+            assert_eq!(choices()[0]["upstream"], "selected");
+            assert_eq!(choices()[1]["name"], "empty");
+            assert!(choices()[1]["upstream"].is_null());
+            // The private listener always uses the global selection and is excluded.
+            let mut probe = TcpStream::connect(("127.0.0.1", f.address.port()))
+                .await
+                .unwrap();
+            probe
+                .write_all(b"CONNECT probe.test:443 HTTP/1.1\r\nHost: probe.test\r\n\r\n")
+                .await
+                .unwrap();
+            let _peer = f.upstream_connect(&f.upstream, "probe.test:443").await;
+            assert!(head(&mut probe).await.starts_with("HTTP/1.1 200"));
+            assert!(f.owner.analytics().rows().is_empty());
+
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            client.write_all(b"GET http://api.example.org/private?token HTTP/1.1\r\nHost: unused.org\r\n\r\n").await.unwrap();
+            // Drop the first TLS handshake. Only the reserve receives the HTTP request.
+            drop(f.upstream.accept().await.unwrap());
+            let mut peer =
+                f.ca.server("127.0.0.1")
+                    .accept(backup.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+            assert!(head(&mut peer)
+                .await
+                .starts_with("GET http://api.example.org/private?token "));
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+            assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+            let mut direct = TcpStream::connect(f.address).await.unwrap();
+            direct
+                .write_all(b"CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(head(&mut direct).await.starts_with("HTTP/1.1 502"));
+            let rows = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 3);
+            assert!(rows[0]["upstream"].is_null() && rows[0]["profile"].is_null());
+            assert_eq!(rows[0]["failures"], 1);
+            assert_eq!(rows[1]["host"], "api.example.org");
+            assert_eq!(rows[1]["upstream"], "backup");
+            assert_eq!(rows[1]["successes"], 1);
+            assert_eq!(rows[2]["upstream"], "selected");
+            assert_eq!(rows[2]["failures"], 1);
+            for excluded in ["token", "private", "synthetic", "unused.org", "probe.test"] {
+                assert!(!rows.to_string().contains(excluded));
+            }
+            assert_eq!(choices()[0]["upstream"], "backup");
+            assert_eq!(choices()[0]["retry"], false);
+            // The same domain on the bridge has its own counter and uses the healthy member.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.1.3:0".parse().unwrap()).unwrap();
+            let bridge = SocketAddr::new("127.0.1.2".parse().unwrap(), f.address.port());
+            let mut docker = socket.connect(bridge).await.unwrap();
+            docker
+                .write_all(
+                    b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let _docker_peer = f.upstream_connect(&backup, "api.example.org:443").await;
+            assert!(head(&mut docker).await.starts_with("HTTP/1.1 200"));
+            let rows = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 4);
+            assert_eq!(rows[0]["source"], "Docker");
+            assert_eq!(rows[0]["profile"], "office");
+            assert_eq!(rows[0]["upstream"], "backup");
+            assert_eq!(rows[0]["successes"], 1);
+            let mut denied = TcpStream::connect(f.address).await.unwrap();
+            denied
+                .write_all(b"CONNECT empty.test:443 HTTP/1.1\r\nHost: empty.test\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(head(&mut denied).await.starts_with("HTTP/1.1 502"));
+            let rows = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(rows[0]["profile"], "empty");
+            assert!(rows[0]["upstream"].is_null());
+            assert_eq!(rows[0]["failures"], 1);
+
+            let entries = f.owner.entries();
+            {
+                let entries = entries.borrow();
+                f.owner
+                    .0
+                    .transport
+                    .channels
+                    .get(&entries[1])
+                    .observed(false);
+                assert_eq!(choices()[0]["upstream"], "selected");
+                assert_eq!(choices()[0]["retry"], true);
+                f.owner.0.transport.channels.get(&entries[0]).observed(true);
+                assert_eq!(choices()[0]["retry"], false);
+            }
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn profiles_log_connect_refusals_with_the_requested_domain() {
         within(async {
             // The internal 127.0.0.1 listener is reserved for selected-upstream probes.
-            let f = Fixture::with_forward_ip("127.0.0.2").await;
+            let f = Fixture::with_listeners("127.0.0.2", false).await;
             let view = f.owner.run(Action::Boot).await.unwrap();
             let mut edit = *view.routing.unwrap();
             edit.routing = serde_json::from_value(serde_json::json!({
@@ -910,6 +1115,16 @@ mod tests {
             assert_eq!(errors[0]["profile"], "office");
             assert_eq!(errors[0]["source"], "Published");
             assert!(errors[0]["reason"].as_str().unwrap().starts_with("429"));
+            let stats = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(stats[0]["host"], "api.example.org");
+            assert_eq!(stats[0]["source"], "Published");
+            assert_eq!(stats[0]["upstream"], "selected");
+            assert_eq!(stats[0]["profile"], "office");
+            assert_eq!(stats[0]["failures"], 1);
+            assert_eq!(stats[0]["successes"], 0);
+            f.owner.analytics().clear();
+            assert!(f.owner.analytics().rows().is_empty());
+            assert_eq!(f.owner.routing_errors().len(), 1);
             f.owner.shutdown().await;
         })
         .await;

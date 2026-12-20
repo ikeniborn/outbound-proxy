@@ -88,9 +88,11 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Rename a link | Choose **Edit** and change only the name. The masked URI, priority and VPN DNS policy stay in place. |
 | Inspect a saved link | Choose **Edit** and **Show**. The complete link includes credentials. **Hide** clears the preview. |
 | Save one routing profile | Use **Routing profiles → Add profile** or **Edit**. Enter domains separated by commas or new lines, select upstreams and choose **Save profile**. |
+| Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. The global selection still handles VPN DNS. |
+| Trace a domain | Open [**Domain analytics**](docs/operations.md#read-domain-analytics). Filter by domain to see attempts through each upstream or DIRECT in the last 24 hours. |
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
-| Switch immediately | Choose **Select**. A route change can close existing connections. |
-| Switch after an outage | Enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
+| Change the global selection | Choose **Select**. A route change can close existing connections. |
+| Switch the global selection after an outage | Enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
 | Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
 
 For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. When `office` recovers, choose **Select** to return.

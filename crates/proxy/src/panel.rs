@@ -71,7 +71,14 @@ struct RevealUri {
     generation: String,
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ClearAnalytics {
+    clear: bool,
+}
+
 enum Request {
+    Analytics { clear: bool, expiry: Instant },
     RevealUri(RevealUri, Instant),
     Asset(&'static str, String),
     Session,
@@ -215,6 +222,10 @@ impl Panel {
                 "text/javascript; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
+            "/api/analytics" => Ok(Request::Analytics {
+                clear: false,
+                expiry: self.authenticate(headers)?,
+            }),
             "/api/routing" => Ok(Request::Routing(None, self.authenticate(headers)?)),
             "/api/state" => {
                 self.authenticate(headers)?;
@@ -286,6 +297,7 @@ impl Panel {
         match path {
             "/api/session" => {}
             "/api/routing"
+            | "/api/analytics"
             | "/api/upstream/uri"
             | "/api/action"
             | "/api/wireguard"
@@ -320,6 +332,16 @@ impl Panel {
         }
         // A slow body can outlive a session or its place in the cache.
         let expiry = self.authenticate(headers)?;
+        if path == "/api/analytics" {
+            let action: ClearAnalytics = crate::strict_json(&body).ok_or(400u16)?;
+            if !action.clear {
+                return Err(400);
+            }
+            return Ok(Request::Analytics {
+                clear: true,
+                expiry,
+            });
+        }
         if path == "/api/upstream/uri" {
             return Ok(Request::RevealUri(
                 crate::strict_json(&body).ok_or(400u16)?,
@@ -370,11 +392,29 @@ impl Panel {
             Request::Health | Request::Check(_) if self.worker.is_finished() => {
                 Reply::error(503, "Upstream measurements unavailable.")
             }
-            Request::Health => Reply::json(200, json!({"rows":self.monitor.snapshot()})),
+            Request::Health => {
+                let mut data = json!({"rows":self.monitor.snapshot()});
+                if let Some(choices) = self.service.owner.profile_choices() {
+                    data["choices"] = json!(choices);
+                }
+                Reply::json(200, data)
+            }
             Request::Check(name) => match self.monitor.request(name.as_deref()) {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Analytics { clear, expiry } => {
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
+                }
+                let stats = self.service.owner.analytics();
+                if clear {
+                    stats.clear();
+                    Reply::json(200, json!({"cleared":true}))
+                } else {
+                    Reply::json(200, stats.rows())
+                }
+            }
             Request::RevealUri(query, expiry) => {
                 match self
                     .service

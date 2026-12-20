@@ -35,10 +35,15 @@
         <div class="section-head"><h2>Forwarding</h2><button id="refresh" type="button">Refresh status</button></div>
         <div class="service-state"><span id="service-dot" aria-hidden="true"></span><strong id="running"></strong></div>
         <dl class="summary">
-          <div><dt>Selected upstream</dt><dd id="selected"></dd></div>
           <div><dt>Configured forwarding</dt><dd id="enabled"></dd></div>
           <div><dt>Boot startup</dt><dd id="boot"></dd></div>
+          <div><dt id="selection-label">Selected upstream</dt><dd id="selected"></dd></div>
         </dl>
+        <div id="profile-status" hidden>
+          <h3>First choice for new connections</h3>
+          <dl id="profile-choices"></dl>
+          <small>Availability can change during setup. See Domain analytics for actual routes.</small>
+        </div>
         <small class="proxy-dns">HTTP proxy · The upstream resolves PROXY destinations. The service resolves DIRECT destinations. Apps can also resolve names locally.</small>
         <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
         <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
@@ -62,7 +67,7 @@
           <template id="routing-profile">
             <article>
               <div><h3></h3><small class="domains"></small></div>
-              <div><small class="backup"></small><div class="priority"></div></div>
+              <div><strong class="preferred"></strong><small class="backup"></small><div class="priority"></div></div>
               <div class="routing-actions">
                 <button type="button" class="profile-edit">Edit</button>
                 <button type="button" class="profile-remove">Remove</button>
@@ -77,6 +82,35 @@
             <small>Last 100 errors since restart. Refresh profiles to update. Choose a profile to add a failed DIRECT domain.</small>
             <ol id="routing-errors"></ol>
           </details>
+        </div>
+      </section>
+      <section class="card" id="analytics" aria-labelledby="analytics-title">
+        <div class="section-head">
+          <h2 id="analytics-title">Domain analytics</h2>
+          <button type="button" id="analytics-toggle" aria-expanded="false" aria-controls="analytics-details">Show</button>
+        </div>
+        <div id="analytics-details" hidden>
+          <small>Last 24 hours, up to 500 routes. Retries count separately. Restarting clears the data.</small>
+          <div class="routing-actions">
+            <input id="analytics-filter" type="search" autocomplete="off" spellcheck="false" aria-label="Filter routes" placeholder="Domain, input, profile or upstream">
+            <button type="button" id="analytics-refresh">Refresh</button>
+            <button type="button" id="analytics-clear">Clear analytics</button>
+          </div>
+          <p id="analytics-error" role="alert" class="warning" hidden></p>
+          <dl class="summary">
+            <div><dt>Domains</dt><dd id="analytics-domains"></dd></div>
+            <div><dt>Successful attempts</dt><dd id="analytics-success"></dd></div>
+            <div><dt>Errors</dt><dd id="analytics-failed"></dd></div>
+          </dl>
+          <p id="analytics-empty" role="status"></p>
+          <div class="table-scroll" id="analytics-table">
+            <table aria-labelledby="analytics-title">
+              <thead><tr><th scope="col">Domain</th><th scope="col">Input</th><th scope="col">Routing profile</th>
+                <th scope="col">Actual exit</th><th scope="col">Success</th><th scope="col">Errors</th><th scope="col">Last seen</th></tr></thead>
+              <tbody id="analytics-rows"></tbody>
+            </table>
+          </div>
+          <small>Updates every 15 seconds while visible. VPN names can be hidden or unavailable when rules are off. DNS and health checks are excluded.</small>
         </div>
       </section>
       <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
@@ -138,6 +172,7 @@
           </form>
           <div class="prefs">
             <label><input type="checkbox" id="failover"> Automatic failover</label>
+            <small id="failover-note" hidden>Automatic failover changes the global selection. Profiles switch independently.</small>
             <label><input type="checkbox" id="docker"> Docker bridge access</label>
             <small id="docker-unavailable" hidden>Docker bridge access is unavailable on this platform.</small>
           </div>
