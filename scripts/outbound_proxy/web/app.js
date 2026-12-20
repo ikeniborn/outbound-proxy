@@ -666,7 +666,7 @@ const routingPanel = (() => {
   let choices;
   function showChoices() {
     const rules = snapshot?.routing;
-    el("selection-label").textContent = rules?.enabled ? t("Global selection · VPN DNS")
+    el("selection-label").textContent = rules?.enabled ? t("Global selection · Service checks")
       : rules ? t("Selected upstream") : t("Global selection");
     el("failover-note").hidden = !rules?.enabled;
     const active = rules?.enabled && el("service-dot").classList.contains("online");
@@ -714,7 +714,7 @@ const routingPanel = (() => {
       const fallback = routing.profiles.find(p => p.domains.includes("*"));
       const remaining = fallback ? t("Other destinations use {0}.", fallback.name) : t("Other destinations go DIRECT from this server.");
       el("routing-summary").textContent = routing.enabled
-        ? t("VPN, published endpoints and Docker use these profiles. {0} VPN DNS uses the selected upstream.", remaining)
+        ? t("Profiles route VPN connections, VPN DNS, published endpoints and Docker. {0}", remaining)
         : t("All traffic uses the selected upstream. Save profiles separately before turning on rules.");
       message(el("routing-unassigned"), free.length ? t("Assign before enabling rules: {0}", free.join(", ")) : "");
       list.replaceChildren(...routing.profiles.map(row));
@@ -814,7 +814,7 @@ const routingPanel = (() => {
       // Preserve bare suffixes and member order on an unchanged save. A rewrite can close live sessions.
       const rules = domains.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean).map(rule => saved.get(rule) || rule);
       const unchanged = profile && members.length === profile.upstreams.length && members.every(u => profile.upstreams.includes(u));
-      const changed = {name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
+      const changed = {...profile, name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
       const moves = members.filter(u => !profile?.upstreams.includes(u) && owner(routing, u));
       const profiles = routing.profiles.map(p => p === profile ? changed
         : {...p, upstreams: p.upstreams.filter(u => !moves.includes(u))});
@@ -832,7 +832,7 @@ const routingPanel = (() => {
   enabled.onclick = () => {
     const routing = snapshot.routing;
     const prompt = routing.enabled ? t("Turn off rules and use the selected upstream for all traffic?")
-      : t("Enable rules for VPN, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”. VPN DNS keeps the selected upstream.");
+      : t("Enable rules for VPN, VPN DNS, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”.");
     if (window.confirm(prompt + " " + t("Active sessions will close."))) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
   };
   el("routing-refresh").onclick = () => perform(load);

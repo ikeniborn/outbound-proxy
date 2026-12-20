@@ -128,13 +128,15 @@ With rules and forwarding on, check **First choice for new connections** under *
 The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
 **Retry** means that every member has a known failure. The service can still try those members in priority order.
 **No upstream** means the profile has no members. **No data** means a current choice is unavailable.
-The global selection still handles VPN DNS and service checks. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
+VPN DNS uses this order for every matching question. The global selection handles service checks. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
 
 Open **Recent routing errors** in **Routing profiles**. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Choose **Refresh profiles** to update the log. A service restart clears it. It excludes request paths, bodies, headers and credentials.
 
 **DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
 
-DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS keeps the selected upstream and its encrypted resolver policy. The HTTP proxy resolves DIRECT names from the service network.
+DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. An unmatched VPN DNS query goes directly to Cloudflare over HTTPS unless a profile includes `*`. The HTTP proxy resolves DIRECT names from the service network.
+
+**Before upgrading**, back up the private catalog. Versions through v0.7.0 reject saved profile DNS fields. Disabling domain rules preserves these fields. Before a downgrade, check catalog compatibility and preserve current credentials and device data. Restore a compatible snapshot only after reconciling later changes.
 
 To restore the selected upstream for all requests, click **Domain rules on** and confirm. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
 
@@ -245,7 +247,21 @@ Each direction uses its own vertical scale. Compare the numbers when comparing s
 
 ### Configure VPN DNS
 
-Use **WireGuard → Configure DNS** to choose a policy for each upstream. The same policy applies to all devices on that route.
+Open **WireGuard → Configure DNS**. With domain rules on, select a profile. Its members share one encrypted DNS policy. With rules off, select an upstream. These settings apply to all devices using the VPN resolver.
+
+| Domain rules | Query | Resolver path |
+|---|---|---|
+| `ru` contains `*.ru`, `notru` contains `*` | `home.ru` | Use the provider and members of `ru`. |
+| Same profiles | `example.com` | Use the provider and members of `notru`. |
+| No matching suffix and no `*` | Any unmatched name | Use Cloudflare DoH directly from the service. Cloudflare sees the service address. |
+| Disabled | Any name | Use the selected upstream and its saved DNS policy. |
+
+The proxy matches the DNS question first. Split DNS then chooses a provider within the matching profile. The DNS query and the later TCP connection make separate decisions. A change in availability can select a different member. Hidden or different TLS names can also select a different profile.
+
+An empty or exhausted profile fails the query. A refused CONNECT stops the attempt. Check **Recent routing errors** for the VPN DNS failure. The domain analytics table excludes DNS queries.
+
+On upgrade, existing active profiles inherit a copy of the previously selected DNS policy. The next catalog commit saves the copies. Newly enabled profiles without a saved policy also start with the selected policy. Changing the global selection later preserves the profile policies.
+
 Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolver or router rule is required.
 
 | Policy | Queries sent to the configured provider | Other queries |
@@ -255,7 +271,7 @@ Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolve
 | Smart DNS | All, using your Smart DNS subscription | None |
 | Split | Listed names and their subdomains | Cloudflare over HTTPS |
 
-1. Select the upstream in the DNS dialog. This only selects the settings to edit. It leaves forwarding on its current route.
+1. Select the profile or upstream in the DNS dialog. This only selects the settings to edit. It leaves forwarding on its current route.
 2. Choose a policy. Custom and Smart DNS use the same transport. A provider must offer the Smart DNS service and authorize your exit IP if required.
 3. For a provider, choose [DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) on port 443 at `/dns-query` or [DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858.html) on port 853.
    Enter its TLS hostname and one to three distinct public IPv4 addresses for that name. Use no URL, token or password.
@@ -264,22 +280,22 @@ Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolve
    For example, `example.org` matches `www.example.org` and excludes `otherexample.org`. Omit wildcards.
    The proxy matches the original question by whole labels. Add separate domains used by the app as needed.
 5. Optionally block device TCP connections to port 853. This also blocks unrelated services on that port.
-   The proxy can still contact the configured DNS over TLS provider.
+   With rules on, a block applies to the matched profile. If any profile blocks port 853, the proxy also blocks that port for hidden names. The proxy can still contact the configured DNS over TLS provider.
 6. Save and review the active summary. Changing active settings closes VPN streams and pooled DNS connections.
-   Applications must reconnect. Editing a reserve leaves current sessions open. Ordinary proxy connections continue.
+   Applications must reconnect. With rules off, editing a reserve leaves current sessions open. Ordinary proxy connections continue.
    If another tab changes the catalog, reopen the dialog. After an uncertain save, reload before retrying.
 
 Provider requests use fresh encrypted connections. On transport or verification failure the proxy can try another listed address in order.
 A matching DNS reply, including a negative answer, ends the attempt. Neither group retries through the other or connects directly.
-Each upstream owns its policy. Changing its credentials keeps the policy. Removing the entry removes its policy.
-Manual selection switches to the destination entry's policy. Configure reserves before switching.
+With rules off, each upstream owns its policy. Changing its credentials keeps the policy. Removing the entry removes its policy.
+Manual selection switches the global route to the destination entry's policy. Configure reserves before switching.
 With WireGuard installed, [automatic failover](#automatic-failover) requires identical policies, including address and domain order.
 
 ### Check internet from the WireGuard card
 
-This check measures the active resolver path and HTTPS exit on the server. Test each device separately.
+This check measures DNS and HTTPS through the global selection on the server. Test each profile separately from a VPN device.
 
-1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** or **Global selection · VPN DNS** under **Forwarding**.
+1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** or **Global selection · Service checks** under **Forwarding**.
 2. Check that WireGuard is **On** and **Proxy forwarding** is **Ready**. Ready means the proxy has a committed forwarding route.
 3. Select **Check internet** once. **Checking…** clears the previous IP. Allow up to 15 seconds for the server check. Device controls remain available.
 4. Read **Last check**. A pass shows the tested upstream, the public exit IPv4 address, elapsed milliseconds and local completion time.
@@ -338,7 +354,7 @@ The gateway drops IPv6, ICMP and other UDP including QUIC. Applications that req
 The gateway denies access to peers, the host, its public endpoint, LAN, Docker services and external TCP port 53.
 
 The virtual resolver at `10.83.0.1` accepts DNS over UDP or TCP port 53.
-By default the proxy requests CONNECT to `1.1.1.1:443` through the selected upstream and verifies TLS for `cloudflare-dns.com`.
+The built-in resolver verifies TLS for `cloudflare-dns.com` at `1.1.1.1:443`. The chosen route determines whether the service uses CONNECT or DIRECT.
 [VPN DNS settings](#configure-vpn-dns) can select a different encrypted resolver. Deployment exclusions apply to both groups.
 
 New TCP connections follow the [shared domain rules](#configure-routing-profiles) when enabled. Route changes can close existing streams. Keep the same WireGuard configuration.
@@ -370,7 +386,7 @@ Monitoring informs profile member selection. The saved global selection stays un
 
 Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
 New entries go last. Reordering preserves the saved selection. With domain rules enabled, it can close active connections.
-Automatic failover controls the selected upstream, including VPN DNS. Domain profiles independently choose among their own members.
+Automatic failover controls the global selection. This includes VPN DNS only when domain rules are off. Domain profiles independently choose among their own members for TCP and DNS.
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.

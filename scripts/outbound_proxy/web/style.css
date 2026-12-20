@@ -78,7 +78,7 @@ dialog h2 { margin-bottom: 1rem; }
 .dialog-actions { justify-content: flex-end; margin-top: 1rem; }
 .proxy-dns { display: block; margin: -.25rem 0 1rem; }
 #wg-dns { padding-bottom: 1rem; border-bottom: 1px solid #dce4e5; margin-bottom: 1rem; overflow-wrap: anywhere; }
-#dns-summary { font-size: .92rem; color: var(--accent); font-weight: 600; }
+#dns-summary { white-space: pre-line; font-size: .92rem; color: var(--accent); font-weight: 600; }
 #wg-dns small, #dns-form small { display: block; margin-top: .4rem; }
 #wg-dns summary { color: var(--accent); cursor: pointer; font-size: .85rem; margin-top: .4rem; }
 #dns-dialog { width: min(32rem, 94vw); overflow-wrap: anywhere; }

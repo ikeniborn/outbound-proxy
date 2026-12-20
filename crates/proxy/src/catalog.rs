@@ -68,12 +68,29 @@ impl Drop for Endpoint {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<State, Error> {
-    let state: State = crate::strict_json(bytes).ok_or(Error::InvalidSettings)?;
+    let mut state: State = crate::strict_json(bytes).ok_or(Error::InvalidSettings)?;
     state.validate()?;
+    // Legacy profiles shared the selected resolver. Snapshot it before any
+    // change of selection. The next normal catalog commit persists the copy.
+    if state.routing.enabled && state.routing.profiles.iter().any(|p| p.dns.is_none()) {
+        let policy = state.selected_dns();
+        for profile in &mut state.routing.profiles {
+            if profile.dns.is_none() {
+                profile.dns.clone_from(&policy);
+            }
+        }
+    }
     Ok(state)
 }
 
 impl State {
+    pub(crate) fn selected_dns(&self) -> Option<gateway_api::DnsRules> {
+        self.upstreams
+            .iter()
+            .find(|e| Some(&e.name) == self.selected.as_ref())
+            .map(|e| e.dns.clone())
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         if !self
             .routing

@@ -394,6 +394,7 @@ mod tests {
             ];
             transport.channels.sync(&entries);
             let profile = gateway_api::Profile {
+                dns: None,
                 name: "example".into(),
                 domains: vec!["example.com".into()],
                 upstreams: vec!["two".into(), "one".into()],

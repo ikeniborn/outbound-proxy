@@ -124,7 +124,7 @@
             <div><dt>Public endpoint</dt><dd id="wg-endpoint"></dd></div>
             <div><dt>Proxy forwarding</dt><dd id="wg-forwarding"></dd></div>
             <div>
-              <dt id="wg-scope">Checks server DNS and Cloudflare HTTPS. Test each device separately.</dt>
+              <dt id="wg-scope">Tests server DNS and Cloudflare HTTPS through the global selection. Check each VPN device separately.</dt>
               <dd class="wg-check">
                 <button type="button" id="wg-check" aria-describedby="wg-scope" disabled>Check internet</button>
                 <small id="wg-result" role="status" aria-live="polite"></small>
@@ -236,7 +236,7 @@
   <dialog id="dns-dialog" aria-labelledby="dns-title">
     <form id="dns-form" method="post" autocomplete="off">
       <h2 id="dns-title">VPN DNS</h2>
-      <label for="dns-route">Configure upstream</label>
+      <label id="dns-route-label" for="dns-route">Configure upstream</label>
       <select id="dns-route"></select>
       <label for="dns-mode">Resolver policy</label>
       <select id="dns-mode">
@@ -263,8 +263,9 @@
       </div>
       <label class="dns-block"><input id="dns-block" type="checkbox">Block device connections to TCP port 853</label>
       <small>Apps can still use DNS over HTTPS. The upstream may resolve destinations again.</small>
-      <small>Changing the active policy reconnects VPN traffic without changing profiles. Automatic failover requires matching DNS settings.
+      <small id="dns-legacy-hint">Changing the active policy reconnects VPN traffic without changing profiles. Automatic failover requires matching DNS settings.
         Selecting another upstream manually switches to its saved policy.</small>
+      <small id="dns-profile-hint" hidden>All upstreams in this profile use this policy. Saving reconnects VPN sessions. If any profile blocks TCP 853, the block also covers hidden names.</small>
       <p class="warning" id="dns-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button type="button" id="dns-cancel">Cancel</button>

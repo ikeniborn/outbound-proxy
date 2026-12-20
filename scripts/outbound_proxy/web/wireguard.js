@@ -202,23 +202,36 @@ window.wireguard = (() => {
     message("dns-error");
   }
 
+  function policyLabel({mode, provider, block_dot}) {
+    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: "Smart DNS", split: t("Split DNS")}[mode];
+    const via = provider ? " · " + provider.tls_name + " · " + (provider.protocol === "dot" ? "DoT" : "DoH") : "";
+    return label + via + (block_dot ? " · " + t("Device TCP 853 blocked") : "");
+  }
+
   function showDns(settings) {
     if (policies[0]?.generation !== settings?.[0]?.generation) {
       const stale = dnsDialog.open && !saving;
       clearDns();
-      message("dns-message", stale ? t("Settings changed. Reopen DNS to edit the current upstream.") : "");
+      message("dns-message", stale ? t("Settings changed. Reopen DNS to review them.") : "");
     }
     policies = settings || [];
-    const dns = policies.find(item => item.upstream === selected);
+    const byProfile = Boolean(policies[0]?.profile);
+    el("dns-route-label").textContent = byProfile ? t("Configure profile") : t("Configure upstream");
+    el("dns-legacy-hint").hidden = byProfile;
+    el("dns-profile-hint").hidden = !byProfile;
     el("wg-dns").hidden = !policies.length;
+    if (byProfile) {
+      el("dns-summary").textContent = policies.map(item => item.profile + " → " + policyLabel(item.rules)).join("\n");
+      el("dns-note").textContent = t("VPN DNS follows domain rules and profile priority. Without a match or * the server uses Cloudflare DoH directly.");
+      return;
+    }
+    const dns = policies.find(item => item.upstream === selected);
     if (!dns) {
       el("dns-summary").textContent = el("dns-note").textContent = "";
       return;
     }
-    const {mode, provider, domains, block_dot} = dns.rules;
-    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: "Smart DNS", split: t("Split DNS")}[mode];
-    const via = provider ? " · " + provider.tls_name + " · " + (provider.protocol === "dot" ? "DoT" : "DoH") : "";
-    el("dns-summary").textContent = label + via + (block_dot ? " · " + t("Device TCP 853 blocked") : "");
+    const {mode, domains} = dns.rules;
+    el("dns-summary").textContent = policyLabel(dns.rules);
     el("dns-note").textContent = mode === "split"
       ? t("Smart DNS for {0} and subdomains. Cloudflare for other names. Check internet tests both groups.", domains.length)
       : t("All names sent to the VPN resolver use this service through the selected upstream.");
@@ -239,9 +252,10 @@ window.wireguard = (() => {
   dnsRoute.addEventListener("change", loadDns);
   el("dns-edit").addEventListener("click", () => {
     if (!policies.length || !ready() || saving || checking) return;
-    for (const {upstream} of policies) {
-      const current = upstream === selected;
-      dnsRoute.add(new Option(upstream + (current ? " · " + t("Selected") : ""), upstream, current, current));
+    for (const {profile, upstream} of policies) {
+      const target = profile ?? upstream;
+      const current = !profile && upstream === selected;
+      dnsRoute.add(new Option(target + (current ? " · " + t("Selected") : ""), target, current, current));
     }
     loadDns();
     message("dns-message");
@@ -275,7 +289,8 @@ window.wireguard = (() => {
     try {
       await request(path + "/dns", {...dns, rules});
       clearDns();
-      feedback = t("DNS settings saved for {0}.", dns.upstream);
+      feedback = t("DNS settings saved for {0}.", dns.profile ?? dns.upstream);
+      if (owner === csrf) await routingPanel.refresh();
     } catch (error) {
       if (error.status === 400) {
         message("dns-error", t("Check the TLS name, public addresses and unique domains. Use ASCII or Punycode, without wildcards."));

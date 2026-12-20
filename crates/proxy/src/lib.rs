@@ -50,6 +50,7 @@ pub enum Error {
     Removal,
     Storage,
     Upstream,
+    Refused,
     Timeout,
     TrustRoots,
 }
@@ -84,6 +85,7 @@ impl std::fmt::Display for Error {
             Self::UnsafeStorage => "Proxy state requires private ownership and permissions",
             Self::Removal => "Standalone proxy removal prevents new operations",
             Self::Storage => "Proxy operation failed. Check state permissions and native services",
+            Self::Refused => "Upstream refused the connection",
             Self::Upstream => "Upstream proxy verification or request failed",
             Self::Timeout => "Upstream proxy timed out",
             Self::TrustRoots => "Invalid or unavailable CA bundle",

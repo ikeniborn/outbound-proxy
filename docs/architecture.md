@@ -14,7 +14,7 @@ flowchart TD
     device["Remote device"] -->|"WireGuard UDP"| wg["Linux gateway"]
     wg -->|"TCP or DNS over Unix socket"| proxy
     proxy["Rust proxy"] --> profile{"Domain rules?"}
-    profile -->|"Off, DNS or internal probe"| selected["Selected upstream"]
+    profile -->|"Off or internal probe"| selected["Selected upstream"]
     selected --> route{"Upstream type?"}
     profile -->|"Matching domain or *"| pool{"Profile member available?"}
     pool -->|"Yes"| route
@@ -46,7 +46,11 @@ The transport orders members by observed availability, then catalog priority. It
 
 Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. If no domain matches, the service uses the single optional `*` profile. Without that rule, DIRECT resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
 
-The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. DNS stays on the selected upstream.
+The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. The VPN resolver matches the question independently. It preserves wire label boundaries and uses the same profile priority as TCP. A later connection can use a different member if availability changes.
+
+The proxy matches validated DNS questions against complete labels, independent of the question type. A match selects the profile resolver and restricts retries to that profile. A miss without `*` uses direct, verified Cloudflare DoH from the service. The deployment policy still excludes forbidden destinations. The service never sends a failed profile query through DIRECT.
+
+Only the built-in DoH resolver can reuse a connection. Each immutable route keeps one idle slot and checks the upstream name or DIRECT before checkout. The previous grant owns the slot until a fresh authorized query takes it. A committed DNS policy change drains VPN sessions and replaces the snapshot. The HTTP listeners stay open.
 
 The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
 
@@ -94,7 +98,7 @@ flowchart TD
 
 The [scheduler](../crates/proxy/src/failover.rs) is opt-in. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
 
-The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. A manual selection can switch DNS policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
+The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. A manual selection changes the DNS policy for service checks and for devices with domain rules off. For controls and examples, see [automatic failover](operations.md#automatic-failover).
 
 ## Measurements and traffic
 
@@ -123,7 +127,7 @@ The [gateway](../crates/gateway/src/) uses the same immutable image as the proxy
 | `/run/op-control/gateway.sock` | Gateway | The proxy reads status and manages peers for the local panel. |
 | `/run/op-data/proxy.sock` | Proxy | The gateway requests permitted TCP connections and DNS resolution. |
 
-The gateway accepts permitted public IPv4 TCP traffic and DNS over TCP or UDP at `10.83.0.1:53`. It blocks IPv6, ICMP and other UDP, including QUIC. The destination policy excludes peers, host and local networks. The proxy uses the selected route for [encrypted DNS](operations.md#configure-vpn-dns). Ordinary HTTP proxy applications retain their own DNS behavior.
+The gateway accepts permitted public IPv4 TCP traffic and DNS over TCP or UDP at `10.83.0.1:53`. It blocks IPv6, ICMP and other UDP, including QUIC. The destination policy excludes peers, host and local networks. The proxy uses [encrypted DNS](operations.md#configure-vpn-dns) with profile selection when rules are enabled. Ordinary HTTP proxy applications retain their own DNS behavior.
 
 The browser generates each device key pair locally. The gateway stores the device public key and its own private server state. Keep the downloaded profile private. The server cannot recreate a lost device private key.
 

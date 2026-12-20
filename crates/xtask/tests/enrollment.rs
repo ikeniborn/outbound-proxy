@@ -1548,7 +1548,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         const exits = () => [...document.querySelectorAll("#profile-choices dd")].map(x=>x.textContent);
         if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
             || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || $("#selected").textContent !== "first"
-            || !$("#selection-label").textContent.includes("VPN DNS") || !$(".preferred").textContent.includes("second")) return false;
+            || !$("#selection-label").textContent.includes("Service checks") || !$(".preferred").textContent.includes("second")) return false;
         choices[0].upstream="first";
         await refreshHealth();
         if (exits()[0] !== "first" || !$(".preferred").textContent.includes("first")) return false;
@@ -1617,6 +1617,49 @@ fn late_panel_reads_cannot_rebase_open_edits_or_link_previews() -> Result {
         click("#uri-show");
         return await until(()=>!$("#uri-show").disabled) && requested === "two" && !$("#uri").value
           && $("#uri-help").textContent === "Settings changed.";
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn vpn_dns_dialog_edits_the_selected_profile_only() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Configure VPN DNS by profile and restore the upstream editor when rules are off",
+        r###"
+      const original=window.fetch;
+      const defaults={mode:"default",provider:null,domains:[],block_dot:false};
+      qa.dns_settings=["ru","notru"].map(profile=>({profile,generation:"g1",rules:{...defaults}}));
+      const saved=[];
+      window.fetch=async(path,opts)=>{
+        if(path==="/api/wireguard/dns"){
+          const edit=JSON.parse(opts.body);
+          saved.push(edit);
+          qa.dns_settings[1]=edit;
+          for(const row of qa.dns_settings) row.generation="g2";
+          return Response.json({});
+        }
+        return original(path,opts);
+      };
+      await wireguard.refresh();
+      if(!$("#dns-summary").textContent.includes("notru → Cloudflare") || !shown("#dns-edit")) return false;
+      click("#dns-edit");
+      if($("#dns-route-label").textContent!=="Configure profile" || $("#dns-route").value!=="ru"
+        || !shown("#dns-profile-hint") || shown("#dns-legacy-hint")) return false;
+      $("#dns-route").value="notru";
+      $("#dns-route").dispatchEvent(new Event("change"));
+      click("#dns-block");
+      click("#dns-save");
+      if(!await until(()=>$("#dns-message").textContent.includes("notru")) || saved.length!==1
+        || saved[0].profile!=="notru" || saved[0].upstream || !saved[0].rules.block_dot
+        || qa.dns_settings[0].rules.block_dot) return false;
+      qa.dns_settings=[{generation:"g3",upstream:"first",rules:defaults}];
+      await wireguard.refresh();
+      click("#dns-edit");
+      return $("#dns-route").value==="first" && $("#dns-route-label").textContent==="Configure upstream"
+        && !shown("#dns-profile-hint") && shown("#dns-legacy-hint");
     "###,
     )
 }

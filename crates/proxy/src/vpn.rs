@@ -1,4 +1,4 @@
-//! Route-bound gateway requests with domain-based TCP profiles.
+//! Route-bound gateway requests with shared TCP and DNS profiles.
 
 use crate::upstream::Stream;
 use crate::{
@@ -32,6 +32,18 @@ use tokio::{
 pub struct TunnelIo {
     prefix: Bytes,
     io: Stream,
+}
+
+impl TunnelIo {
+    pub(crate) async fn direct(dst: SocketAddrV4) -> Result<Self, Error> {
+        let socket = tokio::net::TcpStream::connect(dst)
+            .await
+            .map_err(|_| Error::Network)?;
+        Ok(Self {
+            io: Stream::direct(socket),
+            prefix: Bytes::new(),
+        })
+    }
 }
 
 impl AsyncRead for TunnelIo {
@@ -74,11 +86,26 @@ pub async fn open(
     entry: &Entry,
     target: SocketAddrV4,
 ) -> Result<TunnelIo, Error> {
+    match open_checked(transport, entry, target).await {
+        Err(Error::Refused) => Err(Error::Upstream),
+        result => result,
+    }
+}
+
+pub(crate) async fn open_checked(
+    transport: &Transport,
+    entry: &Entry,
+    target: SocketAddrV4,
+) -> Result<TunnelIo, Error> {
     bounded(SETUP, async {
         let (tls, auth) = transport.authenticated(entry).await?;
         let (status, parts) = transport::tunnel(tls, &target.to_string(), auth).await?;
         if !forward::tunnel_ready(status.as_u16()) {
-            return Err(Error::Upstream);
+            return Err(if status.is_server_error() {
+                Error::Upstream
+            } else {
+                Error::Refused
+            });
         }
         Ok(TunnelIo {
             prefix: parts.read_buf,
@@ -146,6 +173,83 @@ impl Gateway {
         ))
     }
 
+    async fn resolve(&self, route: &Route, wire: &[u8]) -> Result<(Resolver, Vec<u8>), Error> {
+        let rules = &route.routing.rules;
+        if !rules.enabled {
+            let mut resolver =
+                Resolver::new(self.transport.clone(), route.entry.clone(), &self.policy)?;
+            let reply = resolver
+                .query_with_pool(wire, Some(&route.dns), SETUP)
+                .await?;
+            return Ok((resolver, reply));
+        }
+        let host = crate::doh::routing_name(wire)?;
+        let profile = rules.matching(&host);
+        let result = match profile {
+            Some(profile) => self.profile_dns(route, wire, profile).await,
+            None => self.direct_dns(route, wire).await,
+        };
+        if let Err(error) = &result {
+            self.transport
+                .record_failure("VPN DNS", &host, profile, &error.to_string());
+        }
+        result
+    }
+
+    async fn direct_dns(&self, route: &Route, wire: &[u8]) -> Result<(Resolver, Vec<u8>), Error> {
+        let mut resolver = Resolver::direct(self.transport.clone(), &self.policy)?;
+        let budget = SETUP - Duration::from_secs(1);
+        let reply = bounded(
+            budget,
+            resolver.query_with_pool(wire, Some(&route.dns), budget),
+        )
+        .await?;
+        Ok((resolver, reply))
+    }
+
+    async fn profile_dns(
+        &self,
+        route: &Route,
+        wire: &[u8],
+        profile: &gateway_api::Profile,
+    ) -> Result<(Resolver, Vec<u8>), Error> {
+        let candidates = self
+            .transport
+            .profile_candidates(&route.routing.entries, &profile.upstreams);
+        // Keep time for the reply within the existing session and grant deadline.
+        let deadline = tokio::time::Instant::now() + SETUP - Duration::from_secs(1);
+        let count = candidates.len();
+        let mut last = Error::Upstream;
+        for (index, (_, entry, channel)) in candidates.into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Timeout);
+            }
+            let mut endpoint = entry.clone();
+            endpoint.dns = profile.dns.clone().unwrap_or_default();
+            let mut resolver =
+                Resolver::new(self.transport.clone(), Arc::new(endpoint), &self.policy)?;
+            let budget = remaining / (count - index) as u32;
+            let result = bounded(
+                budget,
+                resolver.query_with_pool(wire, Some(&route.dns), budget),
+            )
+            .await;
+            match result {
+                Ok(reply) => {
+                    channel.observed(true);
+                    return Ok((resolver, reply));
+                }
+                Err(Error::Refused) => return Err(Error::Refused),
+                Err(error) => {
+                    channel.observed(false);
+                    last = error;
+                }
+            }
+        }
+        Err(last)
+    }
+
     async fn forward(
         &self,
         route: Arc<Route>,
@@ -170,27 +274,25 @@ impl Gateway {
         };
         let dst = match request {
             Data::Dns { wire, .. } => {
-                let mut resolver =
-                    Resolver::new(self.transport.clone(), route.entry.clone(), &self.policy)
-                        .map_err(io::Error::other)?;
-                let query = async {
-                    let wire = resolver
-                        .query_with_pool(&wire, Some(&route.dns))
-                        .await
-                        .map_err(io::Error::other)?;
-                    write_frame(&mut stream, &Ack::Dns { wire }).await
-                };
-                tokio::select! {
+                let resolver = tokio::select! {
                     biased;
                     _ = disconnected => return Err(io::ErrorKind::ConnectionAborted.into()),
-                    result = query => result?,
-                }
+                    result = self.resolve(&route,&wire) => {
+                        let (resolver,wire) = result.map_err(io::Error::other)?;
+                        write_frame(&mut stream,&Ack::Dns{wire}).await?;
+                        resolver
+                    },
+                };
                 drop(stream);
                 let _ = ready.send(Established::IdleDns);
                 route.dns.park(resolver).await;
                 return Ok(());
             }
-            Data::Tcp { dst, .. } if dst.port() == 853 && route.entry.dns.block_dot => {
+            Data::Tcp { dst, .. }
+                if dst.port() == 853
+                    && !route.routing.rules.enabled
+                    && route.entry.dns.block_dot =>
+            {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             Data::Tcp { dst, .. } => dst,
@@ -203,6 +305,16 @@ impl Gateway {
             write_frame(&mut stream, &Ack::Tcp).await?;
             let host = crate::hostname::read(&mut stream, &mut prefix).await?;
             let profile = rules.matching(host.as_deref().unwrap_or_default());
+            // A hidden name must not let a client bypass an external DoT ban.
+            if dst.port() == 853 {
+                let blocks =
+                    |p: &gateway_api::Profile| p.dns.as_ref().is_some_and(|dns| dns.block_dot);
+                if profile.is_some_and(blocks)
+                    || (host.is_none() && rules.profiles.iter().any(blocks))
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+            }
             // Reserve time for inspection and error reporting within the session deadline.
             let budget = SETUP - Duration::from_secs(2);
             let mut attempt = crate::analytics::Attempt {
@@ -234,13 +346,9 @@ impl Gateway {
                     };
                 }
                 // The gateway and admit() already authorized this exact numeric destination.
-                let io = tokio::time::timeout(budget, tokio::net::TcpStream::connect(dst))
+                bounded(budget, TunnelIo::direct(dst))
                     .await
-                    .map_err(|_| io::ErrorKind::TimedOut)??;
-                Ok(TunnelIo {
-                    io: Stream::direct(io),
-                    prefix: Bytes::new(),
-                })
+                    .map_err(io::Error::other)
             };
             let result = tokio::select! {
                 biased;
@@ -898,12 +1006,20 @@ pub(crate) mod tests {
         routes: &VpnRoutes,
         gate: Arc<Gateway>,
     ) -> (UnixStream, oneshot::Sender<()>) {
+        dns_request_for(routes, gate, QUERY).await
+    }
+
+    async fn dns_request_for(
+        routes: &VpnRoutes,
+        gate: Arc<Gateway>,
+        query: &[u8],
+    ) -> (UnixStream, oneshot::Sender<()>) {
         let (mut client, mut stream) = UnixStream::pair().unwrap();
         write_frame(
             &mut client,
             &Data::Dns {
                 peer: PEER,
-                wire: QUERY.to_vec(),
+                wire: query.to_vec(),
             },
         )
         .await
@@ -944,18 +1060,26 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    async fn dns_query(server: &mut DnsServer) {
+    async fn dns_query(server: &mut (impl AsyncRead + Unpin), query: &[u8]) {
         assert!(head(server)
             .await
             .starts_with("POST /dns-query HTTP/1.1\r\n"));
-        let mut payload = vec![0; QUERY.len()];
+        let mut payload = vec![0; query.len()];
         server.read_exact(&mut payload).await.unwrap();
-        assert_eq!(payload, QUERY);
+        assert_eq!(payload, query);
     }
 
     async fn dns_reply(server: &mut DnsServer, client: &mut UnixStream) {
-        dns_query(server).await;
-        let mut answer = QUERY.to_vec();
+        dns_reply_for(server, client, QUERY).await;
+    }
+
+    async fn dns_reply_for(
+        server: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        client: &mut UnixStream,
+        query: &[u8],
+    ) {
+        dns_query(server, query).await;
+        let mut answer = query.to_vec();
         answer[2] = 0x81;
         answer[7] = 1;
         answer
@@ -968,6 +1092,248 @@ pub(crate) mod tests {
             Ack::Dns { wire: answer }
         );
         assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn dns_routing_compares_complete_labels() {
+        let rules: gateway_api::Routing = serde_json::from_value(serde_json::json!({
+            "enabled":true, "profiles":[
+                {"name":"rest", "domains":["*"], "upstreams":[]},
+                {"name":"specific", "domains":["*.ru"], "upstreams":[]}
+            ]
+        }))
+        .unwrap();
+        for (qname, target) in [
+            (&b"\x04_svc\x02Ru"[..], "specific"),
+            (b"\x04a.ru", "rest"),
+            (b"\x01\xff\x02ru", "specific"),
+            (b"", "rest"),
+            (b"\x03oru", "rest"),
+        ] {
+            let query = [&QUERY[..12], qname, &QUERY[14..]].concat();
+            let host = crate::doh::routing_name(&query).unwrap();
+            assert_eq!(rules.matching(&host).unwrap().name, target);
+        }
+    }
+
+    fn profile_dns_routes(first: &Fixture, second: &Fixture) -> VpnRoutes {
+        let mut routes = VpnRoutes::default();
+        let rules = serde_json::from_value(serde_json::json!({
+            "enabled":true, "profiles":[
+                {"name":"rest", "domains":["*"], "upstreams":[second.entry.name]},
+                {"name":"special", "domains":["a"], "upstreams":[first.entry.name]}
+            ]
+        }))
+        .unwrap();
+        routes.resume(
+            second.entry.clone(),
+            Arc::new(crate::runtime::ProfileRoutes {
+                rules,
+                entries: vec![(*first.entry).clone(), (*second.entry).clone()],
+            }),
+        );
+        routes
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires 1.1.1.1 on loopback in an isolated network namespace"]
+    async fn direct_namespace_vpn_dns_uses_only_verified_doh_on_a_miss() {
+        within(async {
+            let f = Fixture::new().await;
+            let gate = gateway(f.ca.transport());
+            let mut routes = VpnRoutes::default();
+            let rules = serde_json::from_value(serde_json::json!({
+                "enabled":true, "profiles":[
+                    {"name":"some", "domains":["elsewhere"], "upstreams":["test"]}
+                ]
+            }))
+            .unwrap();
+            routes.resume(
+                f.entry.clone(),
+                Arc::new(crate::runtime::ProfileRoutes {
+                    rules,
+                    entries: vec![(*f.entry).clone()],
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("1.1.1.1:443").await.unwrap();
+            let (mut client, _grant) = dns_request(&routes, gate.clone()).await;
+            let mut tls =
+                f.ca.server("cloudflare-dns.com")
+                    .accept(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+            dns_reply_for(&mut tls, &mut client, QUERY).await;
+            f.no_extra_connections().await;
+            let denied =
+                Policy::deployment("9.9.9.9:51821".parse().unwrap(), "9.9.9.9/32,1.1.1.1/32")
+                    .unwrap();
+            assert!(Resolver::direct(gate.transport.clone(), &denied).is_err());
+            routes.pause();
+            routes.drain().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn vpn_dns_uses_profile_provider_on_backup_and_accepts_negative_reply() {
+        within(async {
+            let f = Fixture::new().await;
+            let gate = gateway(f.ca.transport());
+            let mut routes = VpnRoutes::default();
+            let rules = serde_json::from_value(serde_json::json!({
+                "enabled":true, "profiles":[
+                    {"name":"some", "domains":["test"], "upstreams":["test","down"],
+                     "dns":{"mode":"split","provider":{"protocol":"dot","addresses":["8.8.8.8"],"tls_name":"resolver.test"},
+                            "domains":["a.test"],"block_dot":true}}
+                ]
+            })).unwrap();
+            let mut down=(*f.entry).clone();
+            down.name="down".into();
+            down.uri="https://unavailable:fixture@127.0.0.1:1".into();
+            routes.resume(f.entry.clone(), Arc::new(crate::runtime::ProfileRoutes{
+                rules,entries:vec![down,(*f.entry).clone()]
+            }));
+            let query=[&QUERY[..14],b"\x04test",&QUERY[14..]].concat();
+            let (mut client,_grant)=dns_request_for(&routes,gate.clone(),&query).await;
+            let mut upstream=f.proxy().await;
+            assert!(head(&mut upstream).await.starts_with("CONNECT 8.8.8.8:853 HTTP/1.1\r\n"));
+            upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            upstream.flush().await.unwrap();
+            let mut tls=f.ca.server("resolver.test").accept(upstream).await.unwrap();
+            assert_eq!(tls.read_u16().await.unwrap() as usize,query.len());
+            let mut answer=vec![0;query.len()];
+            tls.read_exact(&mut answer).await.unwrap();
+            assert_eq!(answer,query);
+            answer[2]=0x81;
+            answer[3]=0x83;
+            tls.write_u16(answer.len() as u16).await.unwrap();
+            tls.write_all(&answer).await.unwrap();
+            tls.flush().await.unwrap();
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(),Ack::Dns{wire:answer});
+            f.no_extra_connections().await;
+            routes.pause();
+            routes.drain().await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn vpn_dns_follows_profiles_and_isolates_idle_connections() {
+        within(async {
+            let first = Fixture::new().await;
+            let mut second = Fixture::new().await;
+            Arc::make_mut(&mut second.entry).name = "other".into();
+            let gate = gateway(
+                Transport::from_pem(format!("{}{}", first.ca.pem, second.ca.pem).as_bytes())
+                    .unwrap(),
+            );
+            let mut routes = profile_dns_routes(&first, &second);
+            let mut other = QUERY.to_vec();
+            other[13] = b'b';
+            let mut sockets = Vec::new();
+            for (query, expected, forbidden) in [
+                (QUERY, &first, &second),
+                (&other, &second, &first),
+                (QUERY, &first, &second),
+            ] {
+                let (mut client, _grant) = dns_request_for(&routes, gate.clone(), query).await;
+                let mut server = tokio::select! {
+                    _=forbidden.upstream.accept()=>panic!("query crossed the profile boundary"),
+                    s=dns_server(expected)=>s,
+                };
+                dns_reply_for(&mut server, &mut client, query).await;
+                tokio::task::yield_now().await;
+                // Keep the idle socket alive while the next profile is selected.
+                sockets.push(server);
+            }
+            routes.pause();
+            routes.drain().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn vpn_dns_respects_member_priority_and_connect_refusals() {
+        within(async {
+            let first = Fixture::new().await;
+            let mut backup = Fixture::new().await;
+            Arc::make_mut(&mut backup.entry).name = "backup".into();
+            let gate = gateway(
+                Transport::from_pem(format!("{}{}", first.ca.pem, backup.ca.pem).as_bytes())
+                    .unwrap(),
+            );
+            let mut routes = VpnRoutes::default();
+            let rules = serde_json::from_value(serde_json::json!({
+                "enabled":true, "profiles":[
+                    {"name":"same", "domains":["*"], "upstreams":["backup","test"]}
+                ]
+            }))
+            .unwrap();
+            gate.transport
+                .channels
+                .sync(&[(*first.entry).clone(), (*backup.entry).clone()]);
+            routes.resume(
+                backup.entry.clone(),
+                Arc::new(crate::runtime::ProfileRoutes {
+                    rules,
+                    entries: vec![(*first.entry).clone(), (*backup.entry).clone()],
+                }),
+            );
+            for status in [403, 503] {
+                let (mut client, _grant) = dns_request(&routes, gate.clone()).await;
+                let mut upstream = first.proxy().await;
+                assert!(head(&mut upstream).await.starts_with("CONNECT "));
+                upstream
+                    .write_all(
+                        format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                upstream.flush().await.unwrap();
+                if status == 403 {
+                    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                    backup.no_extra_connections().await;
+                    continue;
+                }
+                let mut server = dns_server(&backup).await;
+                dns_reply(&mut server, &mut client).await;
+                let (mut next, _grant) = dns_request(&routes, gate.clone()).await;
+                dns_reply(&mut server, &mut next).await;
+                first.no_extra_connections().await;
+                gate.transport.channels.get(&first.entry).observed(true);
+                let (mut recovered, _grant) = dns_request(&routes, gate.clone()).await;
+                let mut server = dns_server(&first).await;
+                dns_reply(&mut server, &mut recovered).await;
+            }
+            routes.pause();
+            routes.drain().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn vpn_dns_cannot_fall_back_to_another_profile() {
+        within(async {
+            let first = Fixture::new().await;
+            let mut second = Fixture::new().await;
+            Arc::make_mut(&mut second.entry).name = "other".into();
+            let gate = gateway(first.ca.transport());
+            let mut routes = profile_dns_routes(&first, &second);
+            let (mut client, _grant) = dns_request(&routes, gate.clone()).await;
+            let mut upstream = first.proxy().await;
+            assert!(head(&mut upstream).await.starts_with("CONNECT "));
+            upstream
+                .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            upstream.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            second.no_extra_connections().await;
+            let errors = gate.transport.routing_errors();
+            assert_eq!(errors[0]["profile"], "special");
+            routes.pause();
+            routes.drain().await;
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1020,7 +1386,7 @@ pub(crate) mod tests {
             if reason.starts_with("idle") {
                 within(dns_reply(&mut server, &mut client)).await;
             } else {
-                within(dns_query(&mut server)).await;
+                within(dns_query(&mut server, QUERY)).await;
             }
             match reason {
                 "disconnect" => drop(client),
@@ -1044,6 +1410,40 @@ pub(crate) mod tests {
         routes.pause();
         routes.drain().await;
         f.no_extra_connections().await;
+    }
+
+    #[tokio::test]
+    async fn profile_blocks_external_dot_for_its_domain_and_hidden_names() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            let rules = serde_json::from_value(serde_json::json!({
+                "enabled":true, "profiles":[
+                    {"name":"protected", "domains":["example.org"], "upstreams":["test"],
+                     "dns":{"mode":"default","provider":null,"domains":[],"block_dot":true}},
+                    {"name":"rest", "domains":["*"], "upstreams":[]}
+                ]
+            }))
+            .unwrap();
+            routes.resume(
+                f.entry.clone(),
+                Arc::new(crate::runtime::ProfileRoutes {
+                    rules,
+                    entries: vec![(*f.entry).clone()],
+                }),
+            );
+            for hello in [
+                &b"GET / HTTP/1.1\r\nHost: dns.example.org\r\n\r\n"[..],
+                b"\x01XX",
+            ] {
+                let mut client = authorized(&routes, f.ca.transport(), "8.8.8.8:853");
+                assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+                client.write_all(hello).await.unwrap();
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            }
+            f.no_extra_connections().await;
+        })
+        .await;
     }
 
     #[tokio::test]

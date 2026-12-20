@@ -1,4 +1,4 @@
-//! Private per-upstream DNS settings shared by catalog and backup validation.
+//! Private upstream and profile DNS settings shared by catalog and backup validation.
 use crate::Policy;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::Ipv4Addr};

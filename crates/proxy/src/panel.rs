@@ -311,12 +311,15 @@ impl Panel {
             return Err(400);
         }
         let length = one(headers, "Content-Length").ok_or(400u16)?;
-        // A complete routing edit includes all profiles, domains and upstream names.
+        // A full edit carries both domain lists per profile, providers and member names.
         let size = if path == "/api/routing"
-            && length.len() <= 6
+            && length.len() <= 7
             && length.bytes().all(|b| b.is_ascii_digit())
         {
-            length.parse().ok().filter(|n| (1..=512 * 1024).contains(n))
+            length
+                .parse()
+                .ok()
+                .filter(|n| (1..=1024 * 1024).contains(n))
         } else {
             body_size(length)
         }

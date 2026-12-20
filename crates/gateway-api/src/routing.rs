@@ -8,6 +8,8 @@ pub struct Profile {
     pub name: String,
     pub domains: Vec<String>,
     pub upstreams: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::DnsRules>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -60,7 +62,8 @@ impl Routing {
         let mut names = HashSet::new();
         let mut domains = HashSet::new();
         for p in &self.profiles {
-            if p.name.is_empty()
+            if p.dns.as_ref().is_some_and(|dns| !dns.valid())
+                || p.name.is_empty()
                 || p.name.len() > 64
                 || p.name.trim() != p.name
                 || p.name.chars().any(char::is_control)

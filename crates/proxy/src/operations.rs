@@ -62,7 +62,10 @@ pub struct Deployment {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DnsEdit {
     pub generation: String,
-    pub upstream: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub rules: gateway_api::DnsRules,
 }
 
@@ -145,15 +148,30 @@ impl View {
             },
             dns: if network.vpn_installed() && !recovery_pending {
                 let generation = store.current()?;
-                state
-                    .upstreams
-                    .iter()
-                    .map(|e| DnsEdit {
-                        generation: generation.clone(),
-                        upstream: e.name.clone(),
-                        rules: e.dns.clone(),
-                    })
-                    .collect()
+                if state.routing.enabled {
+                    state
+                        .routing
+                        .profiles
+                        .iter()
+                        .map(|p| DnsEdit {
+                            generation: generation.clone(),
+                            upstream: None,
+                            profile: Some(p.name.clone()),
+                            rules: p.dns.clone().unwrap_or_default(),
+                        })
+                        .collect()
+                } else {
+                    state
+                        .upstreams
+                        .iter()
+                        .map(|e| DnsEdit {
+                            generation: generation.clone(),
+                            upstream: Some(e.name.clone()),
+                            profile: None,
+                            rules: e.dns.clone(),
+                        })
+                        .collect()
+                }
             } else {
                 Vec::new()
             },
@@ -383,7 +401,7 @@ impl Owner {
 
     pub(crate) async fn configure_routing(
         &self,
-        edit: RoutingEdit,
+        mut edit: RoutingEdit,
         expiry: tokio::time::Instant,
     ) -> Result<(), Error> {
         self.locked(move |store, routes| {
@@ -391,6 +409,28 @@ impl Owner {
             let mut state = store.read(&edit.generation)?;
             if tokio::time::Instant::now() >= expiry {
                 return Err(Error::InvalidGeneration);
+            }
+            for profile in &mut edit.routing.profiles {
+                if profile.dns.is_none() {
+                    profile.dns = state
+                        .routing
+                        .profiles
+                        .iter()
+                        .find(|p| p.name == profile.name)
+                        .and_then(|p| p.dns.clone())
+                        .or_else(|| {
+                            if edit.routing.enabled {
+                                state.selected_dns()
+                            } else {
+                                None
+                            }
+                        });
+                }
+                if let (Some(dns), Some(policy)) = (&profile.dns, &routes.network.vpn) {
+                    if !dns.is_default() && !crate::doh::allowed(dns, policy) {
+                        return Err(Error::InvalidSettings);
+                    }
+                }
             }
             if state.routing != edit.routing {
                 let effect = (state.enabled && (state.routing.enabled || edit.routing.enabled))
@@ -419,12 +459,30 @@ impl Owner {
             if !edit.rules.is_default() && !crate::doh::allowed(&edit.rules, policy) {
                 return Err(Error::InvalidSettings);
             }
-            let item = index(&state, &edit.upstream).map_err(|_| Error::InvalidGeneration)?;
-            if state.upstreams[item].dns != edit.rules {
-                state.upstreams[item].dns = edit.rules;
+            let (rules, active) = match (state.routing.enabled, edit.profile, edit.upstream) {
+                (true, Some(name), None) => {
+                    let profile = state
+                        .routing
+                        .profiles
+                        .iter_mut()
+                        .find(|p| p.name == name)
+                        .ok_or(Error::InvalidGeneration)?;
+                    (profile.dns.get_or_insert_default(), true)
+                }
+                (false, None, Some(name)) => {
+                    let item = index(&state, &name).map_err(|_| Error::InvalidGeneration)?;
+                    (
+                        &mut state.upstreams[item].dns,
+                        state.selected.as_ref() == Some(&name),
+                    )
+                }
+                _ => return Err(Error::InvalidGeneration),
+            };
+            if *rules != edit.rules {
+                *rules = edit.rules;
                 // Retire DNS channels and any established external DoT flows.
                 // locked() restores admission from the actual commit point even on error.
-                if Some(&edit.upstream) == state.selected.as_ref() {
+                if active {
                     routes.refresh_vpn(None);
                 }
                 activation::publish(store, routes, &edit.generation, &state, None)?;
@@ -857,6 +915,7 @@ mod tests {
             let f = Fixture::with_vpn().await;
             let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
             edit.routing.profiles.push(gateway_api::Profile {
+                dns: None,
                 name: "draft".into(),
                 domains: vec!["example.org".into()],
                 upstreams: vec!["selected".into()],
@@ -960,11 +1019,13 @@ mod tests {
                 enabled: true,
                 profiles: vec![
                     gateway_api::Profile {
+                        dns: None,
                         name: "office".into(),
                         upstreams: vec!["backup".into(), "selected".into()],
                         domains: vec!["example.org".into()],
                     },
                     gateway_api::Profile {
+                        dns: None,
                         name: "empty".into(),
                         upstreams: vec![],
                         domains: vec!["empty.test".into()],
@@ -1167,6 +1228,46 @@ mod tests {
             assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
             let (_legacy, _peer) = f.vpn_tunnel(&f.upstream).await;
             f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn profile_dns_edits_retire_vpn_and_resume_the_committed_route() {
+        within(async {
+            let f = Fixture::with_vpn().await;
+            let mut routing = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            routing.routing = serde_json::from_value(serde_json::json!({
+                "enabled":true,"profiles":[{"name":"work","upstreams":["selected"],"domains":["*"]}]
+            }))
+            .unwrap();
+            let expiry = tokio::time::Instant::now() + Duration::from_secs(5);
+            f.owner.configure_routing(routing, expiry).await.unwrap();
+            let mut vpn = f.vpn_request();
+            assert_eq!(
+                gateway_api::read_frame::<gateway_api::Ack>(&mut vpn)
+                    .await
+                    .unwrap(),
+                gateway_api::Ack::Tcp
+            );
+            let mut edit = f.owner.run(Action::Status).await.unwrap().dns.remove(0);
+            edit.rules.block_dot = true;
+            f.owner.configure_dns(edit, expiry).await.unwrap();
+            assert_eq!(vpn.read(&mut [0]).await.unwrap(), 0);
+            let mut vpn = f.vpn_request();
+            assert_eq!(
+                gateway_api::read_frame::<gateway_api::Ack>(&mut vpn)
+                    .await
+                    .unwrap(),
+                gateway_api::Ack::Tcp
+            );
+            vpn.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+                .await
+                .unwrap();
+            let _peer = f.upstream_connect(&f.upstream, "8.8.8.8:443").await;
+            let guard = f.owner.0.routes.lock().unwrap();
+            let active = guard.as_ref().unwrap().active_profiles().unwrap();
+            assert!(active.rules.profiles[0].dns.as_ref().unwrap().block_dot);
         })
         .await;
     }

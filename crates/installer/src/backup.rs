@@ -541,6 +541,17 @@ mod routing_tests {
         let after = decode_state(&data).unwrap();
         assert!(before.view == after.view);
         assert!(before.credentials != after.credentials);
+        data["routing"]["profiles"][0]["dns"] =
+            serde_json::json!({"mode":"default","provider":null,"domains":[],"block_dot":true});
+        let policy = decode_state(&data).unwrap();
+        assert!(policy.view == after.view);
+        assert!(policy.credentials != after.credentials);
+        data["routing"]["profiles"][0]["dns"]["domains"] = serde_json::json!(["invalid"]);
+        assert!(decode_state(&data).is_err());
+        data["routing"]["profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("dns");
         data["routing"]["profiles"][0]["upstreams"] = serde_json::json!(["missing"]);
         assert!(decode_state(&data).is_err());
     }
