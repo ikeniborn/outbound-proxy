@@ -372,6 +372,11 @@ impl Routes {
         self.live.is_some() && !self.accepting.is_empty()
     }
 
+    pub(crate) fn active_profiles(&self) -> Option<Arc<ProfileRoutes>> {
+        let live = self.live.as_ref()?;
+        (self.running() && live.routing.rules.enabled).then(|| live.routing.clone())
+    }
+
     fn bind(&self, state: &State) -> Result<Option<Route>, Error> {
         if !state.enabled {
             return Ok(None);

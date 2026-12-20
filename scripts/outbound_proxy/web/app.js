@@ -57,7 +57,7 @@ function trafficChart(points, direction) {
   chart.setAttribute("role", "img");
   const peak = Math.max(...points.map(point => point[direction]));
   const title = svg("title");
-  title.textContent = direction.toUpperCase() + " · Last 5 min · Peak " + bytes(peak) + "/s";
+  title.textContent = direction.toUpperCase() + t(" · Last 5 min · Peak ") + bytes(peak) + "/s";
   chart.setAttribute("aria-label", title.textContent);
 
   // Each step spans its measured interval. Leave unsampled time blank.
@@ -83,7 +83,7 @@ function trafficRow(direction, total, points) {
   rate.className = "wg-rate";
   rate.textContent = points.length ? bytes(points.at(-1)[direction]) + "/s" : "—";
   const volume = document.createElement("small");
-  volume.textContent = bytes(total) + " total";
+  volume.textContent = bytes(total) + t(" total");
   if (Number.isSafeInteger(total)) volume.title = total + " B";
   row.append(label, rate, volume);
   if (points.length) row.append(trafficChart(points, direction));
@@ -116,24 +116,26 @@ async function request(path, data) {
     options.body = JSON.stringify(data);
   }
   const response = await fetch(path, options);
-  if (csrf !== session) throw new Error("Session changed.");
+  if (csrf !== session) throw new Error(t("Session changed."));
   if (response.status === 403) {
     const wasSignedIn = Boolean(csrf);
     csrf = "";
     clearUpstreamRates();
     window.wireguard?.reset();
+    domainAnalytics.close();
     el("routing-dialog").close();
+    el("editor").close();
     el("panel").hidden = true;
     el("login").hidden = localSession;
-    if (localSession) throw new Error("Local session expired. Reload this page to reopen the panel.");
+    if (localSession) throw new Error(t("Local session expired. Reload this page to reopen the panel."));
     el("secret").focus();
     throw new Error(wasSignedIn
-      ? "Session expired. Reload this page to sign in with your paired browser."
-      : "Pairing or sign-in failed. Obtain a fresh code from the operator terminal.");
+      ? t("Session expired. Reload this page to sign in with your paired browser.")
+      : t("Pairing or sign-in failed. Obtain a fresh code from the operator terminal."));
   }
   const result = await response.json();
   if (!response.ok) {
-    const error = new Error(result.error || "Request failed.");
+    const error = new Error(t(result.error) || t("Request failed."));
     error.status = response.status;
     throw error;
   }
@@ -142,15 +144,15 @@ async function request(path, data) {
 
 function showHealth(cell, health) {
   if (!health) {
-    cell.textContent = "Pending";
+    cell.textContent = t("Pending");
     return;
   }
   const status = document.createElement("strong");
   const available = typeof health.connect === "number";
-  status.textContent = available ? "Available" : "Unavailable";
+  status.textContent = available ? t("Available") : t("Unavailable");
   status.className = available ? "available" : "unavailable";
   const timings = document.createElement("small");
-  const format = value => typeof value === "number" ? value + " ms" : value || "—";
+  const format = value => typeof value === "number" ? value + t(" ms") : t(value) || "—";
   timings.textContent = "CONNECT " + format(health.connect) + " · ICMP " + format(health.icmp)
     + " · TCP " + format(health.tcp);
   cell.replaceChildren(status, timings);
@@ -158,7 +160,7 @@ function showHealth(cell, health) {
 
 function checking(active, all = false) {
   el("check-all").disabled = active || !healthRows.length;
-  el("check-all").textContent = active && all ? "Checking…" : "Check";
+  el("check-all").textContent = active && all ? t("Checking…") : t("Check");
 }
 
 async function refreshHealth() {
@@ -172,6 +174,7 @@ async function refreshHealth() {
   try {
     const state = await request("/api/health");
     if (rows !== healthRows) return;
+    routingPanel.updateChoices(state.choices);
     checking(state.rows.some(item => item.checking), state.rows.every(item => item.checking));
     const results = new Map(state.rows.map(item => [item.name, item]));
     clearTimeout(upstreamExpiry);
@@ -189,12 +192,13 @@ async function refreshHealth() {
         traffic.textContent = "—";
       }
       button.disabled = Boolean(matches && current.checking);
-      if (button.disabled) cell.textContent = "Checking…";
+      if (button.disabled) cell.textContent = t("Checking…");
       else showHealth(cell, matches ? current.health : null);
     }
   } catch (error) {
     if (rows !== healthRows) return;
     clearUpstreamRates();
+    routingPanel.updateChoices(null);
     if (!csrf) {
       // Sessions expire before the next hourly measurement. Repeat the normal sign-in.
       await reopen();
@@ -203,7 +207,7 @@ async function refreshHealth() {
     checking(false);
     for (const {cell, button} of rows) {
       button.disabled = false;
-      cell.textContent = "No data";
+      cell.textContent = t("No data");
     }
   }
   if (rows === healthRows) healthTimer = setTimeout(refreshHealth, el("check-all").disabled ? 1000 : healthInterval);
@@ -247,14 +251,14 @@ function rowFor(entry, index, entries) {
     const position = index + 1 + delta;
     const move = addButton(label, () => mutate({action: "priority", name: entry.name, position}));
     move.disabled = position < 1 || position > entries.length;
-    move.setAttribute("aria-label", "Move " + entry.name + (delta < 0 ? " up" : " down"));
+    move.setAttribute("aria-label", t(delta < 0 ? "Move {0} up" : "Move {0} down", entry.name));
     priority.append(move);
   }
-  const button = addButton("Check", () => checkHealth({action: "check", name: entry.name}));
-  const select = addButton("Select", () => mutate({action: "use", name: entry.name}));
-  addButton("Edit", () => openEditor(entry.name));
-  const remove = addButton("Remove", () => {
-    if (window.confirm("Remove upstream " + entry.name + "?")) {
+  const button = addButton(t("Check"), () => checkHealth({action: "check", name: entry.name}));
+  const select = addButton(t("Select"), () => mutate({action: "use", name: entry.name}));
+  addButton(t("Edit"), () => openEditor(entry.name));
+  const remove = addButton(t("Remove"), () => {
+    if (window.confirm(t("Remove upstream {0}?", entry.name))) {
       mutate({action: "remove", name: entry.name});
     }
   });
@@ -267,7 +271,7 @@ function rowFor(entry, index, entries) {
 }
 
 function showSelection(selected) {
-  el("selected").textContent = selected || "None";
+  el("selected").textContent = selected || t("None");
   for (const {entry, select, remove} of healthRows) {
     select.hidden = select.disabled = remove.hidden = remove.disabled = entry.name === selected;
   }
@@ -279,9 +283,9 @@ function drawBridge(bridge) {
   if (!bridge) return;
   el("bridge-name").textContent = bridge.name;
   const messages = {
-    missing: "Network has not been created.",
-    unavailable: "Docker network information is unavailable.",
-    conflict: "The existing network configuration conflicts with the dedicated bridge."
+    missing: t("Network has not been created."),
+    unavailable: t("Docker network information is unavailable."),
+    conflict: t("The existing network configuration conflicts with the dedicated bridge.")
   };
   el("bridge-status").textContent = messages[bridge.status] || "";
   el("bridge-details").hidden = bridge.status !== "present";
@@ -290,22 +294,22 @@ function drawBridge(bridge) {
     el("bridge-" + field).textContent = bridge[field];
   }
   const count = bridge.members.length;
-  el("member-count").textContent = "Attached containers (" + count + ")";
+  el("member-count").textContent = t("Attached containers") + " (" + count + ")";
   el("member-table").hidden = count === 0;
   for (const member of bridge.members) {
     const row = el("members").insertRow();
     row.insertCell().textContent = member.name;
-    row.insertCell().textContent = member.ip || "Unassigned";
+    row.insertCell().textContent = member.ip || t("Unassigned");
   }
 }
 
 function draw(state, updatedUpstream) {
   el("login").hidden = true;
   el("panel").hidden = false;
-  el("running").textContent = state.running === null ? "Unknown" : state.running ? "Running" : "Stopped";
+  el("running").textContent = state.running === null ? t("Unknown") : state.running ? t("Running") : t("Stopped");
   el("service-dot").classList.toggle("online", state.running);
-  el("enabled").textContent = state.enabled ? "Enabled" : "Disabled";
-  el("boot").textContent = state.boot_enabled === null ? "Unknown" : state.boot_enabled ? "Enabled" : "Disabled";
+  el("enabled").textContent = state.enabled ? t("Enabled") : t("Disabled");
+  el("boot").textContent = state.boot_enabled === null ? t("Unknown") : state.boot_enabled ? t("Enabled") : t("Disabled");
   el("pending").hidden = !state.recovery_pending;
   el("enable").disabled = !state.selected || (state.running && state.enabled && state.boot_enabled);
   el("disable").disabled = state.running === false && !state.enabled && state.boot_enabled === false;
@@ -318,7 +322,7 @@ function draw(state, updatedUpstream) {
   el("docker").disabled = !state.docker_supported;
   el("docker-unavailable").hidden = state.docker_supported;
   if (state.deployment) {
-    el("docker-unavailable").textContent = "Enable Docker clients in the deployment to use this listener.";
+    el("docker-unavailable").textContent = t("Enable Docker clients in the deployment to use this listener.");
   }
   drawBridge(state.bridge);
   el("empty").hidden = state.upstreams.length !== 0;
@@ -334,30 +338,34 @@ function draw(state, updatedUpstream) {
   healthRows = [];
   el("upstreams").replaceChildren(...state.upstreams.map(rowFor));
   showSelection(state.selected);
+  routingPanel.updateChoices(null);
   checking(false);
   refreshHealth();
   window.wireguard?.refresh(state, replaced);
+  return routingPanel.refresh();
 }
 
 async function refresh() {
-  draw(await request("/api/state"));
+  await draw(await request("/api/state"));
 }
 
 async function perform(work) {
   if (busy) return;
   busy = true;
+  el("language").disabled = true;
   el("panel").disabled = true;
   el("panel").setAttribute("aria-busy", "true");
-  notice("Working…");
+  notice(t("Working…"));
   try {
     await work();
     notice("");
   } catch (error) {
-    notice(error.message, true);
+    notice(t(error.message), true);
   } finally {
     el("panel").disabled = false;
     el("panel").setAttribute("aria-busy", "false");
     busy = false;
+    el("language").disabled = false;
   }
 }
 
@@ -366,13 +374,13 @@ async function mutate(action) {
     try {
       const state = await request("/api/action", action);
       // The public endpoint cannot reveal a change to the saved credentials.
-      draw(state, action.action === "update" && action.uri ? (action.new_name || action.name) : undefined);
+      await draw(state, action.action === "update" && action.uri ? (action.new_name || action.name) : undefined);
     } catch (failure) {
       if (csrf) {
         try {
           await refresh();
         } catch (refreshFailure) {
-          throw new Error(failure.message + " Could not refresh status. " + refreshFailure.message);
+          throw new Error(failure.message + " " + t("Could not refresh status.") + " " + refreshFailure.message);
         }
       }
       throw failure;
@@ -380,20 +388,70 @@ async function mutate(action) {
   });
 }
 
+const uri = el("uri");
+const reveal = el("uri-show");
+let preview = 0;
+let previewTimer;
+
+function hideUri() {
+  preview++;
+  clearTimeout(previewTimer);
+  if (uri.readOnly) uri.value = "";
+  uri.readOnly = false;
+  uri.type = "password";
+  reveal.disabled = false;
+  reveal.textContent = t("Show");
+  el("uri-help").textContent = editing === null
+    ? t("Use authenticated https:// or vless:// with TCP and TLS or REALITY.")
+    : t("A URI is saved. Paste a replacement only to change it.");
+}
+
+reveal.onclick = async () => {
+  if (uri.type === "text") return hideUri();
+  if (!uri.value && editing !== null) {
+    const token = ++preview;
+    reveal.disabled = uri.readOnly = true;
+    try {
+      if (!editing.generation) throw new Error(t("Refresh status before showing the saved URI."));
+      const saved = await request("/api/upstream/uri", editing);
+      if (token !== preview || !el("editor").open || document.hidden) return;
+      uri.value = saved;
+      el("uri-help").textContent = t("Saved URI · Read only. Hide it to paste a replacement.");
+    } catch (failure) {
+      if (token === preview) {
+        hideUri();
+        el("uri-help").textContent = t(failure.message);
+      }
+      return;
+    }
+  }
+  uri.type = "text";
+  reveal.disabled = false;
+  reveal.textContent = t("Hide");
+  previewTimer = setTimeout(hideUri, 30000);
+};
+document.addEventListener("visibilitychange", () => { if (document.hidden) hideUri(); });
+window.addEventListener("pagehide", () => {
+  hideUri();
+  uri.value = "";
+  el("editor").close();
+});
+
 function openEditor(name, routing) {
-  editing = name;
   const update = name !== null;
-  el("editor-title").textContent = update ? "Edit upstream" : "Add upstream";
+  editing = update ? {name, generation: routingPanel.generation()} : null;
+  el("editor-title").textContent = update ? t("Edit upstream") : t("Add upstream");
   el("name").value = name || "";
-  el("uri").value = "";
-  el("uri").required = !update;
-  el("uri-help").textContent = update ? "Leave blank to keep the saved URI." : "Use authenticated https:// or vless:// with TCP and TLS or REALITY.";
+  hideUri();
+  uri.value = "";
+  uri.placeholder = update ? "••••••••••••" : "";
+  uri.required = !update;
   const profile = el("editor-profile");
   profile.required = !update && routing.enabled;
   el("editor-routing").hidden = !profile.required;
-  profile.replaceChildren(new Option("Choose a profile", ""));
+  profile.replaceChildren(new Option(t("Choose a profile"), ""));
   if (profile.required) {
-    if (!routing.profiles.length) throw new Error("Create a routing profile before adding an upstream.");
+    if (!routing.profiles.length) throw new Error(t("Create a routing profile before adding an upstream."));
     for (const p of routing.profiles) profile.add(new Option(p.name, p.name));
   }
   el("editor").showModal();
@@ -473,6 +531,15 @@ el("login-form").addEventListener("submit", event => {
   });
 });
 
+el("language").addEventListener("change", () => {
+  if (!csrf) return;
+  const port = el("port").value;
+  perform(async () => {
+    await refresh();
+    el("port").value = port;
+  });
+});
+
 el("refresh").addEventListener("click", () => perform(refresh));
 for (const action of ["enable", "disable"]) {
   el(action).addEventListener("click", () => mutate({action}));
@@ -490,17 +557,19 @@ el("add").addEventListener("click", () => perform(async () => {
 }));
 el("cancel").addEventListener("click", () => el("editor").close());
 el("editor").addEventListener("close", () => {
-  el("uri").value = "";
+  hideUri();
+  uri.value = "";
   el("name").value = "";
   el("editor-profile").replaceChildren();
 });
 el("editor-form").addEventListener("submit", event => {
   event.preventDefault();
-  const action = {action: editing === null ? "add" : "update", name: editing ?? el("name").value};
-  if (editing !== null && editing !== el("name").value) action.new_name = el("name").value;
+  const action = {action: editing === null ? "add" : "update", name: editing?.name ?? el("name").value};
+  if (editing !== null && editing.name !== el("name").value) action.new_name = el("name").value;
   if (editing === null && el("editor-profile").required) action.profile = el("editor-profile").value;
-  if (el("uri").value) action.uri = el("uri").value;
-  el("uri").value = "";
+  if (!uri.readOnly && uri.value) action.uri = uri.value;
+  hideUri();
+  uri.value = "";
   el("editor").close();
   mutate(action);
 });
@@ -516,96 +585,50 @@ async function reopen() {
     const keys = await storedKey();
     if (keys) await signIn(keys);
   } catch (error) {
-    notice(error.message, true);
+    notice(t(error.message), true);
   } finally {
     el("login-form").inert = false;
   }
 }
 window.addEventListener("DOMContentLoaded", reopen);
 
-(() => {
+const routingPanel = (() => {
   const dialog = el("routing-dialog");
   const list = el("routing-list");
   const fields = el("routing-assignments");
   const error = el("routing-error");
-  const save = el("routing-save");
+  const notice = el("routing-notice");
   const enabled = el("routing-enabled");
+  const name = el("routing-name");
+  const domains = el("routing-domains");
   const log = el("routing-errors");
-  let generation;
-  let profiles = [];
-  let assignments = [];
+  let snapshot;
 
-  function options(rows = assignments) {
-    for (const {select} of rows) {
-      const selected = select.value;
-      select.replaceChildren(new Option("Unassigned", ""));
-      for (const row of profiles) select.add(new Option(row.name.value.trim() || "New profile", row.id));
-      select.value = selected;
-      select.required = enabled.checked;
-    }
-    el("routing-add").disabled = profiles.length >= 32;
-  }
+  // Older panel versions stored suffixes without the wildcard.
+  const display = rule => rule === "*" || rule.startsWith("*.") ? rule : "*." + rule;
+  const owner = (routing, upstream) => routing.profiles.find(p => p.upstreams.includes(upstream));
 
-  enabled.onchange = () => options();
-
-  function assign(upstream, selected) {
-    const field = document.createElement("label");
-    const select = document.createElement("select");
-    field.append(upstream, select);
-    fields.append(field);
-    assignments.push({select, upstream});
-    options([{select}]);
-    select.value = profiles.find(row => row.name.value === selected)?.id || "";
-  }
-
-  function add(profile) {
-    const item = el("routing-profile").content.firstElementChild.cloneNode(true);
-    const name = item.querySelector("input");
-    const domains = item.querySelector("textarea");
-    const row = {name, domains, id: String(Number(profiles.at(-1)?.id || 0) + 1)};
-    profiles.push(row);
-    name.value = profile.name;
-    domains.value = profile.domains.join("\n");
-    name.oninput = () => options();
-    item.querySelector("button").onclick = () => {
-      if (assignments.some(a => a.select.value === row.id)) {
-        error.textContent = "Unassign this profile before removing it.";
-        error.hidden = false;
-        return;
-      }
-      error.hidden = true;
-      profiles = profiles.filter(p => p !== row);
-      item.remove();
-      options();
-    };
-    list.append(item);
-    options();
-    return name;
+  function message(target, text) {
+    target.textContent = text;
+    target.hidden = !text;
   }
 
   function showLog(errors) {
     log.replaceChildren();
-    el("routing-log").open = false;
-    if (!errors.length) log.textContent = "No recent errors.";
+    if (!errors.length) log.textContent = t("No recent errors.");
     for (const {time, source, host, profile, reason} of errors) {
       const item = document.createElement("li");
-      const date = new Date(time * 1000).toLocaleString();
-      item.textContent = [date, source, host || "Unknown", profile || "DIRECT", reason].join(" · ");
-      if (!profile && /[a-z]/i.test(host.split(".").at(-1))) {
+      const date = new Date(time * 1000).toLocaleString(document.documentElement.lang);
+      item.textContent = [date, source, host || t("Unknown"), profile || "DIRECT", t(reason)].join(" · ");
+      if (!profile && /[a-z]/i.test(host.split(".").at(-1)) && snapshot.routing.profiles.length) {
         const select = document.createElement("select");
-        select.setAttribute("aria-label", "Add " + host + " to a profile");
-        select.onfocus = () => {
-          select.replaceChildren(new Option("Add to profile…", ""));
-          for (const row of profiles) select.add(new Option(row.name.value || "New profile", row.id));
-        };
-        select.onfocus();
+        select.setAttribute("aria-label", t("Add {0} to a profile", host));
+        select.add(new Option(t("Add to profile…"), ""));
+        for (const p of snapshot.routing.profiles) select.add(new Option(p.name));
         select.onchange = () => {
-          const row = profiles.find(p => p.id === select.value);
-          if (row) {
-            row.domains.value = [row.domains.value.trim(), host].filter(Boolean).join("\n");
-            row.domains.focus();
-          }
-          select.value = "";
+          const index = select.selectedIndex - 1;
+          select.selectedIndex = 0;
+          if (index >= 0) edit(index, host);
         };
         item.append(select);
       }
@@ -613,55 +636,137 @@ window.addEventListener("DOMContentLoaded", reopen);
     }
   }
 
-  el("routing-add").onclick = () => add({name: "", domains: []}).focus();
-  el("routing-edit").onclick = () => perform(async () => {
-    const edit = await request("/api/routing");
-    generation = edit.generation;
-    const routing = edit.routing;
-    enabled.checked = routing.enabled;
-    error.hidden = true;
-    for (const profile of routing.profiles) add(profile);
-    for (const name of edit.upstreams) {
-      assign(name, routing.profiles.find(p => p.upstreams.includes(name))?.name);
-    }
-    showLog(edit.errors);
-    dialog.showModal();
-  });
-  el("routing-cancel").onclick = () => dialog.close();
-  dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
-  dialog.onclose = () => {
-    list.replaceChildren();
-    fields.replaceChildren();
-    log.replaceChildren();
-    profiles = [];
-    assignments = [];
-  };
-  el("routing-form").onsubmit = async event => {
-    event.preventDefault();
-    if (save.disabled) return;
-    const routing = {
-      enabled: enabled.checked,
-      profiles: profiles.map(p => ({
-        name: p.name.value.trim(),
-        upstreams: assignments.filter(a => a.select.value === p.id).map(a => a.upstream),
-        domains: p.domains.value.split("\n").map(s => s.trim()).filter(Boolean)
-      }))
+  function row(profile, index) {
+    const item = el("routing-profile").content.firstElementChild.cloneNode(true);
+    item.querySelector("h3").textContent = profile.name;
+    item.querySelector(".domains").textContent = profile.domains.map(display).join(", ") || t("No domains");
+    const members = snapshot.upstreams.filter(u => profile.upstreams.includes(u));
+    item.querySelector(".priority").textContent = members.join(" → ") || t("No upstream");
+    item.querySelector(".backup").textContent = members.length > 1 ? t("Catalog priority")
+      : members.length ? t("No backup") : t("Matching requests fail");
+    const editButton = item.querySelector(".profile-edit");
+    editButton.setAttribute("aria-label", t("Edit profile") + " " + profile.name);
+    editButton.onclick = () => edit(index);
+    const remove = item.querySelector(".profile-remove");
+    remove.setAttribute("aria-label", t("Remove profile") + " " + profile.name);
+    remove.onclick = () => {
+      const {enabled, profiles} = snapshot.routing;
+      if (enabled && members.length) {
+        message(notice, t("Move these upstreams to another profile first, or turn off domain rules."));
+        return;
+      }
+      const effect = enabled ? " " + t("Its domains may go DIRECT. Active sessions will close.") : "";
+      if (window.confirm(t("Remove profile {0}?", profile.name) + effect)) {
+        commit(snapshot.generation, {enabled, profiles: profiles.filter(p => p !== profile)});
+      }
     };
+    return item;
+  }
+
+  let choices;
+  function showChoices() {
+    const rules = snapshot?.routing;
+    el("selection-label").textContent = rules?.enabled ? t("Global selection · VPN DNS")
+      : rules ? t("Selected upstream") : t("Global selection");
+    el("failover-note").hidden = !rules?.enabled;
+    const active = rules?.enabled && el("service-dot").classList.contains("online");
+    el("profile-status").hidden = !active;
+    const summary = el("profile-choices");
+    summary.replaceChildren();
+    function add(label, value, failed) {
+      const item = document.createElement("div");
+      const title = document.createElement("dt");
+      const exit = document.createElement("dd");
+      title.textContent = label;
+      exit.textContent = value;
+      exit.classList.toggle("failed", failed);
+      item.append(title, exit);
+      summary.append(item);
+    }
+    for (const [index, profile] of (rules?.profiles || []).entries()) {
+      const field = list.children[index].querySelector(".preferred");
+      const choice = choices?.find(item => item.name === profile.name);
+      const value = !choice ? t("No data") : !choice.upstream ? t("No upstream")
+        : choice.retry ? t("Retry {0} (all failed)", choice.upstream) : choice.upstream;
+      const failed = Boolean(choice && (!choice.upstream || choice.retry));
+      field.textContent = active ? t("First choice: {0}", value) : "";
+      field.classList.toggle("failed", failed);
+      if (active) add(profile.name, value, failed);
+    }
+    if (active && !rules.profiles.some(p => p.domains.includes("*"))) {
+      add(t("Other destinations"), "DIRECT", false);
+    }
+  }
+
+  async function load() {
+    snapshot = null;
+    showChoices();
+    el("routing-add").disabled = true;
+    el("routing-content").hidden = true;
+    message(notice, "");
+    try {
+      snapshot = await request("/api/routing");
+      const {routing, upstreams, errors} = snapshot;
+      const free = upstreams.filter(u => !owner(routing, u));
+      enabled.disabled = !routing.enabled && (!routing.profiles.length || free.length > 0);
+      enabled.textContent = routing.enabled ? t("Domain rules on") : t("Domain rules off");
+      enabled.setAttribute("aria-checked", String(routing.enabled));
+      const fallback = routing.profiles.find(p => p.domains.includes("*"));
+      const remaining = fallback ? t("Other destinations use {0}.", fallback.name) : t("Other destinations go DIRECT from this server.");
+      el("routing-summary").textContent = routing.enabled
+        ? t("VPN, published endpoints and Docker use these profiles. {0} VPN DNS uses the selected upstream.", remaining)
+        : t("All traffic uses the selected upstream. Save profiles separately before turning on rules.");
+      message(el("routing-unassigned"), free.length ? t("Assign before enabling rules: {0}", free.join(", ")) : "");
+      list.replaceChildren(...routing.profiles.map(row));
+      showChoices();
+      el("routing-priority").hidden = !routing.profiles.length;
+      el("routing-add").disabled = routing.profiles.length >= 32;
+      showLog(errors);
+      el("routing-content").hidden = false;
+    } catch (failure) {
+      if (!csrf) throw failure;
+      message(notice, t(failure.message) + " " + t("Refresh profiles to retry."));
+    }
+  }
+
+  function commit(generation, routing) {
+    return perform(async () => {
+      dialog.inert = true;
+      try {
+        await request("/api/routing", {generation, routing});
+        dialog.close();
+        await refresh();
+      } catch (failure) {
+        const text = failure.status === 409
+          ? t("Settings changed. Cancel and select Refresh profiles to see the latest version.")
+          : failure.status === 400 ? failure.message : t("Could not confirm the save. Select Refresh profiles to check.");
+        message(dialog.open ? error : notice, text);
+      } finally {
+        dialog.inert = false;
+      }
+    });
+  }
+
+  function validate(profiles) {
     const seen = new Map();
-    for (const profile of routing.profiles) {
-      for (const [index, rule] of profile.domains.entries()) {
+    const names = new Set();
+    for (const profile of profiles) {
+      if (!profile.name || new TextEncoder().encode(profile.name).length > 64) return t("Enter a name of 1–64 bytes.");
+      if (names.has(profile.name)) return t("Duplicate profile name {0}.", profile.name);
+      names.add(profile.name);
+      if (profile.domains.length > 128) return t("Use up to 128 domains per profile.");
+      if (profile.domains.join("").length > 8192) return t("Use up to 8,192 domain bytes per profile.");
+      for (const rule of profile.domains) {
         if (rule.includes("*") && rule !== "*" && !/^\*\.[^*]+$/.test(rule)) {
-          error.textContent = "Use * alone for all other traffic or a suffix such as *.example.org.";
-          error.hidden = false;
-          return;
+          const example = /^\*[a-z0-9-]/i.test(rule) ? "*." + rule.slice(1) : "*.example.org";
+          return t("Invalid rule “{0}”. Use {1} or * alone for remaining traffic.", rule, example);
         }
         const domain = rule.toLowerCase().replace(/^\*\./, "").replace(/\.$/, "");
-        profile.domains[index] = domain;
-        if (seen.has(domain)) {
-          error.textContent = "Duplicate domain " + domain + " in " + seen.get(domain) + " and " + profile.name + ".";
-          error.hidden = false;
-          return;
+        if (domain !== "*" && (domain.length > 253 || !/[a-z]/.test(domain.split(".").at(-1))
+          || domain.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) {
+          return t("Invalid domain “{0}”. Enter an ASCII or Punycode name without a URL or port.", rule);
         }
+        if (seen.has(domain)) return t("Duplicate domain {0} in {1} and {2}.", domain, seen.get(domain), profile.name);
         seen.set(domain, profile.name);
       }
     }
@@ -669,25 +774,185 @@ window.addEventListener("DOMContentLoaded", reopen);
       let parent = domain;
       while (parent.includes(".")) {
         parent = parent.slice(parent.indexOf(".") + 1);
-        if (seen.has(parent)) {
-          error.textContent = domain + " is already covered by " + parent + " in " + seen.get(parent) + ".";
-          error.hidden = false;
-          return;
-        }
+        if (seen.has(parent)) return t("{0} is already covered by {1} in {2}.", domain, parent, seen.get(parent));
       }
     }
-    error.hidden = true;
-    save.disabled = dialog.inert = true;
-    try {
-      await request("/api/routing", {generation, routing});
-      dialog.close();
-      await perform(refresh);
-    } catch (failure) {
-      error.textContent = failure.message;
-      error.hidden = false;
-    } finally {
-      save.disabled = dialog.inert = false;
+  }
+
+  function edit(index, host) {
+    // A delayed refresh can replace the panel snapshot while this dialog is open.
+    const {generation, routing, upstreams} = snapshot;
+    const profile = routing.profiles[index];
+    el("routing-title").textContent = profile ? t("Edit profile") : t("Add profile");
+    name.value = profile?.name || "";
+    const saved = new Map(profile?.domains.map(rule => [display(rule), rule]));
+    domains.value = [...saved.keys(), host].filter(Boolean).join("\n");
+    message(error, "");
+    message(notice, "");
+    el("routing-impact").textContent = routing.enabled
+      ? t("Saving changes closes active forwarding sessions.") : t("Rules are off. Saving keeps current connections open.");
+    el("routing-membership").textContent = routing.enabled
+      ? t("To move a member, select it in the destination profile.") : t("Each upstream can belong to one profile.");
+    fields.replaceChildren();
+    if (!upstreams.length) fields.textContent = t("No upstreams configured.");
+    for (const [i, upstream] of upstreams.entries()) {
+      const current = owner(routing, upstream);
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.value = upstream;
+      check.checked = Boolean(profile && current === profile);
+      check.disabled = check.checked && routing.enabled;
+      const move = current && current !== profile ? " · " + t("Move from {0}", current.name) : "";
+      label.append(check, (i + 1) + ". " + upstream + move);
+      fields.append(label);
     }
+    el("routing-form").onsubmit = event => {
+      event.preventDefault();
+      if (dialog.inert) return;
+      const members = [...fields.querySelectorAll("input:checked")].map(check => check.value);
+      // Preserve bare suffixes and member order on an unchanged save. A rewrite can close live sessions.
+      const rules = domains.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean).map(rule => saved.get(rule) || rule);
+      const unchanged = profile && members.length === profile.upstreams.length && members.every(u => profile.upstreams.includes(u));
+      const changed = {name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
+      const moves = members.filter(u => !profile?.upstreams.includes(u) && owner(routing, u));
+      const profiles = routing.profiles.map(p => p === profile ? changed
+        : {...p, upstreams: p.upstreams.filter(u => !moves.includes(u))});
+      if (!profile) profiles.push(changed);
+      const problem = validate(profiles);
+      if (problem) return message(error, problem);
+      if (moves.length && !window.confirm(t("Move {0} to {1}? Profiles left without upstreams will fail matching requests.",
+        moves.join(", "), changed.name))) return;
+      commit(generation, {enabled: routing.enabled, profiles});
+    };
+    dialog.showModal();
+    (host ? domains : name).focus();
+  }
+
+  enabled.onclick = () => {
+    const routing = snapshot.routing;
+    const prompt = routing.enabled ? t("Turn off rules and use the selected upstream for all traffic?")
+      : t("Enable rules for VPN, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”. VPN DNS keeps the selected upstream.");
+    if (window.confirm(prompt + " " + t("Active sessions will close."))) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
   };
+  el("routing-refresh").onclick = () => perform(load);
+  el("routing-add").onclick = () => edit(-1);
+  el("routing-cancel").onclick = () => dialog.close();
+  dialog.oncancel = event => { if (dialog.inert) event.preventDefault(); };
   window.addEventListener("pagehide", () => dialog.close());
+  return {
+    refresh: load,
+    generation: () => snapshot?.generation,
+    updateChoices(next) { choices = next; showChoices(); }
+  };
+})();
+
+const domainAnalytics = (() => {
+  const toggle = el("analytics-toggle");
+  const details = el("analytics-details");
+  const filter = el("analytics-filter");
+  const clear = el("analytics-clear");
+  const refresh = el("analytics-refresh");
+  const error = el("analytics-error");
+  let rows = [];
+  let timer, revision = 0;
+
+  function render() {
+    toggle.textContent = details.hidden ? t("Show") : t("Hide");
+    toggle.setAttribute("aria-expanded", String(!details.hidden));
+    const query = filter.value.trim().toLowerCase();
+    const headers = [...el("analytics-table").querySelectorAll("th")].map(cell => cell.textContent);
+    const body = el("analytics-rows");
+    body.replaceChildren();
+    const domains = new Set();
+    let successes = 0, failures = 0;
+    const date = new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle:"short", timeStyle:"medium"});
+    for (const row of rows) {
+      const fields = [row.host || t("Unknown name"), t(row.source),
+        row.profile || (row.upstream ? t("Global selection") : "—"),
+        row.upstream ? t("Via {0}", row.upstream) : (row.profile ? t("No upstream") : "DIRECT")];
+      if (query && !fields.some(value => value.toLowerCase().includes(query))) continue;
+      if (row.host) domains.add(row.host);
+      successes += row.successes;
+      failures += row.failures;
+      const tr = body.insertRow();
+      for (const [i, value] of [...fields, row.successes, row.failures].entries()) {
+        const cell = tr.insertCell();
+        cell.dataset.label = headers[i];
+        cell.textContent = value;
+      }
+      tr.cells[5].classList.toggle("failed", row.failures > 0);
+      const time = document.createElement("time");
+      time.textContent = date.format(row.last_seen * 1000);
+      const last = tr.insertCell();
+      last.dataset.label = headers[6];
+      last.append(time);
+    }
+    el("analytics-domains").textContent = domains.size;
+    el("analytics-success").textContent = successes;
+    el("analytics-failed").textContent = failures;
+    el("analytics-table").hidden = !body.rows.length;
+    el("analytics-empty").hidden = body.rows.length > 0;
+    el("analytics-empty").textContent = rows.length ? t("No matching routes.") : t("No traffic recorded yet.");
+  }
+
+  async function load(reset = false) {
+    clearTimeout(timer);
+    if (!csrf || document.hidden || details.hidden) return;
+    const token = ++revision;
+    refresh.disabled = clear.disabled = true;
+    error.hidden = true;
+    try {
+      const result = await request("/api/analytics", reset ? {clear: true} : undefined);
+      if (token !== revision) return;
+      rows = reset || document.hidden ? [] : result;
+      render();
+    } catch (failure) {
+      if (!csrf) return notice(t(failure.message), true);
+      if (token !== revision) return;
+      rows = [];
+      render();
+      el("analytics-empty").hidden = true;
+      error.hidden = false;
+      error.textContent = t(failure.message);
+    } finally {
+      if (token === revision) {
+        refresh.disabled = false;
+        clear.disabled = !rows.length;
+        timer = setTimeout(() => load(), 15000);
+      }
+    }
+  }
+
+  function close() {
+    revision++;
+    clearTimeout(timer);
+    filter.value = "";
+    rows = [];
+    details.hidden = true;
+    error.hidden = true;
+    render();
+  }
+
+  toggle.onclick = () => {
+    if (!details.hidden) return close();
+    details.hidden = false;
+    render();
+    load();
+  };
+  filter.oninput = render;
+  refresh.onclick = () => load();
+  clear.onclick = () => {
+    if (window.confirm(t("Clear all domain analytics, including routes hidden by the filter?"))) load(true);
+  };
+  el("language").addEventListener("change", render);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearTimeout(timer);
+      rows = [];
+      render();
+    } else if (!refresh.disabled) load();
+  });
+  window.addEventListener("pagehide", close);
+  return {close};
 })();

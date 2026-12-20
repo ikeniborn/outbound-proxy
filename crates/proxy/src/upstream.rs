@@ -24,7 +24,12 @@ use tokio::{
 use zeroize::Zeroizing;
 
 #[derive(Default)]
-pub(crate) struct Channels(Mutex<HashMap<[u8; 32], Arc<Channel>>>);
+pub(crate) struct Channels(Mutex<HashMap<[u8; 32], NamedChannel>>);
+
+struct NamedChannel {
+    name: String,
+    channel: Arc<Channel>,
+}
 
 impl Channels {
     pub fn sync(&self, entries: &[Entry]) {
@@ -33,9 +38,29 @@ impl Channels {
             .iter()
             .map(|entry| {
                 let key = Sha256::digest(entry.uri.as_bytes()).into();
-                (key, previous.remove(&key).unwrap_or_default())
+                let channel = previous
+                    .remove(&key)
+                    .map(|item| item.channel)
+                    .unwrap_or_default();
+                (
+                    key,
+                    NamedChannel {
+                        name: entry.name.clone(),
+                        channel,
+                    },
+                )
             })
             .collect();
+    }
+
+    // A rename keeps existing HTTP listeners and their original entry alive.
+    pub fn current_name(&self, entry: &Entry) -> String {
+        let key: [u8; 32] = Sha256::digest(entry.uri.as_bytes()).into();
+        self.0
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map_or_else(|| entry.name.clone(), |item| item.name.clone())
     }
 
     pub fn get(&self, entry: &Entry) -> Arc<Channel> {
@@ -44,7 +69,7 @@ impl Channels {
             .lock()
             .unwrap()
             .get(&key)
-            .cloned()
+            .map(|item| item.channel.clone())
             .unwrap_or_default()
     }
 }

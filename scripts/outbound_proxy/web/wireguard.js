@@ -108,11 +108,11 @@ window.wireguard = (() => {
     pendingSecret = draft = null;
     renderQR(bytes);
     download.href = URL.createObjectURL(new Blob([bytes], {type: "application/octet-stream"}));
-    el("wg-heading").textContent = "Set up " + row.name;
-    el("wg-description").textContent = "Scan in WireGuard or import the configuration file on this device.";
+    el("wg-heading").textContent = t("Set up {0}", row.name);
+    el("wg-description").textContent = t("Scan in WireGuard or import the configuration file on this device.");
     el("wg-submit").hidden = el("wg-input").hidden = el("wg-profile").hidden = true;
     el("wg-output").hidden = download.hidden = false;
-    el("wg-close").textContent = "Close";
+    el("wg-close").textContent = t("Close");
     download.focus();
   }
 
@@ -164,7 +164,7 @@ window.wireguard = (() => {
       const verified = await refresh();
       if (!current()) return;
       if (!verified) {
-        message("wg-error", "Status changed during verification. Select the file again.");
+        message("wg-error", t("Status changed during verification. Select the file again."));
         return;
       }
       const live = status.devices.find(device => device.id === row.id);
@@ -173,7 +173,7 @@ window.wireguard = (() => {
     } catch {
       if (!current()) return;
       canvas.width = canvas.height = 0;
-      message("wg-error", "Cannot verify this file. Select the current .conf for this device in a browser with X25519 support.");
+      message("wg-error", t("Cannot verify this file. Select the current .conf for this device in a browser with X25519 support."));
     } finally {
       if (token === generation) {
         restoring = false;
@@ -206,7 +206,7 @@ window.wireguard = (() => {
     if (policies[0]?.generation !== settings?.[0]?.generation) {
       const stale = dnsDialog.open && !saving;
       clearDns();
-      message("dns-message", stale ? "Settings changed. Reopen DNS to edit the current upstream." : "");
+      message("dns-message", stale ? t("Settings changed. Reopen DNS to edit the current upstream.") : "");
     }
     policies = settings || [];
     const dns = policies.find(item => item.upstream === selected);
@@ -216,12 +216,12 @@ window.wireguard = (() => {
       return;
     }
     const {mode, provider, domains, block_dot} = dns.rules;
-    const label = {default: "Cloudflare · DoH", custom: "Custom", smart: "Smart DNS", split: "Split DNS"}[mode];
+    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: "Smart DNS", split: t("Split DNS")}[mode];
     const via = provider ? " · " + provider.tls_name + " · " + (provider.protocol === "dot" ? "DoT" : "DoH") : "";
-    el("dns-summary").textContent = label + via + (block_dot ? " · Device TCP 853 blocked" : "");
+    el("dns-summary").textContent = label + via + (block_dot ? " · " + t("Device TCP 853 blocked") : "");
     el("dns-note").textContent = mode === "split"
-      ? "Smart DNS for " + domains.length + (domains.length === 1 ? " domain" : " domains") + " and subdomains. Cloudflare for other names. Check internet tests both groups."
-      : "All names sent to the VPN resolver use this service through the selected upstream.";
+      ? t("Smart DNS for {0} and subdomains. Cloudflare for other names. Check internet tests both groups.", domains.length)
+      : t("All names sent to the VPN resolver use this service through the selected upstream.");
   }
 
   function loadDns() {
@@ -241,7 +241,7 @@ window.wireguard = (() => {
     if (!policies.length || !ready() || saving || checking) return;
     for (const {upstream} of policies) {
       const current = upstream === selected;
-      dnsRoute.add(new Option(upstream + (current ? " · Selected" : ""), upstream, current, current));
+      dnsRoute.add(new Option(upstream + (current ? " · " + t("Selected") : ""), upstream, current, current));
     }
     loadDns();
     message("dns-message");
@@ -275,13 +275,13 @@ window.wireguard = (() => {
     try {
       await request(path + "/dns", {...dns, rules});
       clearDns();
-      feedback = "DNS settings saved for " + dns.upstream + ".";
+      feedback = t("DNS settings saved for {0}.", dns.upstream);
     } catch (error) {
       if (error.status === 400) {
-        message("dns-error", "Check the TLS name, public addresses and unique domains. Use ASCII or Punycode, without wildcards.");
+        message("dns-error", t("Check the TLS name, public addresses and unique domains. Use ASCII or Punycode, without wildcards."));
       } else {
         clearDns();
-        feedback = error.status === 409 ? "Settings changed. Reopen DNS to review them." : "Save uncertain. Check the current DNS settings.";
+        feedback = error.status === 409 ? t("Settings changed. Reopen DNS to review them.") : t("Save uncertain. Check the current DNS settings.");
       }
     } finally {
       saving = false;
@@ -300,7 +300,7 @@ window.wireguard = (() => {
   }
 
   function showForwarding() {
-    el("wg-forwarding").textContent = revalidating ? "Refreshing…" : routeId ? "Ready" : "Unavailable";
+    el("wg-forwarding").textContent = revalidating ? t("Refreshing…") : routeId ? t("Ready") : t("Unavailable");
     el("wg-forwarding").classList.toggle("ready", !revalidating && Boolean(routeId));
   }
 
@@ -318,11 +318,15 @@ window.wireguard = (() => {
     name.readOnly = saving;
   }
 
+  let renderCheck = () => {};
+  el("language").addEventListener("change", () => renderCheck());
+
   function resetCheck(text = "") {
     checkNumber++;
     checking = false;
     result.classList.remove("passed");
-    result.textContent = text;
+    renderCheck = () => { result.textContent = t(text); };
+    renderCheck();
   }
 
   function revalidate(text) {
@@ -349,30 +353,36 @@ window.wireguard = (() => {
         await refresh();
         return;
       }
-      const detail = {
-        passed: "Exit IP " + reply.exit_ip,
-        dns: "DNS lookup failed",
-        https: "HTTPS request failed",
-        exit_ip: "Could not verify the exit IP"
+      const time = new Date();
+      renderCheck = () => {
+        const detail = {
+          passed: t("Exit IP") + " " + reply.exit_ip,
+          dns: t("DNS lookup failed"),
+          https: t("HTTPS request failed"),
+          exit_ip: t("Could not verify the exit IP")
+        };
+        const passed = reply.result === "passed";
+        result.classList.toggle("passed", passed);
+        result.textContent = t(passed ? "Last check passed" : "Last check") + " · " + time.toLocaleTimeString(document.documentElement.lang)
+          + " · " + reply.elapsed_ms + t(" ms") + "\n" + reply.upstream + " · " + detail[reply.result];
+        if (reply.groups) result.textContent += "\nCloudflare DNS " + (reply.groups.ordinary ? "OK" : t("failed"))
+          + " · Smart DNS " + (reply.groups.smart ? "OK" : t("failed"));
       };
-      const passed = reply.result === "passed";
-      result.classList.toggle("passed", passed);
-      result.textContent = "Last check" + (passed ? " passed" : "") + " · " + new Date().toLocaleTimeString()
-        + " · " + reply.elapsed_ms + " ms\n" + reply.upstream + " · " + detail[reply.result];
-      if (reply.groups) result.textContent += "\nCloudflare DNS " + (reply.groups.ordinary ? "OK" : "failed")
-        + " · Smart DNS " + (reply.groups.smart ? "OK" : "failed");
+      renderCheck();
     } catch (error) {
-      if (!csrf && !suspended) notice("Session expired. Reload the page to continue.", true);
+      if (!csrf && !suspended) notice(t("Session expired. Reload the page to continue."), true);
       if (!current()) return;
       if (error.status === 409 || error.status === 503) {
         revalidate(error.status === 409 ? changed : "WireGuard forwarding unavailable.");
         await refresh();
         return;
       }
-      result.textContent = {
+      const text = {
         429: "Another check is running.",
         504: "Server check timed out."
       }[error.status] || "Server check failed.";
+      renderCheck = () => { result.textContent = t(text); };
+      renderCheck();
     } finally {
       if (current()) {
         checking = false;
@@ -388,11 +398,11 @@ window.wireguard = (() => {
     const add = kind === "add", remove = kind === "delete", limits = kind === "limits", restore = kind === "profile";
     draft = add ? {kind} : {kind, id: row.id};
     const [title, description, submit] = {
-      add: ["Add device", "Create a WireGuard profile for this device.", "Add device"],
-      delete: ["Delete " + row?.name + "?", "This device will lose access immediately. Its profile will stop working.", "Delete device"],
-      rekey: ["Replace key for " + row?.name + "?", "The old profile will stop working immediately. Save the new profile before closing this window.", "Replace key"],
-      limits: ["Speed limits for " + row?.name, "All connections on this device share these limits. The existing profile keeps working.", "Save limits"],
-      profile: ["QR & .conf for " + row?.name, "Select this device’s saved file. Your browser checks the key locally and uses the current server settings.", "Show QR & .conf"]
+      add: [t("Add device"), t("Create a WireGuard profile for this device."), t("Add device")],
+      delete: [t("Delete {0}?", row?.name), t("This device will lose access immediately. Its profile will stop working."), t("Delete device")],
+      rekey: [t("Replace key for {0}?", row?.name), t("The old profile will stop working immediately. Save the new profile before closing this window."), t("Replace key")],
+      limits: [t("Speed limits for {0}", row?.name), t("All connections on this device share these limits. The existing profile keeps working."), t("Save limits")],
+      profile: [t("QR & .conf for {0}", row?.name), t("Select this device’s saved file. Your browser checks the key locally and uses the current server settings."), t("Show QR & .conf")]
     }[kind];
     el("wg-heading").textContent = title;
     el("wg-description").textContent = description;
@@ -406,7 +416,7 @@ window.wireguard = (() => {
     el("wg-submit").textContent = submit;
     el("wg-submit").classList.toggle("danger", remove || kind === "rekey");
     el("wg-submit").hidden = false;
-    el("wg-close").textContent = "Cancel";
+    el("wg-close").textContent = t("Cancel");
     controls();
     dialog.showModal();
     (add ? name : limits ? down : restore ? file : el("wg-close")).focus();
@@ -434,22 +444,22 @@ window.wireguard = (() => {
       }
       return td;
     }
-    const identity = cell("", device.name, device.enabled ? "Enabled" : "Disabled");
-    for (const [label, value] of [["Download", device.limits?.download_mbps], ["Upload", device.limits?.upload_mbps]]) {
+    const identity = cell("", device.name, device.enabled ? t("Enabled") : t("Disabled"));
+    for (const [label, value] of [[t("Download"), device.limits?.download_mbps], [t("Upload"), device.limits?.upload_mbps]]) {
       if (!value) continue;
       const cap = document.createElement("small");
       cap.className = "wg-cap";
-      cap.textContent = label + " " + value + " Mbps";
+      cap.textContent = label + " " + value + t(" Mbps");
       identity.append(cap);
     }
-    cell("Tunnel addresses", device.ipv4, device.ipv6);
+    cell(t("Tunnel addresses"), device.ipv4, device.ipv6);
     const age = device.handshake_age_secs;
     const recent = age !== null && age <= 180;
-    const elapsed = age === null ? "Never" : recent ? age + " s ago" : Math.floor(age / 60) + " min ago";
-    const handshake = cell("Last handshake", recent ? "Recent" : elapsed, recent ? elapsed : "");
+    const elapsed = age === null ? t("Never") : recent ? age + t(" s ago") : Math.floor(age / 60) + t(" min ago");
+    const handshake = cell(t("Last handshake"), recent ? t("Recent") : elapsed, recent ? elapsed : "");
     handshake.classList.toggle("recent", recent);
     const points = sampleTraffic(traffic, device, status.enabled && device.enabled && recent, now, pollMs);
-    const counters = cell("Gateway traffic · 5 min", "");
+    const counters = cell(t("Gateway traffic · 5 min"), "");
     counters.className = "wg-traffic";
     counters.append(trafficRow("rx", device.rx_bytes, points), trafficRow("tx", device.tx_bytes, points));
     const actions = row.insertCell();
@@ -462,12 +472,12 @@ window.wireguard = (() => {
       action.addEventListener("click", click);
       actions.append(action);
     }
-    button("limits", "Speed limits", () => edit("limits", device));
-    button("profile", "QR & .conf", () => edit("profile", device));
-    button("toggle", device.enabled ? "Disable" : "Enable",
+    button("limits", t("Speed limits"), () => edit("limits", device));
+    button("profile", t("QR & .conf"), () => edit("profile", device));
+    button("toggle", device.enabled ? t("Disable") : t("Enable"),
       () => change({kind: "enable", id: device.id, enabled: !device.enabled}));
-    button("rekey", "Replace key", () => edit("rekey", device));
-    button("delete", "Delete", () => edit("delete", device));
+    button("rekey", t("Replace key"), () => edit("rekey", device));
+    button("delete", t("Delete"), () => edit("delete", device));
   }
 
   function unavailable(text) {
@@ -487,7 +497,7 @@ window.wireguard = (() => {
 
   function expired() {
     recovery = "";
-    unavailable("Session expired. Refresh status to continue.");
+    unavailable(t("Session expired. Refresh status to continue."));
   }
 
   function show(view, started) {
@@ -501,7 +511,7 @@ window.wireguard = (() => {
     if (!saving && status && dialog.open && (session !== csrf || status.revision !== view.status.revision
         || status.server_public !== view.status.server_public || status.endpoint !== view.status.endpoint)) {
       clearProfile();
-      message("wg-notice", "WireGuard settings changed. Review the latest devices before trying again.");
+      message("wg-notice", t("WireGuard settings changed. Review the latest devices before trying again."));
     }
     if (!status) message("wg-notice", recovery);
     const route = view.forwarding ? view.route_id : null;
@@ -523,10 +533,10 @@ window.wireguard = (() => {
     if (selected && !revalidating) showSelection(selected);
     el("wireguard").hidden = el("wg-details").hidden = el("wg-toggle").hidden = false;
     el("wg-toggle").setAttribute("aria-checked", String(status.enabled));
-    el("wg-toggle").textContent = status.enabled ? "On" : "Off";
+    el("wg-toggle").textContent = status.enabled ? t("On") : t("Off");
     el("wg-endpoint").textContent = status.endpoint;
     showForwarding();
-    el("wg-count").textContent = "Devices (" + status.devices.length + ")";
+    el("wg-count").textContent = t("Devices") + " (" + status.devices.length + ")";
     el("wg-empty").hidden = status.devices.length > 0;
     el("wg-table").hidden = !status.devices.length;
     const focus = document.activeElement;
@@ -557,7 +567,7 @@ window.wireguard = (() => {
       if (token === reading) show(view, started);
     } catch (error) {
       if (!csrf) notice(error.message, true);
-      else if (token === reading) unavailable("WireGuard status unavailable. Refresh status before making changes.");
+      else if (token === reading) unavailable(t("WireGuard status unavailable. Refresh status before making changes."));
     }
     if (token === reading) schedule();
     return token === reading && ready();
@@ -596,7 +606,7 @@ window.wireguard = (() => {
       if (token !== generation) {
         clearTraffic();
         revalidate(changed);
-        if (issuing) enrollmentNotice("Profile closed before delivery. Replace the key to create a new profile.");
+        if (issuing) enrollmentNotice(t("Profile closed before delivery. Replace the key to create a new profile."));
         return;
       }
       show(view, started);
@@ -606,18 +616,18 @@ window.wireguard = (() => {
     } catch (error) {
       if (!csrf) notice(error.message, true);
       else if (!sent && token === generation) {
-        message("wg-error", "This browser cannot create a profile. Use a browser with X25519 and QR support.");
+        message("wg-error", t("This browser cannot create a profile. Use a browser with X25519 and QR support."));
       } else if (sent && ready()) {
         clearProfile();
         if (error.status !== 400) {
           clearTraffic();
           revalidate(error.status === 409 ? changed : "Not checked yet.");
         }
-        if (error.status === 409) message("wg-notice", "WireGuard settings changed. Review the updated list.");
+        if (error.status === 409) message("wg-notice", t("WireGuard settings changed. Review the updated list."));
         else if (error.status === 400) message("wg-notice", action.kind === "limits"
-          ? "Speed limits rejected. Check the device and values." : "Change rejected. Check the device name and available addresses.");
-        else if (issuing) enrollmentNotice("Delivery uncertain. Check the device list. Replace the key if you need another profile.");
-        else message("wg-notice", "Change uncertain. Check the current WireGuard settings.");
+          ? t("Speed limits rejected. Check the device and values.") : t("Change rejected. Check the device name and available addresses."));
+        else if (issuing) enrollmentNotice(t("Delivery uncertain. Check the device list. Replace the key if you need another profile."));
+        else message("wg-notice", t("Change uncertain. Check the current WireGuard settings."));
       }
     } finally {
       pendingSecret = null;
@@ -664,7 +674,7 @@ window.wireguard = (() => {
     }
     if (draft.kind === "add") {
       if (!name.value.trim() || [...name.value].length > 64 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(name.value)) {
-        message("wg-error", "Enter a device name of 1 to 64 characters without control characters.");
+        message("wg-error", t("Enter a device name of 1 to 64 characters without control characters."));
         name.focus();
         return;
       }

@@ -74,6 +74,10 @@ fn fixture() -> Result<Browser> {
             include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js"),
         ),
         (
+            "language",
+            include_str!("../../../scripts/outbound_proxy/web/language.js"),
+        ),
+        (
             "app",
             include_str!("../../../scripts/outbound_proxy/web/app.js"),
         ),
@@ -126,6 +130,8 @@ window.fetch = async (path, opts) => {
   requests.push(JSON.stringify([path, opts]));
   if (path === "/api/session") return Response.json({csrf:"session"});
   if (path === "/api/state") return panelState();
+  if (path === "/api/routing") return Response.json({generation:"empty",routing:{enabled:false,profiles:[]},
+    upstreams:upstreams.map(u=>u.name),errors:[]});
   if (path === "/api/health") return Response.json({rows:qa.health || []});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
   if (path === "/api/action" && opts.method === "POST") {
@@ -1236,10 +1242,10 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
     let browser = fixture()?;
     check(
         &browser,
-        "Assign upstreams, reject overlaps, use a logged domain and reopen profiles",
+        "Save one profile at a time, validate globally and preserve the catalog order",
         r###"
         const original = window.fetch;
-        let settings = {generation:"current", routing:{enabled:false,profiles:[]}};
+        let settings = {generation:1, routing:{enabled:false,profiles:[]}};
         let action;
         window.fetch = async (path, opts) => {
           if (path === "/api/action") {
@@ -1248,52 +1254,85 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
           }
           if (path !== "/api/routing") return original(path, opts);
           if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
-          if (opts.method === "POST") settings = JSON.parse(opts.body);
-          return Response.json({...settings, upstreams:["a","b","c"],
+          if (opts.method === "POST") {
+            const edit = JSON.parse(opts.body);
+            if (edit.generation !== settings.generation) return Response.json({error:"Settings changed."},{status:409});
+            settings = {generation:settings.generation+1, routing:edit.routing};
+            return Response.json({saved:true});
+          }
+          return Response.json({...settings, upstreams:["ft5","ft1","ft6","ft7ru"],
             errors:[{time:1,source:"VPN",host:"failed.test",profile:null,reason:"connection refused"}]});
         };
-        click("#routing-edit");
-        if (!await until(()=>shown("#routing-save"))) return false;
-        const picks = () => [...document.querySelectorAll("#routing-assignments select")];
-        if (picks().length !== 3 || $("#routing-enabled").checked) return false;
-        click("#routing-enabled");
-        for (const name of ["First","Second"]) {
-          click("#routing-add");
-          const input = $("#routing-list fieldset:last-child input");
-          input.value = name;
-          input.dispatchEvent(new Event("input"));
-        }
-        $("#routing-list textarea").value = "Example.ORG.\n*.ru";
-        const other = $("#routing-list fieldset:last-child textarea");
-        other.value = "home.ru";
-        picks()[0].selectedIndex = picks()[1].selectedIndex = 1;
-        picks()[2].selectedIndex = 2;
-        click("#routing-save");
-        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("home.ru")) return false;
-        other.value = "*.*";
-        click("#routing-save");
-        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("* alone")) return false;
-        $("#routing-list textarea").value += "\n*";
-        other.value = "*";
-        click("#routing-save");
-        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("Duplicate domain *")) return false;
-        other.value = "";
+        const idle = () => until(()=>!$("#panel").disabled && !$("#routing-dialog").open);
+        const picks = () => [...document.querySelectorAll("#routing-assignments input")];
+        const edit = i => document.querySelectorAll("#routing-list .profile-edit")[i].click();
+        const domains = $("#routing-domains");
+        const save = () => { click("#routing-save"); return idle(); };
+        const rejected = (input, message) => {
+          domains.value = input;
+          click("#routing-save");
+          return shown("#routing-error") && $("#routing-error").textContent.includes(message);
+        };
+        click("#routing-refresh");
+        if (!await idle() || !shown("#routing-add")) return false;
+        click("#routing-add");
+        $("#routing-name").value = "ru";
+        domains.value = "*.ru";
+        picks()[3].click();
+        if (!await save() || settings.routing.enabled || settings.routing.profiles.length !== 1) return false;
+        const first = JSON.stringify(settings.routing.profiles[0]);
+        if (!$("#routing-list").innerText.includes("No backup") || !$("#routing-enabled").disabled) return false;
+        click("#routing-add");
+        $("#routing-name").value = "notru";
+        if (!rejected("Home.RU.", "home.ru") || !rejected("*.*", "* alone") || !rejected("http://x", "http://x")
+            || !rejected("*telegram.org", "*.telegram.org") || !rejected("*.ai,ai","Duplicate domain")) return false;
+        domains.value = "*.com, *.ai\nkz\n*.telegram.org";
+        for (const pick of picks().slice(0,3)) pick.click();
+        if (!await save() || first !== JSON.stringify(settings.routing.profiles[0])
+            || settings.routing.profiles[1].upstreams.join() !== "ft5,ft1,ft6"
+            || settings.routing.profiles[1].domains.join() !== "*.com,*.ai,kz,*.telegram.org"
+            || !$("#routing-list").innerText.includes("ft5 → ft1 → ft6")) return false;
+        edit(1);
+        if (domains.value !== "*.com\n*.ai\n*.kz\n*.telegram.org") return false;
+        domains.value = "unsaved.test";
+        click("#routing-cancel");
+        click("#routing-log summary");
         const log = $("#routing-errors select");
-        log.onfocus();
         log.selectedIndex = 2;
         log.onchange();
-        if (other.value !== "failed.test") return false;
-        $("#routing-list input").value = "Renamed";
-        $("#routing-list input").dispatchEvent(new Event("input"));
-        click("#routing-save");
-        if (!await until(()=>!shown("#routing-save") && !$("#panel").disabled)) return false;
-        const r = settings.routing;
-        if (!r.enabled || r.profiles[0].name !== "Renamed" || r.profiles[0].upstreams.join() !== "a,b"
-            || r.profiles[0].domains.join() !== "example.org,ru,*" || r.profiles[1].upstreams.join() !== "c") return false;
-        click("#routing-edit");
-        if (!await until(()=>shown("#routing-save")) || picks().map(s=>s.selectedIndex).join() !== "1,1,2") return false;
-        if ($("#routing-list textarea").value !== "example.org\nru\n*") return false;
+        if (!domains.value.includes("failed.test") || domains.value.includes("unsaved")) return false;
+        $("#routing-name").value = "Renamed";
+        domains.value += "\n*";
+        if (!await save() || settings.routing.profiles[1].name !== "Renamed") return false;
+        edit(0);
+        if (domains.value !== "*.ru" || !rejected("*", "Duplicate domain *")) return false;
         click("#routing-cancel");
+        window.confirm = () => true;
+        click("#routing-enabled");
+        if (!await idle() || !settings.routing.enabled) return false;
+        const before = JSON.stringify(settings.routing);
+        edit(1);
+        if (!await save() || JSON.stringify(settings.routing) !== before) return false;
+        click("#routing-list .profile-remove");
+        if (!shown("#routing-notice") || JSON.stringify(settings.routing) !== before) return false;
+        edit(0);
+        picks()[1].click();
+        if (!await save() || settings.routing.profiles[0].upstreams.join() !== "ft1,ft7ru"
+          || settings.routing.profiles[1].upstreams.join() !== "ft5,ft6") return false;
+        edit(0);
+        settings.generation++;
+        domains.value = "*.other";
+        click("#routing-save");
+        if (!await until(()=>shown("#routing-error")) || domains.value !== "*.other"
+            || settings.routing.profiles[0].domains[0] !== "*.ru") return false;
+        click("#routing-cancel");
+        click("#routing-refresh");
+        if (!await idle()) return false;
+        click("#routing-add");
+        $("#routing-name").value = "Empty";
+        if (!await save() || settings.routing.profiles.length !== 3) return false;
+        click("#routing-list article:last-child .profile-remove");
+        if (!await idle() || settings.routing.profiles.length !== 2) return false;
         click("#add");
         if (!await until(()=>shown("#editor-profile"))) return false;
         $("#name").value = "d";
@@ -1302,7 +1341,282 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         if (action || !$("#editor-profile").required) return false;
         $("#editor-profile").selectedIndex = 2;
         $("#editor-form").requestSubmit();
-        return await until(()=>action?.profile === "Second" && action?.name === "d");
+        return await until(()=>action?.profile === "Renamed" && action?.name === "d");
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn upstream_editor_reveals_only_on_request_and_never_resubmits_a_preview() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Keep saved URIs out of normal edits and discard late replies",
+        r###"
+        upstreams = [{name:"first",host:"proxy.test",port:443},{name:"second",host:"other.test",port:443}];
+        const original = window.fetch;
+        const saved = "https://test:private@proxy.test:443";
+        let action, count = 0, wait, resume;
+        window.fetch = async (path, opts) => {
+          if (path === "/api/action") action = JSON.parse(opts.body);
+          if (path !== "/api/upstream/uri") return original(path, opts);
+          const data = JSON.parse(opts.body);
+          if (opts.method !== "POST" || opts.cache !== "no-store" || opts.headers["X-CSRF-Token"] !== "session"
+              || data.name !== "first" || data.generation !== "empty") throw new Error();
+          count++;
+          if (wait) await new Promise(resolve => resume = resolve);
+          return Response.json(saved);
+        };
+        await refresh();
+        const field = $("#uri");
+        const edit = () => click('[aria-label="Edit first"]');
+        edit();
+        if (count || !field.placeholder.includes("•") || field.value || field.type !== "password") return false;
+        click("#uri-show");
+        if (!await until(()=>field.value === saved) || !field.readOnly || field.type !== "text") return false;
+        click("#uri-show");
+        if (field.value || field.readOnly || field.type !== "password") return false;
+        const timer = window.setTimeout;
+        let expire;
+        window.setTimeout = (fn, delay, ...args) => delay === 30000 ? (expire = fn) : timer(fn, delay, ...args);
+        click("#uri-show");
+        if (!await until(()=>expire)) return false;
+        window.setTimeout = timer;
+        expire();
+        if (field.value || field.readOnly || field.type !== "password") return false;
+        click("#uri-show");
+        if (!await until(()=>field.value === saved)) return false;
+        $("#name").value = "renamed";
+        $("#editor-form").requestSubmit();
+        if (!await until(()=>!$("#panel").disabled) || action.new_name !== "renamed" || action.uri || field.value) return false;
+        wait = true;
+        edit();
+        click("#uri-show");
+        if (!await until(()=>resume)) return false;
+        click("#cancel");
+        await pause(30);
+        click('[aria-label="Edit second"]');
+        resume();
+        await pause(30);
+        if (field.value || field.type !== "password" || field.readOnly) return false;
+        field.value = "https://user:new@other.test";
+        click("#uri-show");
+        if (count !== 4 || field.type !== "text") return false;
+        $("#editor-form").requestSubmit();
+        return await until(()=>action.uri === "https://user:new@other.test") && !field.value
+          && ![document.documentElement.outerHTML, ...requests, JSON.stringify(localStorage),JSON.stringify(sessionStorage)]
+            .some(s=>s.includes(saved));
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Localize static and live controls without translating operator data",
+        r###"
+      const language = $("#language");
+      if (language.value !== "en" || localStorage.length) return false;
+      const original = window.fetch;
+      upstreams = [{name:"Edit",host:"proxy.test",port:443}];
+      qa.status.devices[0].name = "Save";
+      qa.selected = "Edit";
+      window.fetch = async (path,opts) => path === "/api/routing"
+        ? Response.json({generation:"demo",routing:{enabled:true,profiles:[{name:"Remove",domains:["ru"],upstreams:["Edit"]}]},
+            upstreams:["Edit"],errors:[]}) : original(path,opts);
+      const changeLanguage = async value => {
+        language.value = value;
+        language.dispatchEvent(new Event("change"));
+        return await until(()=>document.documentElement.lang === value && !$("#panel").disabled);
+      };
+      $("#port").value = "20333";
+      if (!await changeLanguage("ru") || localStorage.getItem("panel-language") !== "ru"
+        || $("#wg-result").textContent !== "WireGuard выключен." || $("#port").value !== "20333" || $("#selected").textContent !== "Edit"
+        || !$("#wg-devices").innerText.includes("Save") || !$("#wg-devices").innerText.includes("Удалить")
+        || $("#routing-heading").textContent !== "Профили маршрутизации"
+        || $("#routing-list h3").textContent !== "Remove" || $(".profile-edit").textContent !== "Изменить"
+        || !$("#dns-save").textContent.includes("Сохранить") || $("#dns-mode").value !== "default") return false;
+      click(".profile-edit");
+      if ($("#routing-save").textContent !== "Сохранить профиль" || $("#routing-domains").value !== "*.ru") return false;
+      $("#routing-domains").value = "*telegram.org";
+      click("#routing-save");
+      if (!$("#routing-error").textContent.includes("правило") || !$("#routing-error").textContent.includes("*.telegram.org")) return false;
+      click("#routing-cancel");
+      click('[aria-label="Изменить Edit"]');
+      if ($("#uri-show").textContent !== "Показать" || $("#uri").value) return false;
+      click("#cancel");
+      return await changeLanguage("en") && $("#routing-heading").textContent === "Routing profiles"
+        && $(".profile-edit").textContent === "Edit" && $("#wg-devices").innerText.includes("Delete")
+        && $("#selected").textContent === "Edit" && !posts.length && localStorage.length === 1;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Display the successful reserve separately from failures and DIRECT",
+        r###"
+      const original = window.fetch;
+      let calls = 0, cleared = 0;
+      const item = {host:"work.test",source:"VPN",profile:"Office",upstream:"ft5",successes:0,failures:1,last_seen:42};
+      const data = [
+        item,{...item,upstream:"ft1",successes:5,failures:0},
+        {...item,source:"Docker",host:"free.test",profile:null,upstream:null,successes:3,failures:0},
+        {...item,source:"Published",host:"empty.test",profile:"<img src=x>",upstream:null},
+        {...item,host:"",profile:null,upstream:"ft6",successes:2,failures:0}
+      ];
+      window.fetch = async (path,opts) => {
+        if (path !== "/api/analytics") return original(path,opts);
+        if (opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
+        calls++;
+        if (opts.method === "POST") {
+          if (opts.body !== '{"clear":true}') throw new Error();
+          cleared++;
+          return Response.json({cleared:true});
+        }
+        return Response.json(cleared ? [] : data);
+      };
+      const rows = () => [...$("#analytics-rows").rows];
+      const filter = text => {
+        $("#analytics-filter").value = text;
+        $("#analytics-filter").dispatchEvent(new Event("input"));
+      };
+      if (shown("#analytics-filter")) return false;
+      click("#analytics-toggle");
+      if (!await until(()=>rows().length === 5) || $("#analytics-rows img") || calls !== 1) return false;
+      if (!rows()[2].innerText.includes("DIRECT") || rows()[3].innerText.includes("DIRECT")
+          || !rows()[3].innerText.includes("No upstream") || !rows()[4].innerText.includes("Unknown")) return false;
+      filter("WORK.test");
+      if (rows().length !== 2 || !rows()[0].innerText.includes("ft5") || !rows()[1].innerText.includes("ft1")
+          || $("#analytics-success").textContent !== "5" || $("#analytics-failed").textContent !== "1") return false;
+      filter("ft1");
+      if (rows().length !== 1) return false;
+      $("#language").value = "ru";
+      $("#language").dispatchEvent(new Event("change"));
+      if (!await until(()=>!$("#panel").disabled) || $("#analytics-filter").value !== "ft1" ||
+          !$("#analytics-title").innerText.includes("Аналитика") || rows().length !== 1) return false;
+      window.confirm = () => false;
+      click("#analytics-clear");
+      if (cleared) return false;
+      window.confirm = () => true;
+      click("#analytics-clear");
+      if (!await until(()=>cleared === 1 && rows().length === 0)) return false;
+      click("#analytics-toggle");
+      return !shown("#analytics-filter") && !$("#analytics-filter").value
+        && !JSON.stringify(localStorage).includes("work.test") && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Show each current profile choice, retries, empty profiles and DIRECT",
+        r###"
+        const original = window.fetch;
+        upstreams = ["first", "second", "third"].map(name=>({name,host:name+".test",port:443}));
+        const profiles = [
+          {name:"Work",domains:["com"],upstreams:["second","first"]},
+          {name:"Other",domains:["ru"],upstreams:["third"]},
+          {name:"Empty",domains:["empty.test"],upstreams:[]}
+        ];
+        let enabled=true;
+        const choices = [
+          {name:"Work",upstream:"second",retry:false},
+          {name:"Other",upstream:"third",retry:true},
+          {name:"Empty",upstream:null,retry:false}
+        ];
+        window.fetch = async (path,opts) => {
+          if (path === "/api/routing") return Response.json({generation:"demo",routing:{enabled,profiles},
+            upstreams:upstreams.map(u=>u.name),errors:[]});
+          if (path === "/api/health") return Response.json({rows:[],choices:enabled && qa.forwarding ? choices : null});
+          return original(path,opts);
+        };
+        qa.forwarding = true;
+        await refresh();
+        const exits = () => [...document.querySelectorAll("#profile-choices dd")].map(x=>x.textContent);
+        if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
+            || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || $("#selected").textContent !== "first"
+            || !$("#selection-label").textContent.includes("VPN DNS") || !$(".preferred").textContent.includes("second")) return false;
+        choices[0].upstream="first";
+        await refreshHealth();
+        if (exits()[0] !== "first" || !$(".preferred").textContent.includes("first")) return false;
+        profiles[1].domains.push("*");
+        await refresh();
+        if (exits().length !== 3 || exits().includes("DIRECT")) return false;
+        qa.forwarding=false;
+        await refresh();
+        if (shown("#profile-choices") || $(".preferred").textContent) return false;
+        enabled=false;
+        await refresh();
+        return !shown("#profile-choices") && $("#selection-label").textContent === "Selected upstream" && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn late_panel_reads_cannot_rebase_open_edits_or_link_previews() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "An editor must use the catalog generation it opened with after a delayed refresh",
+        r###"
+        const original = window.fetch;
+        upstreams = [{name:"first",host:"proxy.test",port:443}];
+        let generation = "one", submitted, requested, confirmations = 0;
+        let routing = {enabled:false,profiles:[
+          {name:"ru",domains:["ru"],upstreams:["first"]},
+          {name:"notru",domains:["*"],upstreams:[]}
+        ]};
+        window.confirm = () => { confirmations++; return false; };
+        window.fetch = async (path, opts) => {
+          if (path === "/api/routing" && opts.method === "GET") {
+            return Response.json({generation,routing,upstreams:["first"],errors:[]});
+          }
+          if (path !== "/api/routing" && path !== "/api/upstream/uri") return original(path, opts);
+          const data = JSON.parse(opts.body);
+          if (path === "/api/routing") submitted = data.generation;
+          else requested = data.generation;
+          if (data.generation !== generation) return Response.json({error:"Settings changed."},{status:409});
+          if (path === "/api/upstream/uri") return Response.json("https://test:private@proxy.test");
+          routing = data.routing;
+          return Response.json({saved:true});
+        };
+        await refresh();
+        click(".profile-edit");
+        $("#routing-domains").value = "*.ru, *.su";
+        generation = "two";
+        routing.profiles[1].domains = ["com"];
+        // An outstanding status read can finish after the editor opens.
+        await refresh();
+        click("#routing-save");
+        if (!await until(()=>!$("#panel").disabled) || submitted !== "one" || confirmations
+            || !shown("#routing-error") || $("#routing-domains").value !== "*.ru, *.su"
+            || routing.profiles[1].domains[0] !== "com") return false;
+        click("#routing-cancel");
+        click(".profile-edit");
+        $("#routing-domains").value = "*.ru, *.su";
+        click("#routing-save");
+        if (!await until(()=>!$("#panel").disabled) || submitted !== "two" || confirmations
+            || routing.profiles[0].domains.length !== 2 || routing.profiles[1].domains[0] !== "com") return false;
+        click('[aria-label="Edit first"]');
+        generation = "three";
+        await refresh();
+        click("#uri-show");
+        return await until(()=>!$("#uri-show").disabled) && requested === "two" && !$("#uri").value
+          && $("#uri-help").textContent === "Settings changed.";
     "###,
     )
 }

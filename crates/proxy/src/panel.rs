@@ -15,7 +15,7 @@ use serde::{
     de::{MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -64,7 +64,22 @@ pub struct Panel {
     internet: Arc<Semaphore>,
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RevealUri {
+    name: String,
+    generation: String,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ClearAnalytics {
+    clear: bool,
+}
+
 enum Request {
+    Analytics { clear: bool, expiry: Instant },
+    RevealUri(RevealUri, Instant),
     Asset(&'static str, String),
     Session,
     Health,
@@ -84,12 +99,12 @@ struct Reply {
 }
 
 impl Reply {
-    fn json(status: u16, value: Value) -> Self {
+    fn json(status: u16, value: impl serde::Serialize) -> Self {
         Self {
             status,
             mime: "application/json",
             cookie: String::new(),
-            body: value.to_string(),
+            body: serde_json::to_string(&value).expect("serializable panel response"),
         }
     }
 
@@ -99,12 +114,13 @@ impl Reply {
 
     async fn send(self, stream: &mut TcpStream) {
         let status = StatusCode::from_u16(self.status).unwrap();
-        let reply = format!(
+        let body = Zeroizing::new(self.body);
+        let reply = Zeroizing::new(format!(
             "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
              Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
              Content-Security-Policy: {POLICY}\r\nConnection: close\r\n{}\r\n{}",
-            self.mime, self.body.len(), self.cookie, self.body
-        );
+            self.mime, body.len(), self.cookie, body.as_str()
+        ));
         let _ = timeout(IO_TIMEOUT, stream.write_all(reply.as_bytes())).await;
     }
 }
@@ -190,6 +206,10 @@ impl Panel {
                 "text/css; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/style.css").into(),
             )),
+            "/language.js" => Ok(Request::Asset(
+                "text/javascript; charset=utf-8",
+                include_str!("../../../scripts/outbound_proxy/web/language.js").into(),
+            )),
             "/app.js" => Ok(Request::Asset(
                 "text/javascript; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/app.js").into(),
@@ -202,6 +222,10 @@ impl Panel {
                 "text/javascript; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
+            "/api/analytics" => Ok(Request::Analytics {
+                clear: false,
+                expiry: self.authenticate(headers)?,
+            }),
             "/api/routing" => Ok(Request::Routing(None, self.authenticate(headers)?)),
             "/api/state" => {
                 self.authenticate(headers)?;
@@ -273,6 +297,8 @@ impl Panel {
         match path {
             "/api/session" => {}
             "/api/routing"
+            | "/api/analytics"
+            | "/api/upstream/uri"
             | "/api/action"
             | "/api/wireguard"
             | "/api/wireguard/check"
@@ -306,6 +332,22 @@ impl Panel {
         }
         // A slow body can outlive a session or its place in the cache.
         let expiry = self.authenticate(headers)?;
+        if path == "/api/analytics" {
+            let action: ClearAnalytics = crate::strict_json(&body).ok_or(400u16)?;
+            if !action.clear {
+                return Err(400);
+            }
+            return Ok(Request::Analytics {
+                clear: true,
+                expiry,
+            });
+        }
+        if path == "/api/upstream/uri" {
+            return Ok(Request::RevealUri(
+                crate::strict_json(&body).ok_or(400u16)?,
+                expiry,
+            ));
+        }
         if path == "/api/routing" {
             return Ok(Request::Routing(
                 Some(crate::strict_json(&body).ok_or(400u16)?),
@@ -350,11 +392,44 @@ impl Panel {
             Request::Health | Request::Check(_) if self.worker.is_finished() => {
                 Reply::error(503, "Upstream measurements unavailable.")
             }
-            Request::Health => Reply::json(200, json!({"rows":self.monitor.snapshot()})),
+            Request::Health => {
+                let mut data = json!({"rows":self.monitor.snapshot()});
+                if let Some(choices) = self.service.owner.profile_choices() {
+                    data["choices"] = json!(choices);
+                }
+                Reply::json(200, data)
+            }
             Request::Check(name) => match self.monitor.request(name.as_deref()) {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Analytics { clear, expiry } => {
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
+                }
+                let stats = self.service.owner.analytics();
+                if clear {
+                    stats.clear();
+                    Reply::json(200, json!({"cleared":true}))
+                } else {
+                    Reply::json(200, stats.rows())
+                }
+            }
+            Request::RevealUri(query, expiry) => {
+                match self
+                    .service
+                    .owner
+                    .saved_uri(query.generation, query.name)
+                    .await
+                {
+                    _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
+                    Ok(uri) => Reply::json(200, uri.as_str()),
+                    Err(crate::Error::InvalidGeneration | crate::Error::UnknownUpstream) => {
+                        Reply::error(409, "Settings changed. Refresh status and try again.")
+                    }
+                    Err(_) => Reply::error(503, "Saved URI unavailable."),
+                }
+            }
             Request::Routing(None, expiry) => match self.service.owner.run(Action::Status).await {
                 _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
                 Ok(view) if view.routing.is_some() => {

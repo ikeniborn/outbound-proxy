@@ -205,13 +205,19 @@ impl Gateway {
             let profile = rules.matching(host.as_deref().unwrap_or_default());
             // Reserve time for inspection and error reporting within the session deadline.
             let budget = SETUP - Duration::from_secs(2);
+            let mut attempt = crate::analytics::Attempt {
+                source: "VPN",
+                host: host.as_deref().unwrap_or_default(),
+                profile,
+                upstream: None,
+            };
             let connect = async {
-                if let Some(profile) = profile {
+                if profile.is_some() {
                     let result = self
                         .transport
                         .prepare_profile(
                             &route.routing.entries,
-                            &profile.upstreams,
+                            &mut attempt,
                             Some(&dst.to_string()),
                             budget,
                         )
@@ -236,19 +242,33 @@ impl Gateway {
                     prefix: Bytes::new(),
                 })
             };
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = &mut disconnected => return Err(io::ErrorKind::ConnectionAborted.into()),
-                result = connect => result.inspect_err(|error| {
-                    self.transport.record_failure("VPN", host.as_deref().unwrap_or_default(), profile, &error.to_string());
-                })?,
-            }
+                result = connect => result,
+            };
+            self.transport.analytics.record(&attempt, result.is_ok());
+            result.inspect_err(|error| {
+                self.transport
+                    .record_failure("VPN", attempt.host, profile, &error.to_string());
+            })?
         } else {
             let tunnel = tokio::select! {
                 biased;
                 _ = stream.read_u8() => return Err(io::ErrorKind::InvalidData.into()),
-                result = open(&self.transport, &route.entry, dst) => result.map_err(io::Error::other)?,
+                result = open(&self.transport, &route.entry, dst) => result,
             };
+            // Disabled rules never inspect the TCP payload for a hostname.
+            self.transport.analytics.record(
+                &crate::analytics::Attempt {
+                    source: "VPN",
+                    host: "",
+                    profile: None,
+                    upstream: Some(&route.entry.name),
+                },
+                tunnel.is_ok(),
+            );
+            let tunnel = tunnel.map_err(io::Error::other)?;
             write_frame(&mut stream, &Ack::Tcp).await?;
             tunnel
         };
@@ -562,6 +582,11 @@ pub(crate) mod tests {
             assert_eq!(failures[0]["source"], "VPN");
             assert!(!failures[0].to_string().contains("private"));
             assert!(!failures[0].to_string().contains("secret"));
+            let stats = serde_json::to_value(transport.analytics.rows()).unwrap();
+            assert_eq!(stats[0]["upstream"], f.entry.name);
+            assert_eq!(stats[0]["failures"], 1);
+            assert!(!stats.to_string().contains("private"));
+            assert!(!stats.to_string().contains("secret"));
             f.no_extra_connections().await;
         })
         .await;
@@ -573,7 +598,8 @@ pub(crate) mod tests {
             let f = Fixture::new().await;
             let mut routes = VpnRoutes::default();
             routes.resume(f.entry.clone(), profiles(&f, "*"));
-            let mut client = authorized(&routes, f.ca.transport(), "93.184.216.34:80");
+            let transport = f.ca.transport();
+            let mut client = authorized(&routes, transport.clone(), "93.184.216.34:80");
             assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
             client.write_all(b"\x01XX").await.unwrap();
             let mut proxy = f.proxy().await;
@@ -585,6 +611,11 @@ pub(crate) mod tests {
             let mut buf = [0; 3];
             proxy.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"\x01XX");
+            let stats = serde_json::to_value(transport.analytics.rows()).unwrap();
+            assert_eq!(stats[0]["host"], "");
+            assert_eq!(stats[0]["profile"], "vpn");
+            assert_eq!(stats[0]["upstream"], f.entry.name);
+            assert_eq!(stats[0]["successes"], 1);
         })
         .await;
     }
@@ -609,6 +640,12 @@ pub(crate) mod tests {
             });
             client.unwrap().write_u8(17).await.unwrap();
             assert_eq!(server.unwrap().read_u8().await.unwrap(), 17);
+            let stats = serde_json::to_value(transport.analytics.rows()).unwrap();
+            assert_eq!(stats[0]["host"], "api.example.org");
+            assert_eq!(stats[0]["source"], "VPN");
+            assert_eq!(stats[0]["profile"], "vpn");
+            assert_eq!(stats[0]["upstream"], f.entry.name);
+            assert_eq!(stats[0]["successes"], 1);
         })
         .await;
     }
@@ -644,10 +681,10 @@ pub(crate) mod tests {
                 .unwrap();
             let dst = listener.local_addr().unwrap().to_string();
             let mut routes = VpnRoutes::default();
-            routes.resume(f.entry.clone(), profiles(&f, "other.org"));
-            let mut client = authorized(&routes, f.ca.transport(), &dst);
-            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
             let transport = f.ca.transport();
+            routes.resume(f.entry.clone(), profiles(&f, "other.org"));
+            let mut client = authorized(&routes, transport.clone(), &dst);
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
             let (client, server) = tokio::join!(transport.tls("api.example.org", client), async {
                 f.ca.server("api.example.org")
                     .accept(listener.accept().await.unwrap().0)
@@ -660,7 +697,7 @@ pub(crate) mod tests {
             routes.pause();
             routes.drain().await;
             routes.resume(f.entry.clone(), profiles(&f, "example.org"));
-            let mut client = authorized(&routes, f.ca.transport(), &dst);
+            let mut client = authorized(&routes, transport.clone(), &dst);
             assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
             client.write_all(b"\x01XX").await.unwrap();
             listener
@@ -672,6 +709,14 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(&buf, b"\x01XX");
+            let stats = serde_json::to_value(transport.analytics.rows()).unwrap();
+            assert_eq!(stats[0]["host"], "");
+            assert_eq!(stats[1]["host"], "api.example.org");
+            for row in stats.as_array().unwrap() {
+                assert_eq!(row["source"], "VPN");
+                assert!(row["profile"].is_null() && row["upstream"].is_null());
+                assert_eq!(row["successes"], 1);
+            }
             f.no_extra_connections().await;
         })
         .await;
@@ -711,6 +756,11 @@ pub(crate) mod tests {
             routes.resume(f.entry.clone(), Default::default());
             let mut first = authorized(&routes, transport.clone(), "1.1.1.1:443");
             let mut upstream = connect(&f, &mut first, "1.1.1.1:443").await;
+            let stats = serde_json::to_value(transport.analytics.rows()).unwrap();
+            assert_eq!(stats[0]["host"], "");
+            assert!(stats[0]["profile"].is_null());
+            assert_eq!(stats[0]["upstream"], f.entry.name);
+            assert_eq!(stats[0]["successes"], 1);
             let mut pending = authorized(&routes, transport.clone(), "1.1.1.2:443");
             let mut waiting = f.upstream.accept().await.unwrap().0;
             assert_eq!(waiting.read_u8().await.unwrap(), 22);

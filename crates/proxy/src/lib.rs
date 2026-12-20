@@ -1,4 +1,5 @@
 pub mod activation;
+mod analytics;
 pub mod bootstrap;
 pub mod catalog;
 pub mod control;
