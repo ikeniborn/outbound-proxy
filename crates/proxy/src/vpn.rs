@@ -590,6 +590,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn vpn_routes_tls_by_subdomain_and_preserves_the_handshake() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone(), profiles(&f, "example.org"));
+            let transport = f.ca.transport();
+            let mut client = authorized(&routes, transport.clone(), "93.184.216.34:443");
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+            let (client, server) = tokio::join!(transport.tls("api.example.org", client), async {
+                let mut proxy = f.proxy().await;
+                assert!(head(&mut proxy)
+                    .await
+                    .starts_with("CONNECT 93.184.216.34:443 "));
+                proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                proxy.flush().await.unwrap();
+                f.ca.server("api.example.org").accept(proxy).await
+            });
+            client.unwrap().write_u8(17).await.unwrap();
+            assert_eq!(server.unwrap().read_u8().await.unwrap(), 17);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_vpn_proxy_exception_replays_the_request_only_through_the_upstream() {
         within(async {
             let f = Fixture::new().await;

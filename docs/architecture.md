@@ -38,11 +38,11 @@ If setup fails, the request fails. The relay never replays an interrupted reques
 
 ## Optional routing profiles
 
-The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. A write requires an authenticated session and the current generation. Changes use the forwarding journal and retire active sessions. The installer includes routing settings in restore checks. CLI status omits them.
+The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
 
 With rules disabled, traffic uses the selected upstream. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
 
-The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 ends the attempt. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
+The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 or 429 ends the CONNECT attempt and appears in the routing log. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
 
 Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. If no domain matches, the service uses the single optional `*` profile. Without that rule, DIRECT resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
 

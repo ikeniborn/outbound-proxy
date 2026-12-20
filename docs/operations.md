@@ -87,7 +87,7 @@ Domain rules are off by default, including after an upgrade. The service uses th
 1. Open **Forwarding → Routing profiles**. Select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
 2. Enter one domain per line. For example, enter `example.org` in **Work** and `*.ru` in **Regional**.
 3. Under **Upstreams**, assign each catalog entry to one profile. Assign multiple entries to **Work** for redundancy. Use **Priority** in the catalog to order them.
-4. Select **Enable domain rules** and **Save routing**. Changes close active forwarding sessions. Reconnect applications. After a conflicting or uncertain save, reopen the dialog and check the saved rules.
+4. Select **Enable domain rules** and **Save routing**. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Saving drafts while rules are off keeps connections open. After a conflicting or uncertain save, reopen the dialog and check the saved rules.
 5. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
 
 | Destination | Route with these rules enabled |
@@ -110,7 +110,7 @@ sudo docker exec -it outbound-proxy-proxy-1 outbound-proxy add reserve --profile
 
 A rename preserves membership. Removing the last member leaves the rule in place. An empty or unreachable profile fails matching requests. The service tries only members of that profile. It prefers entries without known failures in catalog order. Setup can retry before application data is sent. The service never replays an HTTP request or falls back to DIRECT on proxy failure.
 
-Open **Recent routing errors** in the routing dialog. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Reopen to refresh. A service restart clears the log. It excludes request paths, bodies, headers and credentials.
+Open **Recent routing errors** in the routing dialog. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Reopen to refresh. A service restart clears the log. It excludes request paths, bodies, headers and credentials.
 
 **DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
 
@@ -270,7 +270,7 @@ If a CLI action or failover selects another upstream, the next successful status
 The check does not change automatic failover, the upstream list's health measurements or the device configuration.
 
 To test a phone, enable its tunnel on mobile data and make a fresh DNS lookup and HTTPS request.
-Compare the phone's exit address with the server result at the same destination. A recent handshake alone cannot establish that the phone can reach a website.
+With domain rules off, compare the phone's exit address with the server result at the same destination. With rules on, check the route for that destination. DIRECT or another profile can use a different exit address. A recent handshake alone cannot establish that the phone can reach a website.
 
 ### Check a device for DNS leaks
 

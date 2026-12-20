@@ -422,16 +422,18 @@ async fn serve(
     let tunnel = OnceLock::new();
     let (driver, mut drivers) = mpsc::channel(1);
     let service = service_fn(|request: Request<Incoming>| async {
+        let connect = request.method() == Method::CONNECT;
         let host = routing.and_then(|_| request.uri().host().map(str::to_owned));
         let reply = match relay(request, entry, transport, &tunnel, &driver, routing).await {
             Ok(reply) => reply,
             Err(Error::Timeout) => empty(StatusCode::GATEWAY_TIMEOUT),
-            Err(Error::InvalidUri) => empty(StatusCode::BAD_REQUEST),
+            Err(Error::InvalidUri) => return Ok(empty(StatusCode::BAD_REQUEST)),
             Err(_) => empty(StatusCode::BAD_GATEWAY),
         };
         if let (Some(route), Some(host)) = (routing, host) {
             let status = reply.status();
-            if status.is_server_error()
+            if (connect && !status.is_success())
+                || status.is_server_error()
                 || status == StatusCode::FORBIDDEN
                 || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
             {

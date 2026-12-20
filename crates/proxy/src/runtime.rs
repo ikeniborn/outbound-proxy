@@ -289,24 +289,26 @@ pub(crate) struct ProfileRoutes {
 
 impl ProfileRoutes {
     fn from_state(state: &State) -> Self {
+        if !state.routing.enabled {
+            return Self::default();
+        }
         Self {
             rules: state.routing.clone(),
-            entries: if state.routing.enabled {
-                state.upstreams.clone()
-            } else {
-                Vec::new()
-            },
+            entries: state.upstreams.clone(),
         }
     }
 
     fn matches(&self, state: &State) -> bool {
+        // Disabled profiles are drafts. Their membership can change without a cutover.
+        if !state.routing.enabled {
+            return !self.rules.enabled;
+        }
         self.rules == state.routing
-            && (!self.rules.enabled
-                || self
-                    .entries
-                    .iter()
-                    .map(|e| (&e.name, &e.uri))
-                    .eq(state.upstreams.iter().map(|e| (&e.name, &e.uri))))
+            && self
+                .entries
+                .iter()
+                .map(|e| (&e.name, &e.uri))
+                .eq(state.upstreams.iter().map(|e| (&e.name, &e.uri)))
     }
 }
 
