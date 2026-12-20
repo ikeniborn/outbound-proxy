@@ -192,7 +192,7 @@ impl Directory {
             .ok_or(Error::InvalidGeneration)?;
         let mut bytes = Zeroizing::new(Vec::new());
         file.read_to_end(&mut bytes)?;
-        crate::catalog::decode(&bytes)
+        crate::catalog::decode_stored(&bytes)
     }
 
     fn fresh(&self) -> Result<bool, Error> {
@@ -256,6 +256,10 @@ impl Store {
     }
 
     pub fn read(&self, id: &str) -> Result<State, Error> {
+        Ok(self.read_stored(id)?.with_inherited_dns())
+    }
+
+    pub(crate) fn read_stored(&self, id: &str) -> Result<State, Error> {
         self.root.directory(&generation(id)?)?.state()
     }
 

@@ -417,7 +417,7 @@ impl Host<'_> {
             restore,
         )?;
         if config.gateway.is_some() {
-            if legacy.is_none() {
+            if legacy.is_none() || restore.is_some() {
                 self.verify_gateway_ready(config, &cookie, gateway, catalog.view.enabled)?;
             }
             let id = self.compose(config, &["ps", "-q", "gateway"])?;
@@ -783,9 +783,6 @@ pub fn execute(
                 return Err(CHANGED);
             }
         }
-        if let Some(prior) = expected.as_ref() {
-            journal.remember_preference(&record, prior)?;
-        }
         let mut gateway = None;
         if let Some(model) = std::iter::once(&candidate)
             .chain(active)
@@ -801,6 +798,13 @@ pub fn execute(
             if candidate.gateway.is_some() {
                 gateway = Some(current);
             }
+        }
+        if let Some(prior) = expected.as_ref() {
+            journal.remember_preference(
+                &record,
+                prior,
+                gateway.as_ref().is_some_and(|g| g.enabled),
+            )?;
         }
         host.start(&candidate, expected.as_ref(), None, gateway.as_ref())?;
         let mut committed = record.clone();

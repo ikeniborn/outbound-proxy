@@ -708,7 +708,12 @@ fn begin(
         }
     }
     let source = store.current()?;
-    let mut state = store.read(&source)?;
+    // Boot normalization and the installer's Docker repair must not add
+    // DNS fields that the previous image cannot read during rollback.
+    let mut state = match action {
+        Action::Boot | Action::Recover | Action::Docker(_) => store.read_stored(&source)?,
+        _ => store.read(&source)?,
+    };
     let mut effect = None;
     let mut verify = false;
     let mut publish = true;
@@ -1400,6 +1405,29 @@ mod tests {
         assert!(f.owner.run(Action::Status).await.unwrap().profile_ready());
         remove(Ok(false)).await.unwrap();
         assert!(!f.owner.run(Action::Status).await.unwrap().profile_ready());
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn normalizing_docker_at_boot_keeps_legacy_profiles_readable_on_rollback() {
+        let f = Fixture::new().await;
+        let catalog = f._root.path().join("catalog");
+        {
+            let store = Store::open(&catalog).unwrap();
+            let mut state = store.load().unwrap();
+            state.docker = true;
+            state.upstreams[0].dns.block_dot = true;
+            state.routing = gateway_api::Routing::legacy_vpn(vec!["selected".into()]);
+            store.commit(&store.stage(&state).unwrap()).unwrap();
+        }
+        let view = f.owner.run(Action::Boot).await.unwrap();
+        assert!(!view.docker && view.running);
+        let routing = view.routing.unwrap();
+        assert!(routing.routing.profiles[0].dns.as_ref().unwrap().block_dot);
+        let raw = std::fs::read(catalog.join(routing.generation).join("state.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["docker"], false);
+        assert!(saved["routing"]["profiles"][0].get("dns").is_none());
         f.owner.shutdown().await;
     }
 

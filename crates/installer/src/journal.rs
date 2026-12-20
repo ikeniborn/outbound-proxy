@@ -224,6 +224,8 @@ pub(crate) struct ClientRestore {
     original: String,
     normalized: Option<String>,
     catalog: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migrated_catalog: Option<[u8; 32]>,
 }
 
 impl ClientRestore {
@@ -260,7 +262,12 @@ impl Journal {
         publish(file, &self.preference())
     }
 
-    pub(crate) fn remember_preference(&self, record: &Deployment, prior: &Evidence) -> Result<()> {
+    pub(crate) fn remember_preference(
+        &self,
+        record: &Deployment,
+        prior: &Evidence,
+        gateway_enabled: bool,
+    ) -> Result<()> {
         if prior.view.docker
             && record.active.as_ref().is_some_and(|c| c.clients)
             && record.pending.as_ref().is_some_and(|c| !c.clients)
@@ -270,6 +277,11 @@ impl Journal {
                 original: prior.generation.clone(),
                 normalized: None,
                 catalog: prior.without_docker()?,
+                migrated_catalog: prior
+                    .default_profile
+                    .filter(|_| gateway_enabled)
+                    .map(|credentials| prior.preference_fingerprint(credentials))
+                    .transpose()?,
             })?;
         }
         Ok(())
@@ -294,14 +306,17 @@ impl Journal {
         }
         if marker.normalized.is_none() {
             let live = read_live()?;
+            let catalog = live.without_docker()?;
             if live.view.docker
                 || live.generation == marker.original
-                || live.without_docker()? != marker.catalog
+                || (catalog != marker.catalog && marker.migrated_catalog != Some(catalog))
             {
                 self.clear_preference()?;
                 return Ok(None);
             }
             // Pin before restarting the old service. A later manual off creates a different generation.
+            marker.catalog = catalog;
+            marker.migrated_catalog = None;
             marker.normalized = Some(live.generation);
             self.save_preference(&marker)?;
         }

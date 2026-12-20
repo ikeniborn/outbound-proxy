@@ -119,10 +119,14 @@ impl Evidence {
 
     /// Bind the whole catalog except the one preference normalized on boot.
     pub(crate) fn without_docker(&self) -> Result<[u8; 32]> {
+        self.preference_fingerprint(self.credentials)
+    }
+
+    pub(crate) fn preference_fingerprint(&self, credentials: [u8; 32]) -> Result<[u8; 32]> {
         let mut view = serde_json::to_value(&self.view)?;
         view["docker"] = false.into();
         let mut hash = Sha256::new();
-        hash.update(self.credentials);
+        hash.update(credentials);
         hash.update(serde_json::to_vec(&view)?);
         Ok(hash.finalize().into())
     }

@@ -788,7 +788,7 @@ impl Runner for Fixture {
                             self.live.borrow_mut()["docker"] = false.into();
                             self.generation.set("normalized");
                         }
-                        if failure.starts_with("profile-upgrade") && next.port == 19999 {
+                        if failure.starts_with("profile-upgrade") && (next.port == 19999 || !next.clients && failure == "profile-upgrade-interruption") {
                             let mut live = self.live.borrow_mut();
                             live["routing"] = json!({"enabled":true,"profiles":[
                                 {"name":"Default","domains":["*"],"upstreams":["one"]}
@@ -809,7 +809,7 @@ impl Runner for Fixture {
                             }
                         }
                         *self.running.borrow_mut() = Some(next);
-                        if failure == "interrupt-clients" {
+                        if failure == "interrupt-clients" || failure == "profile-upgrade-interruption" {
                             panic!("simulated interruption after normalization");
                         }
                         self.volume.set(true);
@@ -2272,6 +2272,31 @@ fn gateway_readiness_allows_startup_delay_and_explicitly_disabled_forwarding() {
         drop(events);
         f.action(&["restore-lan"]).unwrap();
         assert!(!f.gateway_stopped.get());
+    }
+}
+
+#[test]
+fn recovering_a_legacy_gateway_migration_preserves_docker_opt_in() {
+    for changed in [false, true] {
+        let f = client_fixture();
+        f.action(&WG_REQUEST).unwrap();
+        revoke(&f);
+        f.failure.set("profile-upgrade-interruption");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.action(&DISCONNECT)))
+                .is_err()
+        );
+        assert_eq!(f.live.borrow()["docker"], false);
+        assert_eq!(f.live.borrow()["routing"]["enabled"], true);
+        if changed {
+            f.generation.set("edited");
+            f.live.borrow_mut()["routing"]["profiles"][0]["domains"] = json!(["later.example"]);
+        }
+        f.failure.set("profile-upgrade-recover");
+        f.action(&["restore-lan"]).unwrap();
+        assert_eq!(f.live.borrow()["docker"], !changed);
+        assert_eq!(f.docker_on.get(), usize::from(!changed));
+        assert!(f.record().pending.is_none());
     }
 }
 
