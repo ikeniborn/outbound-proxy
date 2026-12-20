@@ -47,8 +47,11 @@ pub struct DnsRules {
 }
 
 fn domain(name: &str) -> bool {
+    name.contains('.') && domain_suffix(name)
+}
+
+pub(crate) fn domain_suffix(name: &str) -> bool {
     name.len() <= 253
-        && name.contains('.')
         && name
             .rsplit('.')
             .next()

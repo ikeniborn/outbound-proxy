@@ -31,7 +31,7 @@ A rejected selection leaves the previous route intact. A successful switch can c
 | Operation | Effect |
 | --- | --- |
 | `list`, `status`, `ui` | Read the redacted view or print the local panel URL. |
-| `add NAME`, `update NAME` | Enter the URI interactively. Leave an update blank to keep the saved URI. |
+| `add NAME`, `update NAME` | With [domain rules](#configure-routing-profiles) on, supply `--profile PROFILE` when adding. Enter the URI interactively. Leave an update blank to keep the saved URI. |
 | `update NAME --new-name NEW_NAME` | Rename the entry. Submit a blank line at the URI prompt to keep credentials. |
 | `priority NAME POSITION` | Move an entry to a one-based position in the saved order. |
 | `check NAME`, `use NAME`, `remove NAME` | Validate a route, select it or remove a nonselected entry. Select a replacement before removing the current entry. |
@@ -75,10 +75,48 @@ VLESS carries the existing HTTP, CONNECT and gateway TCP paths. It adds no UDP l
 
 Xray receives the settings on standard input. Concurrent streams for one link share a private Unix socket and process.
 The process ends after its last stream closes. A new process adds setup time to the next connection.
-If the helper fails, the request fails. No direct route is configured.
+If the helper fails, the PROXY request fails without a direct retry.
 
 Before downgrading to an HTTPS-only build, select an HTTPS route and remove VLESS entries.
 Keep a private pre-change catalog backup. Older builds reject catalogs containing VLESS links.
+
+## Configure routing profiles
+
+Domain rules are off by default, including after an upgrade. The service uses the selected upstream until you enable rules. Every VPN device, published host or LAN endpoint and Docker bridge client then uses the same profiles.
+
+1. Open **Forwarding → Routing profiles**. Select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
+2. Enter one domain per line. For example, enter `example.org` in **Work** and `*.ru` in **Regional**.
+3. Under **Upstreams**, assign each catalog entry to one profile. Assign multiple entries to **Work** for redundancy. Use **Priority** in the catalog to order them.
+4. Select **Enable domain rules** and **Save routing**. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Saving drafts while rules are off keeps connections open. After a conflicting or uncertain save, reopen the dialog and check the saved rules.
+5. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
+
+| Destination | Route with these rules enabled |
+| --- | --- |
+| `example.org`, `api.example.org` | An available member of Work |
+| `home.ru` | An available member of Regional |
+| `badexample.org`, an IP address or an unreadable VPN name | DIRECT from the service |
+
+To proxy all remaining traffic, add `*` on its own line to one profile. Use `*` as the only rule to send all permitted forwarding traffic through that profile. Do not enter `*.*`.
+
+For example, add a third profile named **Default** with `*`. Work and Regional keep their domains. Default handles other names, IP addresses and unknown VPN names. Without `*`, these use DIRECT. An unavailable Work profile still fails its requests. The service never retries those requests through Default.
+
+The panel allows up to 32 profiles. Each accepts 128 ASCII or Punycode domains and up to 8,192 domain bytes. Case, a trailing dot and a leading `*.` do not change the match. A rule includes the name and its subdomains. Adding `home.ru` and `*.ru` together fails in either order, even in different profiles.
+
+When rules are enabled, choose a profile in **Add upstream**. The service saves the new upstream and its membership together. The equivalent CLI command for a profile named Work is
+
+```bash
+sudo docker exec -it outbound-proxy-proxy-1 outbound-proxy add reserve --profile Work
+```
+
+A rename preserves membership. Removing the last member leaves the rule in place. An empty or unreachable profile fails matching requests. The service tries only members of that profile. It prefers entries without known failures in catalog order. Setup can retry before application data is sent. The service never replays an HTTP request or falls back to DIRECT on proxy failure.
+
+Open **Recent routing errors** in the routing dialog. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Reopen to refresh. A service restart clears the log. It excludes request paths, bodies, headers and credentials.
+
+**DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
+
+DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. VPN DNS keeps the selected upstream and its encrypted resolver policy. The HTTP proxy resolves DIRECT names from the service network.
+
+To restore the selected upstream for all requests, clear **Enable domain rules** and save. Before downgrading to a build without routing support, also unassign the upstreams and remove all profiles. Save and reopen the dialog to confirm it is empty.
 
 ## Read upstream traffic
 
@@ -87,7 +125,7 @@ Keep the panel visible for two readings, normally 15 seconds apart. Each graph c
 A dash means the panel lacks two reliable samples. Zero means no bytes moved during the interval.
 Hiding the tab, a failed read, a counter decrease or a 30-second gap resets the rate history.
 
-Counters include proxy headers, tunnel data and route checks that use the forwarding stream.
+Counters include proxy headers, tunnel data and route checks that use the forwarding stream. DIRECT traffic contributes only to applicable device counters.
 They exclude outer transport overhead. They measure actual use, including gateway traffic.
 The graphs generate no speed-test traffic. Totals reset after restart, removal or link replacement.
 
@@ -232,7 +270,7 @@ If a CLI action or failover selects another upstream, the next successful status
 The check does not change automatic failover, the upstream list's health measurements or the device configuration.
 
 To test a phone, enable its tunnel on mobile data and make a fresh DNS lookup and HTTPS request.
-Compare the phone's exit address with the server result at the same destination. A recent handshake alone cannot establish that the phone can reach a website.
+With domain rules off, compare the phone's exit address with the server result at the same destination. With rules on, check the route for that destination. DIRECT or another profile can use a different exit address. A recent handshake alone cannot establish that the phone can reach a website.
 
 ### Check a device for DNS leaks
 
@@ -262,7 +300,7 @@ The virtual resolver at `10.83.0.1` accepts DNS over UDP or TCP port 53.
 By default the proxy requests CONNECT to `1.1.1.1:443` through the selected upstream and verifies TLS for `cloudflare-dns.com`.
 [VPN DNS settings](#configure-vpn-dns) can select a different encrypted resolver. Deployment exclusions apply to both groups.
 
-New requests follow the committed upstream and configured failover policy. A switch can close existing streams. Keep the same profile.
+New TCP connections follow the [shared domain rules](#configure-routing-profiles) when enabled. Route changes can close existing streams. Keep the same WireGuard configuration.
 If forwarding or its verified route is unavailable, tunneled requests fail without a direct fallback.
 The gateway cannot enforce policy on a disconnected client or traffic the client OS excludes from the tunnel.
 
@@ -285,12 +323,13 @@ For VLESS, CONNECT measures a complete HTTPS probe through the route to `example
 For HTTPS, a successful CONNECT response marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
 
 The image supplies unprivileged ping where the kernel permits it. A blocked or missing echo result does not invalidate CONNECT.
-Monitoring never changes the selected route. Results stay in memory and disappear at restart.
+Monitoring informs profile member selection. The saved global selection stays unchanged. Results stay in memory and disappear at restart.
 
 ## Automatic failover
 
 Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
-New entries go last. Reordering preserves the current connection and selection.
+New entries go last. Reordering preserves the saved selection. With domain rules enabled, it can close active connections.
+Automatic failover controls the selected upstream, including VPN DNS. Domain profiles independently choose among their own members.
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.

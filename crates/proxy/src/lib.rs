@@ -6,6 +6,7 @@ pub mod doh;
 pub mod failover;
 pub mod forward;
 pub mod health;
+mod hostname;
 mod internet;
 pub mod network;
 pub mod operations;
@@ -39,6 +40,7 @@ pub enum Error {
     Duplicate,
     UnknownSelection,
     MissingSelection,
+    MissingProfile,
     InvalidGeneration,
     InvalidPending,
     ChangeFailed,
@@ -70,6 +72,7 @@ impl std::fmt::Display for Error {
             Self::InvalidUri => "Invalid HTTPS or VLESS URI",
             Self::Duplicate => "Duplicate upstream name or endpoint",
             Self::UnknownSelection => "Selected upstream must be in the catalog",
+            Self::MissingProfile => "Choose an existing routing profile with --profile",
             Self::MissingSelection => "Select an upstream before enabling forwarding",
             Self::InvalidGeneration => "Invalid proxy generation",
             Self::InvalidPending => "Invalid pending service operation",

@@ -929,3 +929,196 @@ async fn stream_counters_follow_the_endpoint_while_a_tunnel_is_open() {
     assert_eq!(after[1].rx_bytes, initial[0].rx_bytes + 1);
     assert_eq!(after[1].tx_bytes, initial[0].tx_bytes + 1);
 }
+
+async fn profiled_lab(catch_all: bool) -> (Lab, TcpListener, TcpListener) {
+    // Lab releases its temporary port before boot binds the three forwarding addresses.
+    // Keep simultaneous profile fixtures from taking that port during setup.
+    static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _setup = SETUP.lock().await;
+    let server = listener().await;
+    let other = listener().await;
+    let lab = Lab::new(true).await;
+    lab.seed(
+        vec![entry("one", &other), entry("two", &server)],
+        "one",
+        true,
+    );
+    {
+        let store = lab.store();
+        let mut state = store.load().unwrap();
+        state.routing = serde_json::from_value(json!({
+            "enabled":true, "profiles":[{"name":"work","upstreams":["two"],"domains":["example.com"]},
+                        {"name":"other","upstreams":["one"],"domains":["other.org"]},
+                        {"name":"empty","upstreams":[],"domains":["fail.example"]}]
+        }))
+        .unwrap();
+        if catch_all {
+            state.routing.profiles[0].domains.push("*".into());
+        }
+        store.commit(&store.stage(&state).unwrap()).unwrap();
+    }
+    assert!(lab.owner.run(Action::Boot).await.unwrap().running);
+    (lab, server, other)
+}
+
+#[tokio::test]
+async fn published_and_docker_share_profiles_and_direct_denies_local_networks() {
+    within(async {
+        let (lab, upstream, other) = profiled_lab(false).await;
+        let origin = listener().await;
+        let addr = origin.local_addr().unwrap();
+        let request = format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let mut local = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+        local.write_all(request.as_bytes()).await.unwrap();
+        assert!(head(&mut local).await.starts_with("HTTP/1.1 502"));
+        quiet(&upstream).await;
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.1.5:0".parse().unwrap()).unwrap();
+        let mut client = socket
+            .connect(format!("127.0.1.2:{}", lab.port).parse().unwrap())
+            .await
+            .unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: other.org\r\n\r\n")
+            .await
+            .unwrap();
+        let mut proxy = lab.receive(&upstream).await;
+        proxy
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            .await
+            .unwrap();
+        proxy.flush().await.unwrap();
+        assert!(head(&mut client).await.starts_with("HTTP/1.1 403"));
+        quiet(&origin).await;
+
+        let mut local = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+        local
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: other.org\r\n\r\n")
+            .await
+            .unwrap();
+        lab.receive(&upstream).await;
+        let mut local = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+        local
+            .write_all(b"CONNECT fail.example:443 HTTP/1.1\r\nHost: fail.example\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(head(&mut local).await.starts_with("HTTP/1.1 502"));
+        quiet(&other).await;
+        quiet(&upstream).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Requires 93.184.216.34 on loopback in an isolated network namespace"]
+async fn direct_namespace_http_and_connect_use_origin_without_proxy_credentials() {
+    within(async {
+        let (lab, upstream, other) = profiled_lab(false).await;
+        let origin = TcpListener::bind("93.184.216.34:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let mut client = TcpStream::connect(("127.0.0.2",lab.port)).await.unwrap();
+        client.write_all(format!("GET http://{addr}/p?q=1 HTTP/1.1\r\nHost: ignored\r\nProxy-Authorization: Basic secret\r\n\r\n").as_bytes()).await.unwrap();
+        let mut tcp = origin.accept().await.unwrap().0;
+        let headers = head(&mut tcp).await.to_ascii_lowercase();
+        assert!(headers.starts_with("get /p?q=1 http/1.1\r\n"));
+        assert!(headers.contains(&format!("host: {addr}")));
+        assert!(!headers.contains("authorization"));
+        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+        assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+        let mut payload = [0;2];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload,b"ok");
+        let mut client = TcpStream::connect(("127.0.0.2",lab.port)).await.unwrap();
+        client.write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\nProxy-Authorization: Basic secret\r\n\r\nab").as_bytes()).await.unwrap();
+        let mut tcp = origin.accept().await.unwrap().0;
+        assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+        tcp.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload,b"ab");
+        tcp.write_all(b"cd").await.unwrap();
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload,b"cd");
+        quiet(&other).await;
+        quiet(&upstream).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn live_profiles_move_http_to_a_healthy_member_without_replaying_the_body() {
+    within(async {
+        let (lab, primary, outside) = profiled_lab(false).await;
+        let reserve = listener().await;
+        lab.owner.run(Action::AddToProfile(entry("reserve",&reserve),"work".into())).await.unwrap();
+        let send = async || {
+            let mut client = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+            client.write_all(b"POST http://a.example.com/test HTTP/1.1\r\nHost: other.org\r\nContent-Length: 3\r\n\r\nabc").await.unwrap();
+            client
+        };
+        let receive = async |listener: &TcpListener, status: u16| {
+            let mut proxy = lab.ca.server("127.0.0.1").accept(listener.accept().await.unwrap().0).await.unwrap();
+            let headers = head(&mut proxy).await;
+            assert!(headers.starts_with("POST http://a.example.com/test HTTP/1.1"));
+            assert!(authenticated(&headers));
+            let mut body = [0;3];
+            proxy.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body,b"abc");
+            proxy.write_all(format!("HTTP/1.1 {status} Reply\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            proxy.flush().await.unwrap();
+        };
+        let mut first = send().await;
+        receive(&primary,502).await;
+        assert!(head(&mut first).await.starts_with("HTTP/1.1 502"));
+        quiet(&reserve).await;
+        let mut second = send().await;
+        receive(&reserve,200).await;
+        assert!(head(&mut second).await.starts_with("HTTP/1.1 200"));
+        lab.owner.run(Action::Remove("reserve".into())).await.unwrap();
+        let mut third = send().await;
+        receive(&primary,200).await;
+        assert!(head(&mut third).await.starts_with("HTTP/1.1 200"));
+        quiet(&outside).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn catch_all_on_published_and_docker_never_overrides_a_failing_specific_profile() {
+    within(async {
+        let (lab, reserve, selected) = profiled_lab(true).await;
+        for docker in [false, true] {
+            let mut client = if docker {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind("127.0.1.5:0".parse().unwrap()).unwrap();
+                socket
+                    .connect(format!("127.0.1.2:{}", lab.port).parse().unwrap())
+                    .await
+                    .unwrap()
+            } else {
+                TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap()
+            };
+            client
+                .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: other.org\r\n\r\n")
+                .await
+                .unwrap();
+            let mut proxy = lab
+                .ca
+                .server("127.0.0.1")
+                .accept(reserve.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let headers = head(&mut proxy).await;
+            assert!(headers.starts_with("CONNECT 93.184.216.34:443 HTTP/1.1"));
+            assert!(authenticated(&headers));
+            proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            proxy.flush().await.unwrap();
+            assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+        }
+        let mut client = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+        client
+            .write_all(b"CONNECT fail.example:443 HTTP/1.1\r\nHost: fail.example\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(head(&mut client).await.starts_with("HTTP/1.1 502"));
+        quiet(&reserve).await;
+        quiet(&selected).await;
+    })
+    .await;
+}

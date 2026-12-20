@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex, Weak,
     },
     task::{Context, Poll},
@@ -51,6 +51,7 @@ impl Channels {
 
 #[derive(Default)]
 pub(crate) struct Channel {
+    unavailable: AtomicBool,
     rx: AtomicU64,
     tx: AtomicU64,
     helper: tokio::sync::Mutex<Weak<Helper>>,
@@ -102,6 +103,14 @@ fn config(endpoint: &Vless, path: &std::path::Path) -> serde_json::Value {
 }
 
 impl Channel {
+    pub(crate) fn observed(&self, available: bool) {
+        self.unavailable.store(!available, Relaxed);
+    }
+
+    pub(crate) fn unavailable(&self) -> bool {
+        self.unavailable.load(Relaxed)
+    }
+
     pub fn totals(&self) -> (u64, u64) {
         (self.rx.load(Relaxed), self.tx.load(Relaxed))
     }
@@ -121,7 +130,7 @@ impl Channel {
         drop(slot);
         Ok(Stream {
             io: Box::new(socket),
-            channel: self,
+            channel: Some(self),
             _helper: Some(helper),
         })
     }
@@ -166,18 +175,26 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Io for T {}
 
 pub(crate) struct Stream {
     io: Box<dyn Io>,
-    channel: Arc<Channel>,
+    channel: Option<Arc<Channel>>,
     _helper: Option<Arc<Helper>>,
 }
 
 impl Stream {
+    pub fn direct(io: tokio::net::TcpStream) -> Self {
+        Self {
+            io: Box::new(io),
+            channel: None,
+            _helper: None,
+        }
+    }
+
     pub fn https(
         io: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
         channel: Arc<Channel>,
     ) -> Self {
         Self {
             io: Box::new(io),
-            channel,
+            channel: Some(channel),
             _helper: None,
         }
     }
@@ -191,9 +208,11 @@ impl AsyncRead for Stream {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         std::task::ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
-        self.channel
-            .rx
-            .fetch_add((buf.filled().len() - before) as u64, Relaxed);
+        if let Some(channel) = &self.channel {
+            channel
+                .rx
+                .fetch_add((buf.filled().len() - before) as u64, Relaxed);
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -204,7 +223,9 @@ impl AsyncWrite for Stream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let n = std::task::ready!(Pin::new(&mut self.io).poll_write(cx, buf))?;
-        self.channel.tx.fetch_add(n as u64, Relaxed);
+        if let Some(channel) = &self.channel {
+            channel.tx.fetch_add(n as u64, Relaxed);
+        }
         Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
