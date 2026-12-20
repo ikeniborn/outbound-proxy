@@ -153,7 +153,7 @@ async fn absent_installation_is_distinct_from_a_missing_service() {
     assert_eq!(state["forwarding"], false);
     assert_eq!(state["selected"], "selected");
     assert!((1790..=1800).contains(&state["session_remaining_secs"].as_u64().unwrap()));
-    raw(&f.panel, &post("wireguard", &f.auth, CHANGE), 503).await;
+    raw(&f.panel, &post("wireguard", &f.auth, CHANGE), 409).await;
     let state = raw(
         &f.panel,
         &post("action", &f.auth, r#"{"action":"disable"}"#),
@@ -462,10 +462,14 @@ async fn profile_dns_edits_are_private_generation_bound_and_independent() {
     raw(&f.panel, &save_routing(&routing), 400).await;
     routing["routing"]["profiles"][0]["dns"] = first["rules"].clone();
     routing["routing"]["enabled"] = json!(false);
-    raw(&f.panel, &save_routing(&routing), 200).await;
-    let restored = f.get(503).await["dns_settings"][0].clone();
-    assert_eq!(restored["upstream"], "selected");
-    assert_eq!(restored["rules"], legacy["rules"]);
+    // Loss of the final route must fail closed when gateway status is unknown.
+    raw(&f.panel, &save_routing(&routing), 503).await;
+    assert_eq!(f.get(503).await["dns_settings"][0]["rules"], first["rules"]);
+    let state = Store::open(f.dir.path().join("catalog"))
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(state.upstreams[0].dns.is_default());
 }
 
 #[test]
@@ -484,4 +488,31 @@ fn legacy_profiles_keep_their_resolver_across_selection_changes() {
         assert_eq!(serde_json::to_value(p.dns).unwrap(), policy);
     }
     assert!(saved.upstreams[1].dns.is_default());
+}
+
+#[tokio::test]
+async fn cannot_start_gateway_until_a_profile_has_both_domains_and_members() {
+    use serde_json::json;
+    let f = Fixture::new(true).await;
+    let enable = post("wireguard", &f.auth, CHANGE);
+    for (enabled, domains, ready) in [
+        (false, json!(["*"]), false),
+        (true, json!([]), false),
+        (true, json!(["*"]), true),
+    ] {
+        let view = f.get(503).await;
+        let payload = json!({"generation":view["dns_settings"][0]["generation"],"routing":{
+            "enabled":enabled,"profiles":[{"name":"profile","domains":domains,"upstreams":["selected"]}]}});
+        raw(
+            &f.panel,
+            &post("routing", &f.auth, &payload.to_string()),
+            200,
+        )
+        .await;
+        assert_eq!(f.get(503).await["profile_ready"], ready);
+        // Only a valid profile can reach this fixture's unavailable gateway socket.
+        raw(&f.panel, &enable, if ready { 503 } else { 409 }).await;
+    }
+    let off = post("wireguard", &f.auth, &CHANGE.replace("true", "false"));
+    raw(&f.panel, &off, 503).await;
 }

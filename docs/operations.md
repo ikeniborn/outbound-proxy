@@ -88,10 +88,10 @@ Keep a private pre-change catalog backup. Older builds reject catalogs containin
 
 ## Configure routing profiles
 
-Domain rules are off by default, including after an upgrade. The service uses the selected upstream until you enable rules. Every VPN device, published host or LAN endpoint and Docker bridge client then uses the same profiles.
+New installations start with domain rules off. Published endpoints and Docker clients use the selected upstream until you enable rules. All inputs then use the same profiles. WireGuard requires enabled rules and at least one profile with both a domain or `*` and an upstream. A temporary outage does not remove a configured member.
 
 1. In **Routing profiles**, select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
-2. Separate domains with commas or new lines. For example, enter `example.org` in **Work**. Select one or more upstreams and choose **Save profile**.
+2. Separate domains with commas or new lines. For example, enter `example.org` in **Work**. Select one or more upstreams. With WireGuard installed, set [VPN DNS](#configure-vpn-dns) in the same editor. Choose **Save profile**.
 3. Save **Regional** separately with `*.ru`. Assign every remaining upstream to a profile. To transfer an upstream, edit its destination profile, select the upstream and confirm the move. A profile without members retains its rules and fails matching requests.
 4. Click **Domain rules off** to turn the rules on. Confirm the change. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Drafts saved while rules are off keep connections open. After a conflict, cancel the edit and select **Refresh profiles** before retrying.
 5. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
@@ -138,7 +138,9 @@ DIRECT uses permitted public IPv4 TCP from the service. The device still sends t
 
 **Before upgrading**, back up the private catalog. Versions through v0.7.0 reject saved profile DNS fields. Disabling domain rules preserves these fields. Before a downgrade, check catalog compatibility and preserve current credentials and device data. Restore a compatible snapshot only after reconciling later changes.
 
-To restore the selected upstream for all requests, click **Domain rules on** and confirm. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
+If an older installation has WireGuard on without a usable profile, startup creates **Default** with `*` and every upstream in catalog order. It keeps existing usable profiles unchanged. Before replacing inactive profiles it saves their rules in the private catalog as `routing-before-generation-<id>.json`. Keep that file private. If the catalog is empty, device traffic stays blocked. Add an upstream, save a profile and enable the rules.
+
+To return published endpoints and Docker clients to the selected upstream, click **Domain rules on**. If WireGuard is on, disabling rules or removing the last usable profile requires confirmation. Cancel to leave both settings unchanged. Confirm to disconnect every device before saving. CLI users must stop WireGuard from the panel first. If the save then fails, check both settings before retrying. WireGuard stays off until you enable it again. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
 
 ## Read domain analytics
 
@@ -154,7 +156,7 @@ If setup fails through one upstream and succeeds through a backup, the first row
 
 Counts cover completed setup attempts for VPN TCP and CONNECT, and responses or forwarding errors for ordinary HTTP.
 A refused tunnel, a setup failure or HTTP 403, 407 or 5xx counts as an error. Success does not guarantee a completed download.
-DNS, health checks and internal probes are excluded. With rules off, VPN skips name inspection. Hidden or missing VPN names appear as **Unknown name**.
+DNS, health checks and internal probes are excluded. Hidden or missing VPN names appear as **Unknown name**.
 
 **Anyone with panel access can see recent destinations.** Keep access private.
 The service collects data even when the block is closed. It keeps up to 500 recently used routes in memory for a rolling 24 hours.
@@ -175,11 +177,11 @@ The graphs generate no speed-test traffic. Totals reset after restart, removal o
 ## Connect one WireGuard device
 
 1. On the host, open [the local panel](http://127.0.0.1:18890/). Reload an older tab after an upgrade.
-2. Check the selected upstream and select **Enable forwarding** if needed. Under **WireGuard**, verify the public endpoint and turn the gateway on.
+2. Check the selected upstream and select **Enable forwarding** if needed. [Configure a routing profile](#configure-routing-profiles) with at least one domain and one upstream. Enable domain rules. Under **WireGuard**, verify the public endpoint and turn the gateway on.
 3. Choose **Add device**. Enter a unique name of 1–64 characters and confirm. Use a separate device record for each client.
 4. In the WireGuard app, scan the QR code or import `outbound.conf` from **Download .conf**. Both contain the same private key.
 5. To display the QR code again, save the file in private storage. Close the dialog and remove unneeded copies securely. Connect with application proxy settings off.
-6. From a different network, test a new DNS lookup and HTTPS request. Compare the public address with a request through the selected proxy to the same destination.
+6. From a different network, test a new DNS lookup and HTTPS request. Compare the observed exit with the routing profile for that destination.
 
 The card follows **Forwarding** when the [Linux gateway](container-install.md#install-the-optional-wireguard-gateway) is installed.
 For the managed site, follow the [MiniPC procedure](legacy-minipc.md#operate-the-wireguard-deployment).
@@ -247,14 +249,14 @@ Each direction uses its own vertical scale. Compare the numbers when comparing s
 
 ### Configure VPN DNS
 
-Open **WireGuard → Configure DNS**. With domain rules on, select a profile. Its members share one encrypted DNS policy. With rules off, select an upstream. These settings apply to all devices using the VPN resolver.
+Open **Routing profiles → Edit → VPN DNS**. Each profile has one encrypted DNS policy shared by all its members. These settings apply to all devices using the VPN resolver.
 
 | Domain rules | Query | Resolver path |
 |---|---|---|
 | `ru` contains `*.ru`, `notru` contains `*` | `home.ru` | Use the provider and members of `ru`. |
 | Same profiles | `example.com` | Use the provider and members of `notru`. |
 | No matching suffix and no `*` | Any unmatched name | Use Cloudflare DoH directly from the service. Cloudflare sees the service address. |
-| Disabled | Any name | Use the selected upstream and its saved DNS policy. |
+| Disabled | Any name | WireGuard cannot start. |
 
 The proxy matches the DNS question first. Split DNS then chooses a provider within the matching profile. The DNS query and the later TCP connection make separate decisions. A change in availability can select a different member. Hidden or different TLS names can also select a different profile.
 
@@ -271,7 +273,7 @@ Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolve
 | Smart DNS | All, using your Smart DNS subscription | None |
 | Split | Listed names and their subdomains | Cloudflare over HTTPS |
 
-1. Select the profile or upstream in the DNS dialog. This only selects the settings to edit. It leaves forwarding on its current route.
+1. Edit the profile whose domains need this policy. Check its domains and upstreams.
 2. Choose a policy. Custom and Smart DNS use the same transport. A provider must offer the Smart DNS service and authorize your exit IP if required.
 3. For a provider, choose [DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) on port 443 at `/dns-query` or [DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858.html) on port 853.
    Enter its TLS hostname and one to three distinct public IPv4 addresses for that name. Use no URL, token or password.
@@ -281,14 +283,13 @@ Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolve
    The proxy matches the original question by whole labels. Add separate domains used by the app as needed.
 5. Optionally block device TCP connections to port 853. This also blocks unrelated services on that port.
    With rules on, a block applies to the matched profile. If any profile blocks port 853, the proxy also blocks that port for hidden names. The proxy can still contact the configured DNS over TLS provider.
-6. Save and review the active summary. Changing active settings closes VPN streams and pooled DNS connections.
-   Applications must reconnect. With rules off, editing a reserve leaves current sessions open. Ordinary proxy connections continue.
+6. Choose **Save profile** and check its summary. Changing only active DNS settings closes VPN streams and pooled DNS connections.
+   Applications must reconnect. Saving an inactive draft keeps current sessions open. Ordinary proxy connections continue.
    If another tab changes the catalog, reopen the dialog. After an uncertain save, reload before retrying.
 
 Provider requests use fresh encrypted connections. On transport or verification failure the proxy can try another listed address in order.
 A matching DNS reply, including a negative answer, ends the attempt. Neither group retries through the other or connects directly.
-With rules off, each upstream owns its policy. Changing its credentials keeps the policy. Removing the entry removes its policy.
-Manual selection switches the global route to the destination entry's policy. Configure reserves before switching.
+The global server check retains the selected upstream’s legacy policy. Selecting another upstream leaves profile policies unchanged.
 With WireGuard installed, [automatic failover](#automatic-failover) requires identical policies, including address and domain order.
 
 ### Check internet from the WireGuard card
@@ -327,7 +328,7 @@ If a CLI action or failover selects another upstream, the next successful status
 The check does not change automatic failover, the upstream list's health measurements or the device configuration.
 
 To test a phone, enable its tunnel on mobile data and make a fresh DNS lookup and HTTPS request.
-With domain rules off, compare the phone's exit address with the server result at the same destination. With rules on, check the route for that destination. DIRECT or another profile can use a different exit address. A recent handshake alone cannot establish that the phone can reach a website.
+Check the phone’s exit address against the route for that destination. DIRECT or another profile can use a different exit address. A recent handshake alone cannot establish that the phone can reach a website.
 
 ### Check a device for DNS leaks
 
@@ -386,7 +387,7 @@ Monitoring informs profile member selection. The saved global selection stays un
 
 Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
 New entries go last. Reordering preserves the saved selection. With domain rules enabled, it can close active connections.
-Automatic failover controls the global selection. This includes VPN DNS only when domain rules are off. Domain profiles independently choose among their own members for TCP and DNS.
+Automatic failover controls the global selection for server checks and for proxy traffic with rules off. Domain profiles independently choose among their own members for TCP and DNS.
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.

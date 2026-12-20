@@ -104,10 +104,19 @@ pub(crate) struct Evidence {
     pub view: Catalog<Upstream>,
     pub profile_routing: bool,
     pub credentials: [u8; 32],
+    inherited_dns: Option<[u8; 32]>,
+    pub(crate) default_profile: Option<[u8; 32]>,
     pub generation: String,
 }
 
 impl Evidence {
+    pub(crate) fn matches_credentials(&self, live: &Self, migrate_vpn: bool) -> bool {
+        self.credentials == live.credentials
+            || (self.generation != live.generation
+                && (self.inherited_dns == Some(live.credentials)
+                    || (migrate_vpn && self.default_profile == Some(live.credentials))))
+    }
+
     /// Bind the whole catalog except the one preference normalized on boot.
     pub(crate) fn without_docker(&self) -> Result<[u8; 32]> {
         let mut view = serde_json::to_value(&self.view)?;
@@ -183,23 +192,57 @@ fn endpoint(entry: &Entry) -> Result<(Upstream, [u8; 32])> {
     ))
 }
 
+fn fingerprint(routing: &gateway_api::Routing, entries: &[Entry]) -> Result<[u8; 32]> {
+    let mut credentials = Sha256::new();
+    if !routing.is_empty() {
+        credentials.update(serde_json::to_vec(routing)?);
+        credentials.update([0]);
+    }
+    for entry in entries {
+        if !entry.dns.is_default() {
+            credentials.update(serde_json::to_vec(&entry.dns)?);
+            credentials.update([0]);
+        }
+        credentials.update(entry.uri.as_bytes());
+        credentials.update([0]);
+    }
+    Ok(credentials.finalize().into())
+}
+
 fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
     let state: Catalog<Entry> = serde_json::from_slice(data)?;
     if serde_json::to_value(&state)? != serde_json::from_slice::<serde_json::Value>(data)? {
         return Err(INVALID);
     }
     let mut endpoints = HashSet::new();
-    let mut credentials = Sha256::new();
     if !state
         .routing
         .valid(state.upstreams.iter().map(|e| e.name.as_str()))
     {
         return Err(INVALID);
     }
-    if !state.routing.is_empty() {
-        credentials.update(serde_json::to_vec(&state.routing)?);
-        credentials.update([0]);
+    // Keep the original fingerprint for offline backups. Predict only the
+    // exact private fields the new proxy can write on an upgrade.
+    let credentials = fingerprint(&state.routing, &state.upstreams)?;
+    let mut inherited = state.routing.clone();
+    if let Some(selected) = state
+        .upstreams
+        .iter()
+        .find(|e| Some(&e.name) == state.selected.as_ref())
+    {
+        inherited.inherit_dns(&selected.dns);
     }
+    let inherited_dns = (inherited != state.routing)
+        .then(|| fingerprint(&inherited, &state.upstreams))
+        .transpose()?;
+    let default_profile = if !state.routing.vpn_ready() && !state.upstreams.is_empty() {
+        let rules = gateway_api::Routing::legacy_vpn(
+            state.upstreams.iter().map(|e| e.name.clone()).collect(),
+        );
+        Some(fingerprint(&rules, &state.upstreams)?)
+    } else {
+        None
+    };
     let mut upstreams = Vec::new();
     for entry in state.upstreams {
         let (upstream, hash) = endpoint(&entry)?;
@@ -209,13 +252,6 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
         if !entry.dns.valid() {
             return Err(INVALID);
         }
-        if !entry.dns.is_default() {
-            // Include private DNS policy in restore evidence, never in the CLI projection.
-            credentials.update(serde_json::to_vec(&entry.dns)?);
-            credentials.update([0]);
-        }
-        credentials.update(entry.uri.as_bytes());
-        credentials.update([0]);
         upstreams.push(upstream);
     }
     let view = Catalog {
@@ -234,7 +270,9 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
     Ok(Evidence {
         profile_routing: state.routing.enabled,
         view,
-        credentials: credentials.finalize().into(),
+        credentials,
+        inherited_dns,
+        default_profile,
         generation: generation.into(),
     })
 }
@@ -528,6 +566,27 @@ pub fn snapshot(volume: &str, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn only_a_copy_of_the_selected_resolver_can_fill_a_legacy_profile() {
+        let policy =
+            serde_json::json!({"mode":"default","provider":null,"domains":[],"block_dot":true});
+        let mut data = serde_json::json!({
+            "selected":"one","enabled":true,"docker":false,"failover":false,"port":18888,"interval":60,
+            "upstreams":[{"name":"one","uri":"https://test:fixture@proxy.invalid","dns":policy}],
+            "routing":{"enabled":true,"profiles":[{"name":"work","domains":["example.org"],"upstreams":["one"]}]}
+        });
+        let read = |state: &serde_json::Value, id| {
+            decode(&serde_json::to_vec(state).unwrap(), id).unwrap()
+        };
+        let prior = read(&data, "old");
+        assert!(prior.default_profile.is_none());
+        data["routing"]["profiles"][0]["dns"] = policy;
+        assert!(prior.matches_credentials(&read(&data, "new"), false));
+        assert!(!prior.matches_credentials(&read(&data, "old"), true));
+        data["routing"]["profiles"][0]["dns"]["block_dot"] = false.into();
+        assert!(!prior.matches_credentials(&read(&data, "new"), true));
+    }
 
     #[test]
     fn routing_affects_restore_evidence_but_stays_out_of_the_public_view() {

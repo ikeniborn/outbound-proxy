@@ -25,6 +25,44 @@ fn suffix(domain: &str) -> &str {
 }
 
 impl Routing {
+    /// Preserve the v0.7 catalog shape until the next operator edit. A
+    /// missing policy inherits the selected resolver when the catalog loads.
+    pub fn legacy_vpn(upstreams: Vec<String>) -> Self {
+        Self {
+            enabled: true,
+            profiles: vec![Profile {
+                name: "Default".into(),
+                domains: vec!["*".into()],
+                upstreams,
+                dns: None,
+            }],
+        }
+    }
+
+    pub fn inherit_dns(&mut self, policy: &crate::DnsRules) {
+        if self.enabled {
+            for profile in &mut self.profiles {
+                profile.dns.get_or_insert_with(|| policy.clone());
+            }
+        }
+    }
+
+    pub fn vpn_ready(&self) -> bool {
+        self.enabled
+            && self
+                .profiles
+                .iter()
+                .any(|p| !p.domains.is_empty() && !p.upstreams.is_empty())
+    }
+
+    pub fn same_routes(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.profiles.len() == other.profiles.len()
+            && self.profiles.iter().zip(&other.profiles).all(|(a, b)| {
+                a.name == b.name && a.domains == b.domains && a.upstreams == b.upstreams
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.enabled && self.profiles.is_empty()
     }

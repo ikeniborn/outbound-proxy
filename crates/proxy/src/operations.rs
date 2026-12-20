@@ -112,6 +112,10 @@ pub struct View {
 }
 
 impl View {
+    pub(crate) fn profile_ready(&self) -> bool {
+        self.routing.as_ref().is_some_and(|r| r.routing.vpn_ready())
+    }
+
     fn read(store: &Store, routes: &Routes, state: &State) -> Result<Self, Error> {
         let network = &routes.network;
         let recovery_pending = store.pending()?.is_some();
@@ -193,6 +197,7 @@ pub struct Owner(Arc<Inner>);
 struct Inner {
     root: PathBuf,
     vpn_installed: bool,
+    vpn_transition: Arc<tokio::sync::Mutex<()>>,
     routes: Mutex<Option<Routes>>,
     schedule: watch::Sender<Schedule>,
     transport: Transport,
@@ -233,6 +238,7 @@ impl Owner {
         Self(Arc::new(Inner {
             root: root.into(),
             vpn_installed: network.vpn_installed(),
+            vpn_transition: Arc::default(),
             routes: Mutex::new(Some(Routes::new(network, transport.clone()))),
             schedule: watch::channel(Schedule::Off).0,
             transport,
@@ -272,6 +278,10 @@ impl Owner {
         self.0.transport.routing_errors()
     }
 
+    pub(crate) async fn vpn_transition(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.0.vpn_transition.clone().lock_owned().await
+    }
+
     pub fn vpn_installed(&self) -> bool {
         self.0.vpn_installed
     }
@@ -281,8 +291,69 @@ impl Owner {
         self.0.entries.subscribe()
     }
 
+    async fn restore_vpn_profile(
+        &self,
+        status: impl std::future::Future<Output = Result<bool, Error>>,
+    ) -> Result<(), Error> {
+        let transition = self.vpn_transition().await;
+        let view = self.run(Action::Status).await?;
+        if view.profile_ready()
+            || view.recovery_pending
+            || view.upstreams.is_empty()
+            || !status.await?
+        {
+            return Ok(());
+        }
+        self.locked(move |store, routes| {
+            let _transition = transition;
+            let id = store.current()?;
+            current(store, &id)?;
+            let mut state = store.read(&id)?;
+            if state.routing.vpn_ready() || state.upstreams.is_empty() {
+                return Ok(None);
+            }
+            if !state.routing.profiles.is_empty() {
+                store.preserve_routing(&id, &state.routing)?;
+            }
+            state.routing = gateway_api::Routing::legacy_vpn(
+                state.upstreams.iter().map(|e| e.name.clone()).collect(),
+            );
+            let effect = state.enabled.then_some(Effect::Forwarding);
+            activation::publish(store, routes, &id, &state, effect)?;
+            Ok(None)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn restore_legacy_gateway(&self) {
+        // The gateway can start later than the proxy. The data listener
+        // rejects device traffic until the catalog has a usable profile.
+        if self.vpn_installed() {
+            loop {
+                match self
+                    .restore_vpn_profile(crate::wireguard::gateway_enabled())
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(Error::GatewayUnavailable) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "Could not restore a WireGuard routing profile. Check the catalog."
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+
     pub async fn supervise(&self) {
         tokio::select! {
+            _ = self.restore_legacy_gateway() => {}
             _ = failover::supervise(self, self.0.schedule.subscribe(), |message| eprintln!("{message}")) => {}
             _ = self.analytics().expire_idle() => {}
         }
@@ -401,10 +472,27 @@ impl Owner {
 
     pub(crate) async fn configure_routing(
         &self,
-        mut edit: RoutingEdit,
+        edit: RoutingEdit,
         expiry: tokio::time::Instant,
     ) -> Result<(), Error> {
+        self.save_profiles(edit, expiry, crate::wireguard::gateway_enabled())
+            .await
+    }
+
+    async fn save_profiles(
+        &self,
+        mut edit: RoutingEdit,
+        expiry: tokio::time::Instant,
+        status: impl std::future::Future<Output = Result<bool, Error>>,
+    ) -> Result<(), Error> {
+        let transition = self.vpn_transition().await;
+        let enabled = if self.vpn_installed() && !edit.routing.vpn_ready() {
+            status.await
+        } else {
+            Ok(false)
+        };
         self.locked(move |store, routes| {
+            let _transition = transition;
             current(store, &edit.generation)?;
             let mut state = store.read(&edit.generation)?;
             if tokio::time::Instant::now() >= expiry {
@@ -428,13 +516,25 @@ impl Owner {
                 }
                 if let (Some(dns), Some(policy)) = (&profile.dns, &routes.network.vpn) {
                     if !dns.is_default() && !crate::doh::allowed(dns, policy) {
-                        return Err(Error::InvalidSettings);
+                        return Err(Error::InvalidDns);
                     }
                 }
             }
             if state.routing != edit.routing {
-                let effect = (state.enabled && (state.routing.enabled || edit.routing.enabled))
-                    .then_some(Effect::Forwarding);
+                if !edit
+                    .routing
+                    .valid(state.upstreams.iter().map(|e| e.name.as_str()))
+                {
+                    return Err(Error::InvalidSettings);
+                }
+                check_profile_loss(&state.routing, &edit.routing, enabled)?;
+                let dns_only = state.routing.same_routes(&edit.routing);
+                if dns_only && state.routing.enabled {
+                    routes.refresh_vpn(None);
+                }
+                let effect =
+                    (state.enabled && !dns_only && (state.routing.enabled || edit.routing.enabled))
+                        .then_some(Effect::Forwarding);
                 state.routing = edit.routing;
                 activation::publish(store, routes, &edit.generation, &state, effect)?;
             }
@@ -494,8 +594,17 @@ impl Owner {
     }
 
     pub async fn run(&self, action: Action) -> Result<View, Error> {
+        let (transition, enabled) = if self.vpn_installed() && matches!(action, Action::Remove(_)) {
+            let guard = self.vpn_transition().await;
+            (Some(guard), crate::wireguard::gateway_enabled().await)
+        } else {
+            (None, Ok(false))
+        };
         let mut step = self
-            .locked(move |store, routes| begin(store, routes, action))
+            .locked(move |store, routes| {
+                let _transition = transition;
+                begin(store, routes, action, enabled)
+            })
             .await?;
         loop {
             let mut probe = match step {
@@ -562,7 +671,23 @@ fn index(state: &State, name: &str) -> Result<usize, Error> {
         .ok_or(Error::UnknownUpstream)
 }
 
-fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Probe>, Error> {
+fn check_profile_loss(
+    before: &gateway_api::Routing,
+    after: &gateway_api::Routing,
+    enabled: Result<bool, Error>,
+) -> Result<(), Error> {
+    if before.vpn_ready() && !after.vpn_ready() && enabled? {
+        return Err(Error::VpnMustStop);
+    }
+    Ok(())
+}
+
+fn begin(
+    store: &Store,
+    routes: &mut Routes,
+    action: Action,
+    gateway_enabled: Result<bool, Error>,
+) -> Result<Option<Probe>, Error> {
     match action {
         Action::Status | Action::List => return Ok(None),
         Action::Port => return Err(Error::DeploymentPort),
@@ -657,9 +782,11 @@ fn begin(store: &Store, routes: &mut Routes, action: Action) -> Result<Option<Pr
                 return Err(Error::SelectedUpstream);
             }
             state.upstreams.remove(item);
+            let before = state.routing.clone();
             for profile in &mut state.routing.profiles {
                 profile.upstreams.retain(|n| n != &name);
             }
+            check_profile_loss(&before, &state.routing, gateway_enabled)?;
         }
         Action::Check(name) => {
             let item = index(&state, &name)?;
@@ -843,7 +970,7 @@ mod tests {
                         },
                         fault,
                     );
-                    begin(store, routes, action)
+                    begin(store, routes, action, Ok(false))
                 })
                 .await
                 .err()
@@ -1224,12 +1351,100 @@ mod tests {
             let _peer = f.upstream_connect(&f.upstream, "8.8.8.8:443").await;
             let mut disabled = edit().await;
             disabled.routing.enabled = false;
-            f.owner.configure_routing(disabled, deadline).await.unwrap();
+            let running = f.owner.save_profiles(disabled, deadline, async { Ok(true) }).await;
+            assert_eq!(running, Err(Error::VpnMustStop));
+            assert!(edit().await.routing.enabled);
+            let mut disabled = edit().await;
+            disabled.routing.enabled = false;
+            f.owner.save_profiles(disabled, deadline, async { Ok(false) }).await.unwrap();
             assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
             let (_legacy, _peer) = f.vpn_tunnel(&f.upstream).await;
             f.owner.shutdown().await;
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn removing_the_only_member_with_domains_requires_a_stopped_gateway() {
+        let f = Fixture::with_vpn().await;
+        f.owner
+            .run(Action::Add(Entry {
+                name: "only".into(),
+                uri: "https://test:fixture@only.example:443".into(),
+                dns: Default::default(),
+            }))
+            .await
+            .unwrap();
+        let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+        edit.routing = serde_json::from_value(serde_json::json!({
+            "enabled":true, "profiles":[
+                {"name":"devices","domains":["*"],"upstreams":["only"]},
+                {"name":"other","domains":[],"upstreams":["selected"]}
+            ]
+        }))
+        .unwrap();
+        f.owner
+            .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        let remove = |enabled| {
+            f.owner.locked(move |store, routes| {
+                begin(store, routes, Action::Remove("only".into()), enabled)
+            })
+        };
+        assert!(matches!(remove(Ok(true)).await, Err(Error::VpnMustStop)));
+        assert!(matches!(
+            remove(Err(Error::GatewayUnavailable)).await,
+            Err(Error::GatewayUnavailable)
+        ));
+        assert!(f.owner.run(Action::Status).await.unwrap().profile_ready());
+        remove(Ok(false)).await.unwrap();
+        assert!(!f.owner.run(Action::Status).await.unwrap().profile_ready());
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_restores_only_an_enabled_legacy_gateway_and_preserves_drafts() {
+        within(async {
+            let f = Fixture::with_vpn().await;
+            let spare = listener().await;
+            f.owner.run(Action::Add(Entry {
+                name: "reserve".into(),
+                uri: format!("https://test:fixture@{}", spare.local_addr().unwrap()),
+                dns: Default::default(),
+            })).await.unwrap();
+            let mut draft = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            draft.routing = serde_json::from_value(serde_json::json!({
+                "enabled": false,
+                "profiles": [{"name": "old", "domains": ["internal.test"], "upstreams": ["reserve"]}]
+            })).unwrap();
+            let original = draft.routing.clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            f.owner.save_profiles(draft, deadline, async { Ok(false) }).await.unwrap();
+            let catalog = f._root.path().join("catalog");
+            let previous = Store::open(&catalog).unwrap().current().unwrap();
+            f.owner.restore_vpn_profile(async { Ok(false) }).await.unwrap();
+            assert_eq!(Store::open(&catalog).unwrap().current().unwrap(), previous);
+            f.owner.restore_vpn_profile(async { Ok(true) }).await.unwrap();
+            let view = f.owner.run(Action::Status).await.unwrap();
+            assert!(view.profile_ready() && view.running);
+            let restored = view.routing.unwrap();
+            assert_eq!(restored.routing.profiles.len(), 1);
+            let profile = restored.routing.matching("anything.example").unwrap();
+            assert_eq!(profile.domains, ["*"]);
+            assert_eq!(profile.upstreams, ["selected", "reserve"]);
+            assert!(profile.dns.is_some());
+            let raw = std::fs::read(catalog.join(&restored.generation).join("state.json")).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert!(saved["routing"]["profiles"][0].get("dns").is_none());
+            let path = catalog.join(format!("routing-before-{previous}.json"));
+            let backup = std::fs::read(path).unwrap();
+            assert!(serde_json::from_slice::<gateway_api::Routing>(&backup).unwrap() == original);
+            let unexpected = async { panic!("active routes should skip gateway migration") };
+            f.owner.restore_vpn_profile(unexpected).await.unwrap();
+            assert_eq!(Store::open(&catalog).unwrap().current().unwrap(), restored.generation);
+            f.owner.shutdown().await;
+        }).await;
     }
 
     #[tokio::test]

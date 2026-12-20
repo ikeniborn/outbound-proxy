@@ -424,6 +424,13 @@ struct Admission {
 }
 
 impl Admission {
+    // An older gateway can restore its UDP listener before the catalog
+    // migration completes. Never authorize a global or draft device route.
+    fn admit_device(&mut self) -> Option<(Arc<Route>, watch::Receiver<()>)> {
+        self.admit()
+            .filter(|(route, _)| route.routing.rules.vpn_ready())
+    }
+
     fn admit(&mut self) -> Option<(Arc<Route>, watch::Receiver<()>)> {
         while self.tasks.try_join_next().is_some() {}
         let (entry, active) = self.active.as_ref()?;
@@ -455,7 +462,7 @@ async fn listen(admission: Arc<Mutex<Admission>>, gateway: Arc<Gateway>) {
             }
         };
         let mut admission = admission.lock().unwrap();
-        let Some((entry, paused)) = admission.admit() else {
+        let Some((entry, paused)) = admission.admit_device() else {
             continue;
         };
         let gateway = gateway.clone();
@@ -662,6 +669,23 @@ pub(crate) mod tests {
             })).unwrap(),
             entries: vec![(*f.entry).clone()],
         })
+    }
+
+    #[tokio::test]
+    async fn device_traffic_waits_for_an_active_profile_during_upgrade() {
+        let f = Fixture::new().await;
+        let mut routes = VpnRoutes::default();
+        let admitted = |r: &VpnRoutes| r.admission.lock().unwrap().admit_device().is_some();
+        routes.resume(f.entry.clone(), Default::default());
+        assert!(!admitted(&routes));
+        let mut draft = profiles(&f, "*");
+        Arc::get_mut(&mut draft).unwrap().rules.enabled = false;
+        routes.resume(f.entry.clone(), draft);
+        assert!(!admitted(&routes));
+        routes.resume(f.entry.clone(), profiles(&f, "*"));
+        assert!(admitted(&routes));
+        routes.pause();
+        assert!(!admitted(&routes));
     }
 
     #[tokio::test]

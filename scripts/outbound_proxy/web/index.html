@@ -66,7 +66,7 @@
           <div id="routing-list"></div>
           <template id="routing-profile">
             <article>
-              <div><h3></h3><small class="domains"></small></div>
+              <div><h3></h3><small class="domains"></small><small class="profile-dns" hidden></small></div>
               <div><strong class="preferred"></strong><small class="backup"></small><div class="priority"></div></div>
               <div class="routing-actions">
                 <button type="button" class="profile-edit">Edit</button>
@@ -110,7 +110,7 @@
               <tbody id="analytics-rows"></tbody>
             </table>
           </div>
-          <small>Updates every 15 seconds while visible. VPN names can be hidden or unavailable when rules are off. DNS and health checks are excluded.</small>
+          <small>Updates every 15 seconds while visible. VPN names can be hidden. DNS and health checks are excluded.</small>
         </div>
       </section>
       <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
@@ -131,19 +131,16 @@
               </dd>
             </div>
           </dl>
-          <div id="wg-dns" hidden>
-            <div class="section-head">
-              <div><h3>VPN DNS</h3><span id="dns-summary"></span></div>
-              <button type="button" id="dns-edit" disabled>Configure DNS</button>
-            </div>
-            <small id="dns-note"></small>
+          <p id="wg-profile-required" class="warning" hidden>Enable domain rules and configure a profile with a domain and an upstream first.
+            <a href="#routing">Routing profiles</a>
+          </p>
+          <div id="wg-dns">
             <details>
               <summary>How to check a phone for DNS leaks</summary>
               <small>Use mobile data with the tunnel on. Check the browser and the system separately.
                 App DNS over HTTPS can bypass these rules inside the tunnel. Compare fresh test names against a domain you control
                 and check for queries outside the tunnel. A different resolver IP alone does not prove a leak.</small>
             </details>
-            <small id="dns-message" role="status" hidden></small>
           </div>
           <div class="section-head">
             <h3 id="wg-count">Devices</h3>
@@ -225,51 +222,40 @@
         <small id="routing-membership"></small>
         <div id="routing-assignments"></div>
       </fieldset>
+      <fieldset id="profile-dns" hidden disabled>
+        <legend>VPN DNS</legend>
+        <small>All upstreams in this profile use this policy. If any profile blocks TCP 853, the block also covers hidden names.</small>
+        <label for="dns-mode">Resolver policy</label>
+        <select id="dns-mode">
+          <option value="default">Default · Cloudflare DoH</option>
+          <option value="custom">Custom · All domains</option>
+          <option value="smart">Smart DNS · All domains</option>
+          <option value="split">Split · Listed domains</option>
+        </select>
+        <div id="dns-provider" hidden>
+          <label for="dns-protocol">Encrypted transport</label>
+          <select id="dns-protocol">
+            <option value="doh">HTTPS · 443 · /dns-query</option>
+            <option value="dot">TLS · 853</option>
+          </select>
+          <label for="dns-host">Provider TLS hostname</label>
+          <input id="dns-host" placeholder="resolver.example.org" maxlength="253" spellcheck="false" autocapitalize="off">
+          <label for="dns-ips">Public IPv4 addresses · 1 to 3</label>
+          <input id="dns-ips" placeholder="Comma-separated addresses" spellcheck="false" maxlength="64">
+          <div id="dns-split" hidden>
+            <label for="dns-domains">Smart domains · Include subdomains</label>
+            <textarea id="dns-domains" rows="4" placeholder="One domain per line, up to 128" autocapitalize="off" spellcheck="false"></textarea>
+            <small>Other names use Cloudflare. A failed group never falls back to the other group.</small>
+          </div>
+        </div>
+        <label class="dns-block"><input id="dns-block" type="checkbox">Block device connections to TCP port 853</label>
+        <small>Apps can still use DNS over HTTPS. The upstream may resolve destinations again.</small>
+      </fieldset>
       <small id="routing-impact"></small>
       <p id="routing-error" role="alert" class="warning" hidden></p>
       <div class="dialog-actions">
         <button type="button" id="routing-cancel">Cancel</button>
         <button type="submit" class="primary" id="routing-save">Save profile</button>
-      </div>
-    </form>
-  </dialog>
-  <dialog id="dns-dialog" aria-labelledby="dns-title">
-    <form id="dns-form" method="post" autocomplete="off">
-      <h2 id="dns-title">VPN DNS</h2>
-      <label id="dns-route-label" for="dns-route">Configure upstream</label>
-      <select id="dns-route"></select>
-      <label for="dns-mode">Resolver policy</label>
-      <select id="dns-mode">
-        <option value="default">Default · Cloudflare DoH</option>
-        <option value="custom">Custom · All domains</option>
-        <option value="smart">Smart DNS · All domains</option>
-        <option value="split">Split · Listed domains</option>
-      </select>
-      <div id="dns-provider" hidden>
-        <label for="dns-protocol">Encrypted transport</label>
-        <select id="dns-protocol">
-          <option value="doh">HTTPS · 443 · /dns-query</option>
-          <option value="dot">TLS · 853</option>
-        </select>
-        <label for="dns-host">Provider TLS hostname</label>
-        <input id="dns-host" placeholder="resolver.example.org" maxlength="253" spellcheck="false" autocapitalize="off">
-        <label for="dns-ips">Public IPv4 addresses · 1 to 3</label>
-        <input id="dns-ips" placeholder="Comma-separated addresses" spellcheck="false" maxlength="64">
-        <div id="dns-split" hidden>
-          <label for="dns-domains">Smart domains · Include subdomains</label>
-          <textarea id="dns-domains" rows="4" placeholder="One domain per line, up to 128" autocapitalize="off" spellcheck="false"></textarea>
-          <small>Other names use Cloudflare. A failed group never falls back to the other group.</small>
-        </div>
-      </div>
-      <label class="dns-block"><input id="dns-block" type="checkbox">Block device connections to TCP port 853</label>
-      <small>Apps can still use DNS over HTTPS. The upstream may resolve destinations again.</small>
-      <small id="dns-legacy-hint">Changing the active policy reconnects VPN traffic without changing profiles. Automatic failover requires matching DNS settings.
-        Selecting another upstream manually switches to its saved policy.</small>
-      <small id="dns-profile-hint" hidden>All upstreams in this profile use this policy. Saving reconnects VPN sessions. If any profile blocks TCP 853, the block also covers hidden names.</small>
-      <p class="warning" id="dns-error" role="alert" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" id="dns-cancel">Cancel</button>
-        <button type="submit" class="primary" id="dns-save">Save DNS</button>
       </div>
     </form>
   </dialog>

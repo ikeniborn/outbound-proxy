@@ -265,6 +265,19 @@ impl Store {
         Ok(self.root.0.sync_all()?)
     }
 
+    // A catch-all needs every upstream. Keep inactive assignments privately
+    // before replacing them and pruning their generation.
+    pub(crate) fn preserve_routing(
+        &self,
+        id: &str,
+        rules: &gateway_api::Routing,
+    ) -> Result<(), Error> {
+        generation(id)?;
+        let name = CString::new(format!("routing-before-{id}.json"))
+            .map_err(|_| Error::InvalidGeneration)?;
+        self.root.write(&name, rules)
+    }
+
     pub fn stage(&self, state: &State) -> Result<String, Error> {
         if self.pending()?.is_some() {
             return Err(Error::InvalidPending);

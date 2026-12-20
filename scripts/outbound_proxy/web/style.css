@@ -78,10 +78,10 @@ dialog h2 { margin-bottom: 1rem; }
 .dialog-actions { justify-content: flex-end; margin-top: 1rem; }
 .proxy-dns { display: block; margin: -.25rem 0 1rem; }
 #wg-dns { padding-bottom: 1rem; border-bottom: 1px solid #dce4e5; margin-bottom: 1rem; overflow-wrap: anywhere; }
-#dns-summary { white-space: pre-line; font-size: .92rem; color: var(--accent); font-weight: 600; }
-#wg-dns small, #dns-form small { display: block; margin-top: .4rem; }
+.profile-dns { color: var(--accent); margin-top: .25rem; overflow-wrap: anywhere; }
+#wg-dns small { display: block; margin-top: .4rem; }
 #wg-dns summary { color: var(--accent); cursor: pointer; font-size: .85rem; margin-top: .4rem; }
-#dns-dialog { width: min(32rem, 94vw); overflow-wrap: anywhere; }
+#wg-profile-required { margin-bottom: .75rem; }
 .uri-input { display: flex; gap: .5rem; }
 #uri { margin: 0; }
 #uri-help { display: block; margin: .4rem 0 1rem; }
@@ -123,12 +123,12 @@ dialog h2 { margin-bottom: 1rem; }
 #routing-log summary { cursor: pointer; font-weight: 600; }
 #routing-errors { max-height: 15rem; overflow: auto; padding: 0; list-style: none; }
 #routing-errors li { padding: .5rem 0; border-top: 1px solid var(--border); }
-#editor-profile, #routing-log select, #routing-form textarea, #dns-form select, #dns-form textarea { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
+#editor-profile, #routing-log select, #routing-form textarea, #profile-dns select { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
   border-radius: .4rem; margin-bottom: 1rem; color: inherit; background: white; }
-#routing-form textarea, #dns-form textarea { resize: vertical; margin: 0; }
-#dns-form .dns-block { display: flex; align-items: center; gap: .5rem; margin-top: .65rem; }
+#routing-form textarea { resize: vertical; margin: 0; }
+#profile-dns .dns-block { display: flex; align-items: center; gap: .5rem; margin-top: .65rem; }
 #dns-block { flex-shrink: 0; margin: 0; }
-#dns-error { margin-top: .75rem; }
+#profile-dns select { margin-bottom: .75rem; }
 #wireguard h3 { font-size: 1rem; margin: 0; }
 #wireguard .summary, #wg-notice, #wg-error { margin-top: 1rem; }
 #wireguard .summary { grid-template-columns: 1fr 1fr 2.4fr; }

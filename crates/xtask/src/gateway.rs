@@ -266,6 +266,25 @@ pub(crate) fn state(browser: &Browser) -> Result<Value> {
     Ok(view["status"].clone())
 }
 
+// This isolated guest owns the catalog. Keep a second profile with no
+// domains so a failed member cannot silently borrow the other exit.
+pub(crate) fn fixture_route(browser: &Browser, member: Option<&str>) -> Result {
+    browser.execute(
+        r#"
+        const member=arguments[0];
+        return request('/api/routing').then(async ({generation,upstreams})=>{
+            const profiles=member ? [
+                {name:'VPN',domains:['*'],upstreams:[member]},
+                {name:'Reserve',domains:[],upstreams:upstreams.filter(n=>n!==member)}
+            ] : [];
+            await request('/api/routing',{generation,routing:{enabled:!!member,profiles}});
+            await wireguard.refresh();
+        });"#,
+        json!([member]),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn toggle(browser: &Browser, enabled: bool) -> Result {
     require(
         state(browser)?["enabled"] == !enabled,
@@ -475,9 +494,28 @@ fn snapshot(volume: &str, new: &str, active: bool) -> Result {
     }
 }
 
+fn fixture_gateway(browser: &Browser, volume: &str, enabled: bool) -> Result {
+    // The standalone rehearsal starts with an empty catalog. The site
+    // rehearsal already has two entries. Restore both before proxy-only rollback.
+    if enabled {
+        if volume == VOLUME {
+            cli(&default_service()?, &["add", "first"], crate::load::FIRST)?;
+        }
+        fixture_route(browser, Some("first"))?;
+        toggle(browser, true)
+    } else {
+        toggle(browser, false)?;
+        fixture_route(browser, None)?;
+        if volume == VOLUME {
+            cli(&default_service()?, &["remove", "first"], "")?;
+        }
+        Ok(())
+    }
+}
+
 fn profiles(volume: &str) -> Result<Value> {
     let browser = panel()?;
-    toggle(&browser, true)?;
+    fixture_gateway(&browser, volume, true)?;
     let retired = enroll(&browser, "One", None)?;
     let one = enroll(&browser, "One", Some(count(&retired, "id")))?;
     let two = enroll(&browser, "Two", None)?;
@@ -651,9 +689,12 @@ fn recover(old: &str, new: &str, report: &mut Value) -> Result<Value> {
     context["owner"] = rehearsal::record()?["owner"].clone();
     snapshot(VOLUME, new, true)?;
     eprintln!("Rolling back to the proxy only and reattaching current peers");
+    fixture_gateway(&panel()?, VOLUME, false)?;
     call(&[WRAPPER, "rollback"])?;
     absent(old)?;
     call(&upgrade)?;
+    fixture_gateway(&panel()?, VOLUME, true)?;
+    context["generation"] = (count(&context, "generation") + 2).into();
     deployed(None, new, &context, report)?;
     report["probes"]["rollback"] = 1.into();
     report["probes"]["backup_refusal"] = 1.into();
@@ -809,6 +850,7 @@ fn site_start(old: &str, new: &str, report: &mut Value) -> Result<Value> {
     call(&["docker", "restart", &proxy])?;
     deployed(Some(old), new, &context, report)?;
     hold()?;
+    fixture_gateway(&panel()?, SITE_STATE, false)?;
     rehearsal::compose(old, &["stop", "gateway"])?;
     rehearsal::stopped(old)?;
     snapshot(SITE_STATE, new, false)?;
@@ -842,6 +884,8 @@ fn site_start(old: &str, new: &str, report: &mut Value) -> Result<Value> {
             && rehearsal::site_policy()? == ingress,
         "Unexpected site drift",
     )?;
+    fixture_gateway(&panel()?, SITE_STATE, true)?;
+    context["generation"] = (count(&context, "generation") + 2).into();
     deployed(Some(old), new, &context, report)?;
     report["probes"]["rollback"] = 1.into();
     report["probes"]["backup_refusal"] = 1.into();

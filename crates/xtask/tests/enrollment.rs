@@ -107,7 +107,7 @@ const qa = {
       {id: 1, name: "<img src=x onerror=alert()>", enabled: false, ipv4: "10.83.0.2", ipv6: "fd00::2", handshake_age_secs: null, rx_bytes: 0, tx_bytes: 0},
       {id: 2, name: "Old", enabled: true, ipv4: "10.83.0.3", ipv6: "fd00::3", handshake_age_secs: 181, rx_bytes: 15, tx_bytes: 27},
       {id: 3, name: "Tablet", enabled: true, ipv4: "10.83.0.4", ipv6: "fd00::4", handshake_age_secs: 179, rx_bytes: 145, tx_bytes: 827}
-    ]}, installed: true, available: true, forwarding: false, route_id: null, selected: "first", session_remaining_secs: 90
+    ]}, installed: true, available: true, profile_ready: true, forwarding: false, route_id: null, selected: "first", session_remaining_secs: 90
 };
 const posts = [], requests = [], revoke = URL.revokeObjectURL.bind(URL), revoked = [];
 URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
@@ -1439,7 +1439,7 @@ fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Resu
         || !$("#wg-devices").innerText.includes("Save") || !$("#wg-devices").innerText.includes("Удалить")
         || $("#routing-heading").textContent !== "Профили маршрутизации"
         || $("#routing-list h3").textContent !== "Remove" || $(".profile-edit").textContent !== "Изменить"
-        || !$("#dns-save").textContent.includes("Сохранить") || $("#dns-mode").value !== "default") return false;
+        || !$("#routing-save").textContent.includes("Сохранить") || $("#dns-mode").value !== "default") return false;
       click(".profile-edit");
       if ($("#routing-save").textContent !== "Сохранить профиль" || $("#routing-domains").value !== "*.ru") return false;
       $("#routing-domains").value = "*telegram.org";
@@ -1623,43 +1623,65 @@ fn late_panel_reads_cannot_rebase_open_edits_or_link_previews() -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
-fn vpn_dns_dialog_edits_the_selected_profile_only() -> Result {
+fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
     let browser = fixture()?;
     check(
         &browser,
-        "Configure VPN DNS by profile and restore the upstream editor when rules are off",
+        "Require an active profile and save its DNS in the routing editor",
         r###"
       const original=window.fetch;
       const defaults={mode:"default",provider:null,domains:[],block_dot:false};
-      qa.dns_settings=["ru","notru"].map(profile=>({profile,generation:"g1",rules:{...defaults}}));
+      let routing={enabled:true,profiles:[
+        {name:"ru",domains:["ru"],upstreams:["first"],dns:defaults},
+        {name:"notru",domains:["*"],upstreams:["next"],dns:defaults}
+      ]};
       const saved=[];
+      qa.profile_ready=false;
       window.fetch=async(path,opts)=>{
-        if(path==="/api/wireguard/dns"){
+        if(path==="/api/routing"){
+          if(opts.method==="GET") return Response.json({generation:"one",routing,upstreams:["first","next"],dns_default:defaults,errors:[]});
           const edit=JSON.parse(opts.body);
+          if(!edit.routing.enabled && qa.status.enabled)
+            return Response.json({code:"vpn_active",error:"VPN active"},{status:409});
           saved.push(edit);
-          qa.dns_settings[1]=edit;
-          for(const row of qa.dns_settings) row.generation="g2";
+          routing=edit.routing;
+          qa.profile_ready=routing.enabled;
           return Response.json({});
         }
         return original(path,opts);
       };
+      await refresh();
       await wireguard.refresh();
-      if(!$("#dns-summary").textContent.includes("notru → Cloudflare") || !shown("#dns-edit")) return false;
-      click("#dns-edit");
-      if($("#dns-route-label").textContent!=="Configure profile" || $("#dns-route").value!=="ru"
-        || !shown("#dns-profile-hint") || shown("#dns-legacy-hint")) return false;
-      $("#dns-route").value="notru";
-      $("#dns-route").dispatchEvent(new Event("change"));
+      if(!$("#wg-toggle").disabled || !shown("#wg-profile-required") || $("#wireguard #dns-edit")) return false;
+      click("#wg-toggle");
+      if(posts.length || !$(".profile-dns").textContent.includes("Cloudflare")) return false;
+      click('[aria-label="Edit profile notru"]');
+      if(!shown("#routing-form #dns-mode") || $("#dns-route")) return false;
+      $("#dns-mode").value="custom";
+      $("#dns-mode").dispatchEvent(new Event("change"));
+      $("#dns-ips").value="8.8.8.8";
+      $("#dns-host").value="DNS.example.org.";
       click("#dns-block");
-      click("#dns-save");
-      if(!await until(()=>$("#dns-message").textContent.includes("notru")) || saved.length!==1
-        || saved[0].profile!=="notru" || saved[0].upstream || !saved[0].rules.block_dot
-        || qa.dns_settings[0].rules.block_dot) return false;
-      qa.dns_settings=[{generation:"g3",upstream:"first",rules:defaults}];
+      click("#routing-save");
+      if(!await until(()=>saved.length===1 && !$("#panel").disabled)) return false;
+      const [a,b]=routing.profiles;
+      if(a.dns.block_dot || !b.dns.block_dot || b.dns.provider.tls_name!=="dns.example.org"
+        || !$("#routing-list").textContent.includes("dns.example.org")) return false;
       await wireguard.refresh();
-      click("#dns-edit");
-      return $("#dns-route").value==="first" && $("#dns-route-label").textContent==="Configure upstream"
-        && !shown("#dns-profile-hint") && shown("#dns-legacy-hint");
+      if($("#wg-toggle").disabled || shown("#wg-profile-required")) return false;
+      click("#wg-toggle");
+      if(!await until(()=>qa.status.enabled && !$("#wg-toggle").disabled)) return false;
+      let allow=false,stops=0;
+      window.confirm=message=>{
+        if(message.includes("WireGuard")){stops++;return allow;}
+        return true;
+      };
+      click("#routing-enabled");
+      if(!await until(()=>stops===1 && !$("#panel").disabled) || !qa.status.enabled || saved.length!==1) return false;
+      allow=true;
+      click("#routing-enabled");
+      return await until(()=>!qa.status.enabled && saved.length===2 && !routing.enabled && !$("#panel").disabled)
+        && posts.length===2 && posts[1].enabled===false;
     "###,
     )
 }

@@ -484,14 +484,11 @@ impl Routes {
             }
             // Only a DNS-only profile edit can replace the snapshot here.
             // Domain and membership changes require a forwarding cutover.
-            if state.routing.enabled && route.routing.rules != state.routing {
-                let mut rules = route.routing.rules.clone();
-                for (before, after) in rules.profiles.iter_mut().zip(&state.routing.profiles) {
-                    before.dns.clone_from(&after.dns);
-                }
-                if rules == state.routing {
-                    route.routing = Arc::new(ProfileRoutes::from_state(state));
-                }
+            if state.routing.enabled
+                && route.routing.rules != state.routing
+                && route.routing.rules.same_routes(&state.routing)
+            {
+                route.routing = Arc::new(ProfileRoutes::from_state(state));
             }
             if running && route.matches(state, &self.network) {
                 vpn.resume(route.entry.clone(), route.routing.clone());

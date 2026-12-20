@@ -63,7 +63,7 @@ sudo sh scripts/docker-proxy.sh status
 ```
 
 The two services use the same immutable image. The gateway runs on its own bridge without a host tunnel device, the catalog or Docker socket.
-A new gateway starts **Off**. Follow [device enrollment](operations.md#connect-one-wireguard-device) to activate it.
+A new gateway starts **Off**. Enable [domain rules](operations.md#configure-routing-profiles) with a profile containing a domain and an upstream. Follow [device enrollment](operations.md#connect-one-wireguard-device) to activate it.
 If the host is behind NAT, forward the same UDP port to the local address. Keep TCP 18888 and 18890 private.
 A local test cannot establish external reachability. Verify the unchanged profile from outside the LAN.
 
@@ -117,9 +117,11 @@ Keep the same operator, Docker endpoint and private state directory for every ac
 
 **Before returning to an HTTPS-only build**, make a private catalog backup. Use the current version to select a working HTTPS route and remove all VLESS entries with the operator's approval. An older reader rejects a catalog containing even an inactive VLESS entry. If you cannot verify compatibility, keep the current version.
 
-**Before a downgrade to v0.3.0 or earlier**, check every upstream under [Configure DNS](operations.md#configure-vpn-dns).
+**Before returning to v0.7.0 or earlier**, check [profile DNS compatibility](operations.md#configure-routing-profiles). Older builds reject the new profile DNS fields. Keep a compatible private catalog backup and reconcile subsequent edits. Preserve current gateway keys and device revocations.
+
+**Before a downgrade to v0.3.0 or earlier**, check legacy per-upstream DNS settings with a compatible reader.
 Older readers reject nondefault DNS settings in the proxy catalog. Keep a verified private backup with the current tools.
-If the operator accepts the loss of DNS rules, stop VPN traffic, select **Default** and clear the port 853 block on every entry.
+If the operator accepts the loss of legacy DNS rules, stop VPN traffic. Use a compatible earlier panel to select **Default** and clear the port 853 block on every entry.
 Verify the committed catalog with the intended older reader before switching images. Keep VPN traffic stopped until the intended DNS policy is safe.
 If you cannot clear or verify the settings, keep the compatible version. Never replace current device state with an old snapshot.
 

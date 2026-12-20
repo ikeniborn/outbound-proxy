@@ -72,13 +72,12 @@ pub fn decode(bytes: &[u8]) -> Result<State, Error> {
     state.validate()?;
     // Legacy profiles shared the selected resolver. Snapshot it before any
     // change of selection. The next normal catalog commit persists the copy.
-    if state.routing.enabled && state.routing.profiles.iter().any(|p| p.dns.is_none()) {
-        let policy = state.selected_dns();
-        for profile in &mut state.routing.profiles {
-            if profile.dns.is_none() {
-                profile.dns.clone_from(&policy);
-            }
-        }
+    if let Some(selected) = state
+        .upstreams
+        .iter()
+        .find(|e| Some(&e.name) == state.selected.as_ref())
+    {
+        state.routing.inherit_dns(&selected.dns);
     }
     Ok(state)
 }

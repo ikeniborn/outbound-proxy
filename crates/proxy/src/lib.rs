@@ -25,6 +25,7 @@ use serde::{de::DeserializeOwned, Serialize};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidSettings,
+    InvalidDns,
     Network,
     UnknownUpstream,
     SelectedUpstream,
@@ -42,6 +43,8 @@ pub enum Error {
     UnknownSelection,
     MissingSelection,
     MissingProfile,
+    VpnMustStop,
+    GatewayUnavailable,
     InvalidGeneration,
     InvalidPending,
     ChangeFailed,
@@ -59,6 +62,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(match self {
             Self::InvalidSettings => "Invalid proxy settings",
+            Self::InvalidDns => "Check the TLS name, public addresses and unique domains. Use ASCII or Punycode, without wildcards.",
             Self::Network => "Invalid or unavailable proxy network",
             Self::UnknownUpstream => "Unknown upstream name",
             Self::SelectedUpstream => "Select a replacement before removing the selected upstream",
@@ -74,6 +78,10 @@ impl std::fmt::Display for Error {
             Self::InvalidUri => "Invalid HTTPS or VLESS URI",
             Self::Duplicate => "Duplicate upstream name or endpoint",
             Self::UnknownSelection => "Selected upstream must be in the catalog",
+            Self::VpnMustStop => "Turn off WireGuard before removing the last usable profile",
+            Self::GatewayUnavailable => {
+                "Could not verify WireGuard status. No routing changes were saved."
+            }
             Self::MissingProfile => "Choose an existing routing profile with --profile",
             Self::MissingSelection => "Select an upstream before enabling forwarding",
             Self::InvalidGeneration => "Invalid proxy generation",
