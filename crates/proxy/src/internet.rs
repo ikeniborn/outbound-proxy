@@ -67,11 +67,12 @@ async fn measure_dns(
     }
 }
 
-pub(crate) async fn compare_dns(
+pub(crate) async fn compare_dns<F: Future<Output = Result<(), crate::Error>>>(
     transport: &transport::Transport,
     entry: &crate::catalog::Entry,
     policy: &Policy,
-) -> Vec<Timing> {
+    ensure_current: impl Fn() -> F,
+) -> Result<Vec<Timing>, crate::Error> {
     use gateway_api::Protocol::{Doh, Dot};
     let probe = |protocol, host: &str, ip| {
         measure_dns(
@@ -96,10 +97,12 @@ pub(crate) async fn compare_dns(
             probe(Doh, "cloudflare-dns.com", cloudflare),
             probe(Doh, "dns.google", google),
         );
+        // Reject stale credentials before opening the next batch or returning results.
+        ensure_current().await?;
         results.extend([a, b, c]);
     }
     results.sort_by_key(|r| r.elapsed_ms.unwrap_or(u128::MAX));
-    results
+    Ok(results)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -402,7 +405,11 @@ mod tests {
                     tls.flush().await.unwrap();
                 }
             };
-            let (rows, ()) = tokio::join!(compare_dns(&transport, &f.entry, &policy), server);
+            let (rows, ()) = tokio::join!(
+                compare_dns(&transport, &f.entry, &policy, || std::future::ready(Ok(()))),
+                server
+            );
+            let rows = rows.unwrap();
             assert_eq!(rows.len(), 6);
             assert_eq!(rows[0].provider.addresses, [Ipv4Addr::new(77, 88, 8, 8)]);
             assert!(rows[0].elapsed_ms.is_some());

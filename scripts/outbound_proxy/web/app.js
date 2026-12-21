@@ -714,15 +714,16 @@ const routingPanel = (() => {
       if (!editingMember) return;
       const draft = drafts.get(editingMember) || {};
       draft.mode = mode.value;
-      if (mode.value === "custom") {
+      // During a mode change the select already has its new value, but the
+      // fields still belong to the mode being left.
+      if (!el("dns-provider").hidden) {
         const provider = {
           protocol: el("dns-protocol").value,
           tls_name: el("dns-host").value.trim().toLowerCase().replace(/\.$/, ""),
           addresses: el("dns-ips").value.trim().split(/[\s,]+/)
         };
         const before = providerOf(editingMember) || rules.provider || builtin;
-        if (providerLabel(provider) !== providerLabel(before)) draft.provider = provider;
-        else delete draft.provider;
+        if (draft.provider || providerLabel(provider) !== providerLabel(before)) draft.provider = provider;
       }
       drafts.set(editingMember, draft);
     }
@@ -736,7 +737,7 @@ const routingPanel = (() => {
     }
     fields.onchange = updateMembers;
     memberSelect.onchange = () => { remember(); displayMember(); };
-    mode.onchange = showMode;
+    mode.onchange = () => { remember(); displayMember(); };
     updateMembers();
     compare.disabled = false;
     compare.onclick = async () => {

@@ -532,9 +532,10 @@ impl Owner {
         name: String,
     ) -> Result<Vec<crate::internet::Timing>, Error> {
         let entry = self.saved_member(generation.clone(), name).await?;
-        let results = crate::internet::compare_dns(&self.0.transport, &entry, &self.0.policy).await;
-        self.ensure_current(&generation).await?;
-        Ok(results)
+        crate::internet::compare_dns(&self.0.transport, &entry, &self.0.policy, || {
+            self.ensure_current(&generation)
+        })
+        .await
     }
 
     pub(crate) async fn saved_uri(
@@ -1778,6 +1779,30 @@ check_domain: "example.com".into(),
             .await
             .unwrap();
         (f, standby)
+    }
+
+    #[tokio::test]
+    async fn dns_comparison_stops_before_reusing_a_removed_upstream() {
+        within(async {
+            let (f, standby) = profile_with_standby().await;
+            let edit = f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            let compare = f.owner.compare_dns(edit.generation, "standby".into());
+            let remove = async {
+                let mut first_batch = Vec::new();
+                for _ in 0..3 {
+                    first_batch.push(standby.accept().await.unwrap().0);
+                }
+                f.owner.run(Action::Remove("standby".into())).await.unwrap();
+                drop(first_batch);
+                standby.accept().await.unwrap();
+            };
+            tokio::select! {
+                result = compare => assert!(matches!(result, Err(Error::InvalidGeneration))),
+                () = remove => panic!("opened a new DNS connection after removal"),
+            }
+            f.owner.shutdown().await;
+        })
+        .await;
     }
 
     #[tokio::test]

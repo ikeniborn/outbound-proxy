@@ -1636,13 +1636,21 @@ fn compare_dns_and_switch_profiles_independently() -> Result {
       choose("#dns-mode","custom");
       $("#dns-host").value="dns.google";
       $("#dns-ips").value="8.8.8.8";
+      choose("#dns-mode","compare");
       choose("#dns-member","a");
       if (!$("#dns-current").textContent.includes("77.88.8.8")) return false;
+      choose("#dns-member","b");
+      if (!$("#dns-current").textContent.includes("dns.google") || $("#dns-mode").value!=="compare") return false;
+      choose("#dns-mode","custom");
+      if ($("#dns-host").value!=="dns.google" || $("#dns-ips").value!=="8.8.8.8") return false;
+      $("#dns-ips").value="8.8.4.4";
+      choose("#dns-mode","compare");
       click("#routing-save");
       const committed=n=>until(()=>saved.length===n&&!$("#panel").disabled);
       if(!await committed(1))return false;
       const original=routing.profiles[0].member_dns;
-      if(original.a.protocol!=="dot" || original.b.tls_name!=="dns.google" || routing.profiles[1].member_dns) return false;
+      if(original.a.protocol!=="dot" || original.b.tls_name!=="dns.google" || original.b.addresses[0]!=="8.8.4.4"
+         || routing.profiles[1].member_dns) return false;
       click(".profile-toggle");
       if(!await committed(2) || !routing.profiles[0].disabled || !$(".profile-check").disabled
         || !$(".profile-health-check").disabled || $(".profile-toggle").getAttribute("aria-checked")!=="false")return false;
@@ -1653,6 +1661,43 @@ fn compare_dns_and_switch_profiles_independently() -> Result {
       click("#routing-save");
       return await committed(4) && !routing.profiles[0].member_dns.a
         && routing.profiles[1].member_dns.a.tls_name===best.tls_name && probes.length===1;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn comparison_preserves_split_until_the_member_has_an_explicit_choice() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "An explicit choice of the same provider replaces Split for one member only",
+        r###"
+      const previous = window.fetch;
+      const provider = {protocol:"doh",tls_name:"dns.google",addresses:["8.8.8.8"]};
+      const dns = {mode:"split",provider,domains:["example.org"],block_dot:true};
+      const routing = {enabled:true,profiles:[{name:"old",domains:["*"],upstreams:["a","b"],dns}]};
+      let saved;
+      window.fetch=async(path,opts)=>{
+        if(path==="/api/routing/dns")return Response.json({...JSON.parse(opts.body),results:[{provider,elapsed_ms:50}]});
+        if(path!=="/api/routing")return previous(path,opts);
+        if(opts.method==="GET")return Response.json({generation:"one",routing,upstreams:["a","b"],dns_default:dns,errors:[]});
+        saved=JSON.parse(opts.body).routing.profiles[0];
+        return Response.json({});
+      };
+      await routingPanel.refresh();
+      click(".profile-edit");
+      const choose=(id,value)=>{ $(id).value=value; $(id).dispatchEvent(new Event("change")); };
+      choose("#dns-mode","compare");
+      click("#dns-test");
+      if(!await until(()=>$("#dns-results button"))) return false;
+      click("#dns-results button");
+      choose("#dns-mode","custom");
+      choose("#dns-member","b");
+      if(!$("#dns-current").textContent.includes("Saved Split DNS")) return false;
+      click("#routing-save");
+      return await until(()=>saved && !$("#panel").disabled) && JSON.stringify(saved.dns)===JSON.stringify(dns)
+        && saved.member_dns.a.tls_name===provider.tls_name && !saved.member_dns.b;
     "###,
     )
 }
