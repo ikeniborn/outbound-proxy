@@ -283,8 +283,9 @@ impl Transport {
         domain: &str,
         policy: &gateway_api::Policy,
         frontend: Option<SocketAddr>,
+        budget: Duration,
     ) -> Result<(), Error> {
-        bounded(SETUP, async {
+        bounded(budget, async {
             // Exercise the active listener on both failover attempts, even on DNS failure.
             let frontend = match frontend {
                 Some(address) => Some(
@@ -302,7 +303,8 @@ impl Transport {
             wire.extend_from_slice(b"\0\0\x01\0\x01");
             let mut resolver =
                 crate::doh::Resolver::new(self.clone(), Arc::new(entry.clone()), policy)?;
-            let answer = Box::pin(resolver.query(&wire)).await?;
+            // Share the probe deadline across the configured DNS addresses.
+            let answer = Box::pin(resolver.query_with_pool(&wire, None, budget)).await?;
             drop(resolver);
             let target = gateway_api::ipv4_answers(&answer)
                 .into_iter()
