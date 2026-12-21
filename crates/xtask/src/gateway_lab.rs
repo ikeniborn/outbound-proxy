@@ -519,14 +519,23 @@ fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
             && lab.cloudflare.lock().unwrap().is_empty(),
         "Missing initial route or unsolicited check",
     )?;
-    browser.until("manual check ready", "!el('wg-check').disabled")?;
-    let click = || browser.execute("el('wg-check').click()", json!([]));
+    browser.execute("return routingPanel.refresh()", json!([]))?;
+    browser.until(
+        "manual check ready",
+        "!document.querySelector('.profile-check').disabled",
+    )?;
+    let click = || {
+        browser.execute(
+            "document.querySelector('.profile-check').click()",
+            json!([]),
+        )
+    };
     click()?;
     browser.until(
         "verified exit",
-        r#"!el('wg-check').disabled
-            && el('wg-result').classList.contains('passed')
-            && el('wg-result').textContent.endsWith('first · Exit IP 11.22.33.44')"#,
+        r#"!document.querySelector('.profile-check').disabled
+            && document.querySelector('.profile-result').classList.contains('passed')
+            && document.querySelector('.profile-result').textContent.endsWith('first · Exit IP 11.22.33.44')"#,
     )?;
     let success = [Connect(26443), Dns(26443), Connect(26443), Trace(26443)];
     require(
@@ -539,9 +548,9 @@ fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
     let failed = click().and_then(|_| {
         browser.until(
             "rejected resolver",
-            r#"!el('wg-check').disabled && !el('wg-result').classList.contains('passed')
-                && el('wg-result').textContent.endsWith('first · DNS lookup failed')
-                && !/\d+\.\d+\.\d+\.\d+/.test(el('wg-result').textContent)"#,
+            r#"!document.querySelector('.profile-check').disabled && !document.querySelector('.profile-result').classList.contains('passed')
+                && document.querySelector('.profile-result').textContent.endsWith('first · DNS lookup failed')
+                && !/\d+\.\d+\.\d+\.\d+/.test(document.querySelector('.profile-result').textContent)"#,
         )
     });
     lab.invalid_resolver.store(false, SeqCst);
@@ -551,16 +560,18 @@ fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
     })?;
     let after = view()?;
     let checks = browser.execute(
-        r#"const checks = qaApi.filter(([path]) => path === '/api/wireguard/check');
+        r#"const checks = qaApi.filter(([path]) => path === '/api/routing/check');
         return checks.length === 2 && checks.every(([, options, status, , body], i) => {
             if (options.method !== 'POST' || status !== 200) return false;
             const reply = JSON.parse(body);
-            return reply.route_id === arguments[0] && reply.revision === arguments[1]
+            const sent = JSON.parse(options.body);
+            return sent.profile === 'VPN' && reply.profile === sent.profile
+                && !!sent.generation && reply.generation === sent.generation
                 && reply.upstream === 'first' && (i === 0
                     ? reply.result === 'passed' && reply.exit_ip === '11.22.33.44'
                     : reply.result === 'dns' && !('exit_ip' in reply));
         });"#,
-        json!([before["route_id"], before["status"]["revision"]]),
+        json!([]),
     )?;
     require(
         checks == true,
@@ -1106,7 +1117,7 @@ pub(crate) fn connect(image: &str, report: &mut Value) -> Result {
         one.observed(&browser, &first)?,
         two.observed(&browser, &second)?
     ]);
-    eprintln!("Checking the manual WireGuard internet check and resolver rejection");
+    eprintln!("Checking the manual profile internet check and resolver rejection");
     internet_check(&browser, &fixture.1)?;
     transfer(Some(&one), "https", "one-after-check", 26443)?;
     transfer(Some(&two), "https", "two-after-check", 26443)?;

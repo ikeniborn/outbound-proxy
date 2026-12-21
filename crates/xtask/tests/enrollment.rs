@@ -122,7 +122,7 @@ const makeUrl = URL.createObjectURL.bind(URL);
 URL.createObjectURL = object => { blob = object; return makeUrl(object); };
 for (const name of ["debug","info","log","error","warn"]) console[name] = (...args) => requests.push(JSON.stringify(args));
 let errorCode = 0, block = false, release, failGet = 0, reads = 0, lostReply = false;
-let stage = "passed", holdReads = false, upstreams = [], docker = false;
+let checkProfile, stage = "passed", holdReads = false, upstreams = [], docker = false;
 const checks = [], pendingReads = [];
 const panelState = () => Response.json({upstreams, selected:qa.selected, enabled:qa.forwarding,
   running:qa.forwarding, docker, docker_supported:true});
@@ -130,7 +130,7 @@ window.fetch = async (path, opts) => {
   requests.push(JSON.stringify([path, opts]));
   if (path === "/api/session") return Response.json({csrf:"session"});
   if (path === "/api/state") return panelState();
-  if (path === "/api/routing") return Response.json({generation:"empty",routing:{enabled:false,profiles:[]},
+  if (path === "/api/routing") return Response.json({generation:qa.generation || "empty",routing:qa.routing || {enabled:false,profiles:[]},
     upstreams:upstreams.map(u=>u.name),errors:[]});
   if (path === "/api/health") return Response.json({rows:qa.health || []});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
@@ -140,9 +140,13 @@ window.fetch = async (path, opts) => {
     else if (change.action !== "update") throw new Error();
     return panelState();
   }
-  if (path === "/api/wireguard/check" && opts.method === "POST") {
+  if (path === "/api/routing/check" && opts.method === "POST") {
     checks.push(JSON.parse(opts.body));
-    const result = {route_id:qa.route_id, revision:qa.status.revision, upstream:qa.selected, elapsed_ms:320, result:stage};
+    const profile = checkProfile || checks.at(-1).profile;
+    const upstream = qa.routing.profiles.find(p=>p.name===profile)?.upstreams[0];
+    const result = {generation:qa.generation, profile, upstream, elapsed_ms:320, result:stage,
+      session_remaining_secs:qa.session_remaining_secs};
+    if (qa.groups) result.groups = qa.groups;
     if (stage === "passed") result.exit_ip = "11.22.33.44";
     const reply = errorCode ? Response.json({error:"untrusted"}, {status:errorCode}) : Response.json(result);
     if (block) await new Promise(resolve => release = resolve);
@@ -183,7 +187,7 @@ window.fetch = async (path, opts) => {
 const $ = selector => document.querySelector(selector);
 const shown = selector => Boolean($(selector)?.getClientRects().length);
 const click = selector => $(selector).click();
-const observation = () => $('#wg-result').textContent;
+const observation = (i=0) => document.querySelectorAll('.profile-result')[i].textContent;
 const passed = () => observation().includes('11.22.33.44');
 const recoveryVisible = () => shown('#wg-notice') && $('#wg-notice').innerText.includes('Replace the key');
 const addDevice = () => { click('#wg-add'); $('#wg-name').value = 'Test'; click('#wg-submit'); };
@@ -205,13 +209,17 @@ async function until(test) {
   }
   return false;
 }
-async function invalidatedBeforeStatus(lateCheck, count) {
-  if (!await until(()=>pendingReads.length === 1 && !$('#panel').disabled)) return false;
-  if (lateCheck) { lateCheck(); await pause(20); }
-  click('#wg-check');
-  if (passed() || /checking/i.test(observation()) || !$('#wg-check').disabled || checks.length !== count) return false;
-  pendingReads.shift()();
-  return await until(()=>!$('#wg-check').disabled) && !passed() && checks.length === count;
+async function setupChecks() {
+  qa.generation = 'current';
+  qa.routing = {enabled:true,profiles:[
+    {name:'ru',domains:['ru'],upstreams:['second']},
+    {name:'Other',domains:['*'],upstreams:['first']},
+    {name:'Draft',domains:[],upstreams:[]}
+  ]};
+  qa.forwarding=true;
+  upstreams=['first','second'].map(name=>({name, host:'localhost', port:8080}));
+  await refresh();
+  return await until(()=>shown('.profile-check') && !$('.profile-check').disabled);
 }
 "#;
 
@@ -223,221 +231,33 @@ fn check(browser: &Browser, label: &str, script: &str) -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
-fn internet_check_is_manual_and_bound_to_the_current_route() -> Result {
+fn internet_check_is_manual_and_bound_to_the_current_profile() -> Result {
     let browser = fixture()?;
     check(
         &browser,
-        "Show a disabled check while WireGuard is off and keep the only upstream field in Forwarding",
+        "Test each saved profile independently while WireGuard is off",
         r#"
-        return shown('#wg-check') && $('#wg-check').disabled && /off/i.test(observation())
-          && $('#selected').textContent === 'first' && !$('#wg-route')
-          && document.body.innerText.match(/Selected upstream/g)?.length === 1
-          && $('#wg-result').getAttribute('aria-live') === 'polite'
-          && /server.*Cloudflare.*device/i.test($('#wireguard').innerText);
+        if (!await setupChecks() || $('#wg-check') || $('#wg-result') || checks.length) return false;
+        const buttons = document.querySelectorAll('.profile-check');
+        if (buttons.length !== 3 || !buttons[2].disabled || qa.status.enabled) return false;
+        block=true;
+        buttons[0].click();
+        if (!buttons[0].disabled || !buttons[1].disabled || !/Checking/.test(observation())
+            || $('#wg-add').disabled || checks.length!==1) return false;
+        block=false; release();
+        if (!await until(passed) || !observation().includes('second') || !observation().includes('320')
+            || !observation().includes('HTTPS') || !observation().includes('DNS')
+            || checks[0].profile!=='ru' || checks[0].generation!=='current') return false;
+        buttons[1].click();
+        if (!await until(()=>observation(1).includes('first')) || !passed() || checks.length!==2) return false;
+        if (checks[1].profile!=='Other' || posts.length || qa.selected!=='first') return false;
+        qa.routing.enabled=false;
+        await routingPanel.refresh();
+        if (!$('.profile-check').disabled || passed()) return false;
+        qa.routing.enabled=true; qa.forwarding=false; await refresh();
+        return $('.profile-check').disabled && !passed() && checks.length===2;
     "#,
-    )?;
-    check(
-        &browser,
-        "Require forwarding, refresh without checking and allow focus on the ready button",
-        r#"
-        qa.status.enabled = true;
-        await wireguard.refresh();
-        if (!$('#wg-check').disabled || !/forwarding/i.test(observation())) return false;
-        qa.forwarding = true; qa.route_id = '7';
-        await wireguard.refresh();
-        document.dispatchEvent(new Event('visibilitychange'));
-        await wireguard.refresh();
-        $('#wg-toggle').focus();
-        return !$('#wg-check').disabled && /ready/i.test($('#wg-forwarding').textContent)
-          && /not checked/i.test(observation()) && !requests.some(s => s.includes('/api/wireguard/check'));
-    "#,
-    )?;
-    browser.cdp(
-        "Input.dispatchKeyEvent",
-        json!({"type":"keyDown","key":"Tab","code":"Tab","windowsVirtualKeyCode":9}),
-    )?;
-    check(
-        &browser,
-        "Start only one authenticated check and keep device actions available while it runs",
-        r#"
-        if (document.activeElement !== $('#wg-check') || !$('#wg-check').matches(':focus-visible')) return false;
-        block = true;
-        click('#wg-check'); click('#wg-check');
-        await wireguard.refresh();
-        if (!$('#wg-check').disabled || !/checking/i.test(observation()) || $('#wg-toggle').disabled
-          || checks.length !== 1 || checks[0].revision !== 4 || checks[0].route_id !== '7'
-          || Object.keys(checks[0]).length !== 2) return false;
-        click('#wg-add');
-        if (!$('#wg-dialog').open) return false;
-        click('#wg-close');
-        block = false; release();
-        if (!await until(passed)) return false;
-        const last = observation();
-        await wireguard.refresh();
-        return observation() === last && /last check/i.test(last) && /\d+:\d\d/.test(last)
-          && last.includes('first') && last.includes('320 ms') && !$('#wg-check').disabled && checks.length === 1;
-    "#,
-    )?;
-    for width in [360, 390, 1280] {
-        browser.cdp(
-            "Emulation.setDeviceMetricsOverride",
-            json!({"width":width,"height":720,"deviceScaleFactor":1,"mobile":false}),
-        )?;
-        check(
-            &browser,
-            "The complete observation and check button must fit the viewport",
-            r#"
-            return shown('#wg-result') && shown('#wg-check') && document.documentElement.scrollWidth <= innerWidth
-              && $('#wg-result').scrollWidth <= $('#wg-result').clientWidth;
-        "#,
-        )?;
-    }
-    check(
-        &browser,
-        "A new check clears the IP and a same-name route change discards a late reply",
-        r#"
-        block = true; click('#wg-check');
-        if (passed()) return false;
-        qa.route_id = '8'; await wireguard.refresh();
-        if (passed() || $('#wg-check').disabled || !/not checked/i.test(observation())) return false;
-        block = false; release(); await pause(20);
-        return !passed() && /not checked/i.test(observation());
-    "#,
-    )?;
-    check(
-        &browser,
-        "An obsolete error cannot interrupt a new check after a revision change",
-        r#"
-        block = true; errorCode = 504; click('#wg-check');
-        const old = release;
-        qa.status.revision++; await wireguard.refresh();
-        errorCode = 0; click('#wg-check');
-        old(); await pause(20);
-        if (!$('#wg-check').disabled || !/checking/i.test(observation())) return false;
-        block = false; release();
-        if (!await until(passed)) return false;
-        qa.status.revision++; await wireguard.refresh();
-        return !passed();
-    "#,
-    )?;
-    check(
-        &browser,
-        "Stage and HTTP errors must be distinct, discard success and never repeat the check",
-        r#"
-        for (const [failure, expected] of [['dns',/DNS/], ['https',/HTTPS/], ['exit_ip',/exit IP/i],
-            [409,/changed/i], [429,/running|busy/i], [503,/unavailable/i], [504,/timed out/i]]) {
-          stage = 'passed'; errorCode = 0; click('#wg-check');
-          if (!await until(passed)) return false;
-          if (typeof failure === 'number') errorCode = failure;
-          else stage = failure;
-          const before = reads, count = checks.length;
-          click('#wg-check');
-          if (!await until(()=>!$('#wg-check').disabled) || !expected.test(observation()) || passed()
-            || checks.length !== count + 1 || (failure === 409 && reads <= before)
-            || document.body.innerText.includes('untrusted')) return false;
-        }
-        errorCode = 0;
-        return true;
-    "#,
-    )?;
-    check(
-        &browser,
-        "Failed reads, lost forwarding and page restoration invalidate even matching results",
-        r#"
-        click('#wg-check');
-        if (!await until(passed)) return false;
-        failGet = 503; await wireguard.refresh();
-        if (passed() || !$('#wg-check').disabled || shown('#wg-check')) return false;
-        failGet = 0; await wireguard.refresh();
-        click('#wg-check');
-        if (!await until(passed)) return false;
-        qa.forwarding = false; qa.route_id = null; await wireguard.refresh();
-        if (passed() || !$('#wg-check').disabled) return false;
-        qa.forwarding = true; qa.route_id = '9'; await wireguard.refresh();
-        block = true; click('#wg-check');
-        const n = checks.length;
-        window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}));
-        window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}));
-        if (!await until(()=>shown('#wg-check') && !$('#wg-check').disabled)) return false;
-        block = false; release(); await pause(20);
-        return !passed() && checks.length === n;
-    "#,
-    )?;
-    check(
-        &browser,
-        "Reject mismatched replies before the card sees the new route or revision",
-        r#"
-        for (const change of [()=>qa.route_id='10', ()=>qa.status.revision++]) {
-          change();
-          click('#wg-check');
-          if (!await until(()=>!$('#wg-check').disabled) || passed()) return false;
-        }
-        return true;
-    "#,
-    )?;
-    check(
-        &browser,
-        "Explain a conflict even when the immediate refresh finds a new route",
-        r#"
-        errorCode = 409; qa.route_id = '11'; click('#wg-check');
-        if (!await until(()=>!$('#wg-check').disabled)) return false;
-        errorCode = 0;
-        return /changed/i.test(observation()) && /not checked/i.test(observation()) && !passed();
-    "#,
-    )?;
-    check(
-        &browser,
-        "Session expiry clears a completed check without a poll",
-        r#"
-        qa.session_remaining_secs = 1; await wireguard.refresh();
-        click('#wg-check');
-        if (!await until(passed) || !await until(()=>!shown('#wg-check')) || passed()) return false;
-        qa.session_remaining_secs = 90; await wireguard.refresh();
-        return !passed() && !$('#wg-check').disabled;
-    "#,
-    )?;
-    check(
-        &browser,
-        "Session loss must clear the result, with no external fetch, address logging or persistent storage",
-        r#"
-        click('#wg-check');
-        if (!await until(passed)) return false;
-        errorCode = 403; click('#wg-check');
-        return await until(()=>!shown('#panel')) && !passed() && !csrf
-          && requests.every(line=>line.startsWith('["/api/') && !line.includes('11.22.33.44'))
-          && !localStorage.length && !sessionStorage.length && !(await indexedDB.databases()).length;
-    "#,
-    )?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
-fn internet_check_tracks_external_selection() -> Result {
-    let browser = fixture()?;
-    check(
-        &browser,
-        "A new WireGuard selection must update Forwarding and row actions without another read or check",
-        r#"
-        upstreams = ['first','second'].map(name=>({name, host:'localhost', port:8080}));
-        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
-        await refresh();
-        if (!await until(()=>!$('#wg-check').disabled)) return false;
-        const before = requests.length;
-        holdReads = true;
-        const old = wireguard.refresh();
-        qa.selected = 'second'; qa.route_id = '8';
-        holdReads = false; await wireguard.refresh();
-        pendingReads.shift()(); await old;
-        if (requests.length !== before + 2 || checks.length) return false;
-        click('#wg-check');
-        return await until(passed) && observation().includes('second') && $('#selected').textContent === 'second'
-          && checks.length === 1 && checks[0].route_id === '8'
-          && ['Select','Remove'].every(action=>shown('[aria-label="'+action+' first"]')
-            && !shown('[aria-label="'+action+' second"]'));
-    "#,
-    )?;
-    Ok(())
+    )
 }
 
 #[test]
@@ -446,156 +266,32 @@ fn internet_check_rejects_late_success_on_panel_change() -> Result {
     let browser = fixture()?;
     check(
         &browser,
-        "An unchanged panel refresh must preserve the result while WireGuard status is pending",
+        "Discard stale, mismatched and retired profile results",
         r#"
-        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
-        await refresh();
-        if (!await until(()=>!$('#wg-check').disabled)) return false;
-        click('#wg-check');
-        if (!await until(passed)) return false;
-        holdReads = true; await refresh();
-        return passed() && !$('#wg-check').disabled && pendingReads.length === 1;
-    "#,
-    )?;
-    check(
-        &browser,
-        "A selection change must reject a late success before the new WireGuard status arrives",
-        r#"
-        block = true; click('#wg-check');
-        qa.selected = 'second'; qa.route_id = '8';
-        await refresh();
-        pendingReads.shift()(); await pause(20);
-        block = false; release(); await pause(20);
-        click('#wg-check');
-        if ($('#selected').textContent !== 'second' || passed() || !$('#wg-check').disabled
-          || checks.length !== 2 || $('#wg-add').disabled) return false;
-        pendingReads.shift()();
-        if (!await until(()=>!$('#wg-check').disabled)) return false;
-        click('#wg-check');
-        return await until(passed) && checks[2].route_id === '8' && observation().includes('second');
-    "#,
-    )?;
-    check(
-        &browser,
-        "Stopped forwarding clears a completed observation immediately and blocks a delayed success",
-        r#"
-        qa.forwarding = false; qa.route_id = null;
-        await refresh();
-        if (passed() || !$('#wg-check').disabled) return false;
-        qa.forwarding = true; qa.route_id = '9';
-        await refresh();
-        pendingReads.pop()();
-        if (!await until(()=>!$('#wg-check').disabled)) return false;
-        block = true; click('#wg-check');
-        pendingReads.shift()(); await pause(20);
-        if (!/checking/i.test(observation())) return false;
-        qa.forwarding = false; qa.route_id = null;
-        await refresh();
-        block = false; release(); await pause(20);
-        if (passed() || !$('#wg-check').disabled || $('#running').textContent !== 'Stopped') return false;
-        pendingReads.shift()();
-        return await until(()=>/unavailable/i.test($('#wg-forwarding').textContent))
-          && !passed() && $('#wg-check').disabled && checks.length === 4;
-    "#,
-    )?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
-fn internet_check_invalidates_same_name_route_changes() -> Result {
-    let browser = fixture()?;
-    check(
-        &browser,
-        "An inactive edit and a blank active edit preserve the current check",
-        r#"
-        upstreams = ['first','second'].map(name=>({name, host:'proxy.test', port:8080}));
-        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
-        await refresh();
-        if (!await until(()=>!$('#wg-check').disabled)) return false;
-        click('#wg-check');
-        if (!await until(passed)) return false;
-        holdReads = true;
-        for (const edit of [{name:'second', uri:'https://test:other@proxy.test:8080'}, {name:'first'}]) {
-          await mutate({action:'update', ...edit});
-          if (!passed() || $('#wg-check').disabled || pendingReads.length !== 1) return false;
-          pendingReads.shift()(); await pause(20);
+        if (!await setupChecks()) return false;
+        block=true; click('.profile-check');
+        qa.generation='later'; await routingPanel.refresh();
+        block=false; release(); await pause(25);
+        if (passed() || $('.profile-check').disabled) return false;
+        for (const change of [()=>checkProfile='Other', ()=>{checkProfile=null; qa.generation='another'}]) {
+          change(); click('.profile-check');
+          if (!await until(()=>!$('.profile-check').disabled) || passed()) return false;
         }
-        return passed() && checks.length === 1;
+        await routingPanel.refresh();
+        click('.profile-check'); if (!await until(passed)) return false;
+        routingPanel.updateChoices([{name:'ru',upstream:'replacement'}]);
+        if (passed()) return false;
+        await refresh(); block=true; click('.profile-check');
+        window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+        window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+        const stale = release;
+        stage='dns'; click('.profile-check');
+        stale(); await pause(25);
+        if (passed() || !/Checking/.test(observation())) return false;
+        block=false; release();
+        return await until(()=>/DNS lookup failed/.test(observation())) && checks.length===6 && !posts.length;
     "#,
-    )?;
-    check(
-        &browser,
-        "A different host under the same name must clear the old exit IP before the status read completes",
-        r#"
-        upstreams[0].host = 'next.test'; qa.route_id = '8';
-        await refresh();
-        return $('#upstreams').innerText.includes('next.test:8080') && await invalidatedBeforeStatus(null, 1);
-    "#,
-    )?;
-    check(
-        &browser,
-        "A new port, a nonempty active URI or changed Docker forwarding must reject late successes",
-        r#"
-        for (const replace of [
-          () => { upstreams[0].port = 8443; return refresh(); },
-          () => mutate({action:'update', name:'first', uri:'https://test:other@next.test:8443'}),
-          () => click('#docker')
-        ]) {
-          const count = checks.length + 1;
-          block = true; click('#wg-check'); block = false;
-          if (checks.at(-1).route_id !== qa.route_id) return false;
-          qa.route_id = String(Number(qa.route_id) + 1);
-          await replace();
-          if (!await invalidatedBeforeStatus(release, count) || $('#wg-add').disabled) return false;
-        }
-        return $('#docker').checked;
-    "#,
-    )?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
-fn internet_check_invalidates_on_device_change_before_status() -> Result {
-    let browser = fixture()?;
-    check(
-        &browser,
-        "A revision conflict must clear a completed check while the updated device list is pending",
-        r#"
-        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
-        await wireguard.refresh();
-        click('#wg-check');
-        if (!await until(passed)) return false;
-        holdReads = true; qa.status.revision++;
-        click('#wg-devices button[data-action=toggle]');
-        return await invalidatedBeforeStatus(null, 1) && /changed/i.test($('#wg-notice').textContent);
-    "#,
-    )?;
-    check(
-        &browser,
-        "Conflicts, uncertain changes and closed profiles must reject late successes without replay or delivery",
-        r#"
-        for (const outcome of ['conflict', 'uncertain', 'closed']) {
-          const count = checks.length + 1, changes = posts.length + 1;
-          block = true; click('#wg-check'); block = false;
-          const late = release;
-          if (outcome === 'closed') {
-            block = true; addDevice();
-            if (!await until(()=>posts.length === changes)) return false;
-            click('#wg-close'); block = false; release();
-          } else {
-            if (outcome === 'conflict') qa.status.revision++;
-            lostReply = outcome === 'uncertain';
-            click('#wg-devices button[data-action=toggle]');
-          }
-          if (!await invalidatedBeforeStatus(late, count) || posts.length !== changes) return false;
-          lostReply = false;
-        }
-        return cleared() && recoveryVisible() && await clean();
-    "#,
-    )?;
-    Ok(())
+    )
 }
 
 #[test]
@@ -604,89 +300,53 @@ fn internet_check_revalidates_after_service_loss() -> Result {
     let browser = fixture()?;
     check(
         &browser,
-        "A delayed 503 must refresh stopped forwarding before another check",
+        "Never show a previous IP on errors, expired sessions or partial split DNS",
         r#"
-        qa.status.enabled = qa.forwarding = true; qa.route_id = '7';
-        await wireguard.refresh();
-        block = true; errorCode = 503; click('#wg-check');
-        qa.forwarding = false; qa.route_id = null;
-        block = false; release();
-        if (!await until(()=>/unavailable/i.test($('#wg-forwarding').textContent))) return false;
-        click('#wg-check');
-        return checks.length === 1 && $('#wg-check').disabled && !$('#wg-add').disabled
-          && /forwarding/i.test(observation()) && !passed();
-    "#,
-    )?;
-    check(
-        &browser,
-        "Only the latest read can restore readiness after a 503",
-        r#"
-        qa.forwarding = true; qa.route_id = '8'; await wireguard.refresh();
-        holdReads = true; click('#wg-check');
-        if (!await until(()=>pendingReads.length === 1) || $('#wg-add').disabled
-          || /ready/i.test($('#wg-forwarding').textContent)) return false;
-        qa.status.enabled = false;
-        const latest = wireguard.refresh();
-        pendingReads.shift()(); await pause(20);
-        if (!$('#wg-check').disabled) return false;
-        holdReads = false; pendingReads.shift()(); await latest;
-        return $('#wg-check').disabled && /off/i.test(observation()) && checks.length === 2
-          && /ready/i.test($('#wg-forwarding').textContent);
-    "#,
-    )?;
-    check(
-        &browser,
-        "Service loss, conflicts and mismatched replies during failed profile creation must defer a fresh read",
-        r#"
-        qa.status.enabled = true; await wireguard.refresh();
-        const generate = crypto.subtle.generateKey;
-        for (const [code, route, expected] of [[503,'8',/unavailable/i], [409,'9',/changed/i], [0,'10',/changed/i]]) {
-          const before = checks.length, displayed = qa.route_id;
-          qa.route_id = route;
-          errorCode = code; block = true; click('#wg-check');
-          if (checks.at(-1).route_id !== displayed) return false;
-          let rejectKey;
-          crypto.subtle.generateKey = () => new Promise((_, reject)=>rejectKey = reject);
-          addDevice();
-          if (!await until(()=>rejectKey)) return false;
-          holdReads = true; block = false; release();
-          if (!await until(()=>expected.test(observation()))) return false;
-          crypto.subtle.generateKey = generate; rejectKey(new Error());
-          if (!await until(()=>pendingReads.length === 1) || !$('#wg-check').disabled) return false;
-          holdReads = false; pendingReads.shift()();
-          if (!await until(()=>!$('#wg-check').disabled)) return false;
-          click('#wg-close');
-          if (!expected.test(observation()) || checks.length !== before + 1 || posts.length) return false;
+        if (!await setupChecks()) return false;
+        click('.profile-check'); if (!await until(passed)) return false;
+        for (const [result,expected] of [['dns',/DNS lookup failed/],['https',/HTTPS request failed/],['exit_ip',/verify the exit IP/]]) {
+          stage=result; qa.groups={ordinary:true,smart:false};
+          click('.profile-check');
+          if (!await until(()=>!$('.profile-check').disabled) || !expected.test(observation()) || passed()) return false;
+          if (stage==='dns' && (!observation().includes('Cloudflare DNS OK') || !observation().includes('failed'))) return false;
         }
-        errorCode = 503;
-        return true;
+        stage='passed'; qa.groups=null;
+        for (const [code,expected] of [[409,/changed/i],[429,/running/i],[503,/unavailable/i],[504,/timed out/i],[500,/failed/i]]) {
+          errorCode=code; click('.profile-check');
+          if (!await until(()=>!$('.profile-check').disabled) || passed() || !expected.test(observation())
+              || document.body.innerText.includes('untrusted')) return false;
+        }
+        errorCode=0; qa.session_remaining_secs=1;
+        click('.profile-check'); if (!await until(passed) || !await until(()=>!passed())) return false;
+        qa.session_remaining_secs=90; click('.profile-check'); if (!await until(passed)) return false;
+        errorCode=403; click('.profile-check');
+        return await until(()=>!shown('#panel')) && !passed() && !csrf
+          && requests.every(line=>line.startsWith('["/api/') && !line.includes('11.22.33.44'))
+          && !localStorage.length && !sessionStorage.length && !(await indexedDB.databases()).length;
     "#,
-    )?;
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_tracks_external_selection() -> Result {
+    let browser = fixture()?;
     check(
         &browser,
-        "A newer read restores readiness without waiting for an obsolete read after a 503",
+        "A WireGuard selection updates Forwarding without running any profile tests",
         r#"
-        holdReads = true; click('#wg-check');
-        if (!await until(()=>pendingReads.length === 1)) return false;
+        if (!await setupChecks()) return false;
+        qa.status.enabled=true; qa.route_id='7'; await wireguard.refresh();
+        holdReads = true;
+        const old = wireguard.refresh();
+        qa.selected = 'second'; qa.route_id = '8';
         holdReads = false; await wireguard.refresh();
-        if ($('#wg-check').disabled || !/unavailable/i.test(observation()) || checks.length !== 6) return false;
-        block = true; errorCode = 0; click('#wg-check');
-        pendingReads.shift()(); await pause(20);
-        if (!$('#wg-check').disabled || !/checking/i.test(observation())) return false;
-        block = false; errorCode = 503; release();
-        return await until(passed) && checks.length === 7;
+        pendingReads.shift()(); await old;
+        return $('#selected').textContent === 'second' && !checks.length
+          && ['Select','Remove'].every(action=>shown('[aria-label="'+action+' first"]')
+            && !shown('[aria-label="'+action+' second"]'));
     "#,
-    )?;
-    check(
-        &browser,
-        "A failed status read after a 503 must leave the check unavailable",
-        r#"
-        failGet = 503; click('#wg-check');
-        return await until(()=>!shown('#wg-check')) && $('#wg-check').disabled
-          && /unavailable/i.test($('#wg-notice').textContent) && checks.length === 8;
-    "#,
-    )?;
-    Ok(())
+    )
 }
 
 #[test]
@@ -1435,7 +1095,7 @@ fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Resu
       };
       $("#port").value = "20333";
       if (!await changeLanguage("ru") || localStorage.getItem("panel-language") !== "ru"
-        || $("#wg-result").textContent !== "WireGuard выключен." || $("#port").value !== "20333" || $("#selected").textContent !== "Edit"
+        || $("#wg-result") || $(".profile-check").textContent !== "Проверить интернет" || $("#port").value !== "20333" || $("#selected").textContent !== "Edit"
         || !$("#wg-devices").innerText.includes("Save") || !$("#wg-devices").innerText.includes("Удалить")
         || $("#routing-heading").textContent !== "Профили маршрутизации"
         || $("#routing-list h3").textContent !== "Remove" || $(".profile-edit").textContent !== "Изменить"
@@ -1716,6 +1376,37 @@ fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
       if(!await until(()=>removals.length===2 && !$("#panel").disabled)) return false;
       return posts.length===1 && !qa.status.enabled && removals.every(r=>r.generation==="empty")
         && $("#notice").textContent.includes("Check WireGuard");
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn custom_resolver_keeps_saved_smart_settings() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Keep a saved Smart DNS provider through a no-op edit under Custom",
+        r###"
+      const previous=window.fetch;
+      const dns={mode:"smart",provider:{protocol:"dot",tls_name:"resolver.example",addresses:["8.8.8.8","8.8.4.4"]},domains:[],block_dot:true};
+      const profile={name:"Legacy",domains:["ru"],upstreams:["first"],dns};
+      let saved;
+      window.fetch=async(path,opts)=>{
+        if(path!=="/api/routing")return previous(path,opts);
+        if(opts.method==="GET")return Response.json({generation:"legacy",routing:{enabled:true,profiles:[profile]},
+           upstreams:["first"],dns_default:dns,errors:[]});
+        saved=JSON.parse(opts.body);
+        return Response.json({});
+      };
+      await routingPanel.refresh();
+      click(".profile-edit");
+      if($("#dns-mode").value!=="custom" || $("#dns-mode").options.length!==3
+         || $("#dns-host").value!==dns.provider.tls_name || $("#dns-protocol").value!=="dot"
+         || !$("#dns-block").checked || !$("#dns-provider").textContent.includes("Smart DNS")) return false;
+      click("#routing-save");
+      return await until(()=>saved && !$("#panel").disabled)
+        && JSON.stringify(saved.routing.profiles[0].dns)===JSON.stringify(dns);
     "###,
     )
 }

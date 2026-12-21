@@ -52,6 +52,11 @@ The proxy matches validated DNS questions against complete labels, independent o
 
 Only the built-in DoH resolver can reuse a connection. Each immutable route keeps one idle slot and checks the upstream name or DIRECT before checkout. The previous grant owns the slot until a fresh authorized query takes it. A committed DNS policy change drains VPN sessions and replaces the snapshot. The HTTP listeners stay open.
 
+The [manual profile check](operations.md#check-internet-for-a-profile) uses authenticated POST `/api/routing/check`.
+The browser sends the profile name and catalog generation. The service selects the first active member and applies the profile DNS policy.
+It releases both locks before testing DNS and Cloudflare HTTPS. Route retirement cancels the probe.
+The service rechecks the generation and member before reporting the result. The legacy WireGuard API shares the concurrency limit and deadline.
+
 The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
 
 ## Listeners and management

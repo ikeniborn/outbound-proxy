@@ -516,3 +516,59 @@ async fn cannot_start_gateway_until_a_profile_has_both_domains_and_members() {
     let off = post("wireguard", &f.auth, &CHANGE.replace("true", "false"));
     raw(&f.panel, &off, 503).await;
 }
+
+#[tokio::test]
+async fn profile_check_is_authenticated_and_uses_only_the_saved_profile_without_wireguard() {
+    let f = Fixture::new(false).await;
+    let target = listener().await;
+    f.owner
+        .run(Action::Add(Entry {
+            name: "test".into(),
+            uri: format!("https://test:synthetic@{}", target.local_addr().unwrap()),
+            dns: Default::default(),
+        }))
+        .await
+        .unwrap();
+    let check = |body: &str| post("routing/check", &f.auth, body);
+    let stale = r#"{"generation":"old","profile":"work"}"#;
+    raw(&f.panel, &post("routing/check", "", stale), 403).await;
+    for invalid in [
+        r#"{"generation":"old","profile":""}"#,
+        r#"{"generation":"old","profile":"work","upstream":"selected"}"#,
+        r#"{"generation":"old","profile":"work","profile":"another"}"#,
+    ] {
+        raw(&f.panel, &check(invalid), 400).await;
+    }
+    raw(&f.panel, &check(stale), 409).await;
+    let read = format!("GET /api/routing HTTP/1.1\r\n{HOST}{}\r\n", f.auth);
+    let (_, settings) = raw(&f.panel, &read, 200).await;
+    let command = |generation: &Value, profile: &str| {
+        check(&serde_json::json!({"generation":generation,"profile":profile}).to_string())
+    };
+    raw(&f.panel, &command(&settings["generation"], "work"), 503).await;
+    let rules = serde_json::json!({
+        "generation":settings["generation"],"routing":{"enabled":true,"profiles":[
+            {"name":"work","domains":["*"],"upstreams":["test"]},
+            {"name":"global","domains":["org"],"upstreams":["selected"]},
+            {"name":"empty","domains":["ru"],"upstreams":[]}
+        ]}
+    });
+    raw(&f.panel, &post("routing", &f.auth, &rules.to_string()), 200).await;
+    let (_, current) = raw(&f.panel, &read, 200).await;
+    for name in ["empty", "missing"] {
+        raw(&f.panel, &command(&current["generation"], name), 503).await;
+    }
+    let body = command(&current["generation"], "work");
+    let ((_, failed), ()) = within(async {
+        tokio::join!(raw(&f.panel, &body, 200), async {
+            drop(target.accept().await.unwrap())
+        })
+    })
+    .await;
+    assert_eq!(failed["result"], "dns");
+    assert_eq!(failed["profile"], "work");
+    assert_eq!(failed["upstream"], "test");
+    assert_eq!(failed["generation"], current["generation"]);
+    assert!(failed.get("exit_ip").is_none());
+    assert_eq!(raw(&f.panel, &read, 200).await.1, current);
+}

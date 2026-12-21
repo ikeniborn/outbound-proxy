@@ -274,6 +274,28 @@ impl Owner {
         )
     }
 
+    // Resolve the current member under the same lock order as catalog mutations.
+    // The network probe never holds either lock.
+    pub(crate) async fn profile_check(
+        &self,
+        generation: String,
+        name: String,
+    ) -> Result<CheckRoute, Error> {
+        let inner = self.0.clone();
+        spawn_blocking(move || {
+            let guard = inner.routes.lock().map_err(|_| Error::RecoveryFailed)?;
+            let routes = guard.as_ref().ok_or(Error::RecoveryFailed)?;
+            let store = Store::open(&inner.root)?;
+            current(&store, &generation)?;
+            let state = store.read(&generation)?;
+            routes
+                .profile_check(&state, generation, &name)
+                .ok_or(Error::Upstream)
+        })
+        .await
+        .map_err(|_| Error::RecoveryFailed)?
+    }
+
     pub(crate) fn analytics(&self) -> &crate::analytics::Analytics {
         &self.0.transport.analytics
     }
@@ -1482,6 +1504,71 @@ mod tests {
             let unexpected = async { panic!("active routes should skip gateway migration") };
             f.owner.restore_vpn_profile(unexpected).await.unwrap();
             assert_eq!(Store::open(&catalog).unwrap().current().unwrap(), restored.generation);
+            f.owner.shutdown().await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn profile_check_pins_the_preferred_member_and_resolver_and_retires_on_edit() {
+        within(async {
+            let f = Fixture::with_vpn().await;
+            let backup = listener().await;
+            let primary = listener().await;
+            for (name, socket) in [("primary", &primary), ("backup", &backup)] {
+                f.owner.run(Action::Add(Entry {
+                    name: name.into(),
+                    uri: format!("https://test:synthetic@{}",socket.local_addr().unwrap()),
+                    dns:Default::default(),
+                })).await.unwrap();
+            }
+            let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            edit.routing = serde_json::from_value(serde_json::json!({
+                "enabled":true, "profiles":[
+                    {"name":"global","upstreams":["selected"],"domains":["*"]},
+                    {"name":"ru","upstreams":["backup","primary"],"domains":["ru"],
+                     "dns":{"mode":"custom","provider":{"protocol":"doh","tls_name":"resolver.test","addresses":["8.8.8.8"]},"domains":[],"block_dot":false}}
+                ]
+            })).unwrap();
+            let expiry = tokio::time::Instant::now() + Duration::from_secs(30);
+            f.owner.configure_routing(edit,expiry).await.unwrap();
+            let view = f.owner.run(Action::Status).await.unwrap();
+            let generation = view.routing.unwrap().generation;
+            let route = f.owner.profile_check(generation.clone(),"ru".into()).await.unwrap();
+            assert_eq!(route.entry.name,"primary");
+            f.owner.0.transport.channels.get(&route.entry).observed(false);
+            let check = || crate::internet::check_profile(&f.owner,crate::internet::ProfileCheck {
+                generation:generation.clone(),profile:"ru".into(),
+            },expiry);
+            let server = async { drop(f.upstream_connect(&backup,"8.8.8.8:443").await); };
+            let ((code, reply),()) = tokio::join!(check(),server);
+            assert_eq!(code,200);
+            assert_eq!(reply["result"],"dns");
+            assert_eq!(reply["upstream"],"backup");
+            assert_eq!(reply["profile"],"ru");
+            assert!(reply.get("exit_ip").is_none());
+            let channel = f.owner.0.transport.channels.get(&route.entry);
+            let reselect = async {
+                let peer = f.upstream_connect(&backup,"8.8.8.8:443").await;
+                channel.observed(true);
+                drop(peer);
+            };
+            let ((code, _), ()) = tokio::join!(check(), reselect);
+            assert_eq!(code, 409);
+            channel.observed(false);
+            let change = async {
+                let mut peer = f.upstream_connect(&backup,"8.8.8.8:443").await;
+                let mut dns = view.dns.into_iter().find(|e| e.profile.as_deref()==Some("ru")).unwrap();
+                dns.rules.block_dot = true;
+                f.owner.configure_dns(dns,expiry).await.unwrap();
+                // The old probe must release the pending TLS connection without a reply.
+                let _ = peer.read_to_end(&mut Vec::new()).await;
+            };
+            let ((code,stale),()) = tokio::join!(check(),change);
+            assert_eq!(code,409);
+            assert!(stale.get("exit_ip").is_none());
+            assert_eq!(check().await.0,409);
+            assert_eq!(f.owner.run(Action::Status).await.unwrap().selected.as_deref(),Some("selected"));
+            assert!(f.owner.analytics().rows().is_empty());
             f.owner.shutdown().await;
         }).await;
     }

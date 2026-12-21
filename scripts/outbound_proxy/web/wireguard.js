@@ -7,19 +7,16 @@ window.wireguard = (() => {
   const name = el("wg-name");
   const down = el("wg-down"), up = el("wg-up");
   const file = el("wg-profile-file");
-  const checkButton = el("wg-check");
-  const result = el("wg-result");
   const path = "/api/wireguard";
   const pollMs = 10000;
   const traffic = new Map();
-  const changed = "Route or settings changed. Not checked yet.";
   let status, draft, pendingSecret;
   let recovery = "";
   let saving = false, restoring = false, suspended = false;
   let generation = 0, reading = 0, deadline = 0;
   let poll, expiry, trafficExpiry;
   let routeId, selected, session;
-  let checkNumber = 0, checking = false, revalidating = false;
+  let revalidating = false;
 
   function message(id, text = "") {
     el(id).textContent = text;
@@ -188,10 +185,6 @@ window.wireguard = (() => {
     return status && csrf && !suspended && Date.now() < deadline;
   }
 
-  function canCheck() {
-    return ready() && !saving && !checking && !revalidating && status.enabled && routeId;
-  }
-
   function showForwarding() {
     el("wg-forwarding").textContent = revalidating ? t("Refreshing…") : routeId ? t("Ready") : t("Unavailable");
     el("wg-forwarding").classList.toggle("ready", !revalidating && Boolean(routeId));
@@ -200,7 +193,7 @@ window.wireguard = (() => {
   function controls() {
     const disabled = saving || !ready();
     for (const button of el("wireguard").querySelectorAll("button")) {
-      button.disabled = button === checkButton ? !canCheck() : disabled;
+      button.disabled = disabled;
     }
     el("wg-toggle").disabled = disabled || (!status?.enabled && !profileReady);
     el("wg-submit").disabled = disabled || restoring;
@@ -210,76 +203,11 @@ window.wireguard = (() => {
     name.readOnly = saving;
   }
 
-  let renderCheck = () => {};
-  el("language").addEventListener("change", () => renderCheck());
-
-  function resetCheck(text = "") {
-    checkNumber++;
-    checking = false;
-    result.classList.remove("passed");
-    renderCheck = () => { result.textContent = t(text); };
-    renderCheck();
-  }
-
-  function revalidate(text) {
+  function revalidate() {
     if (!routeId || !status.enabled) return;
-    resetCheck(text);
     revalidating = true;
     showForwarding();
     controls();
-  }
-
-  async function checkInternet() {
-    if (!canCheck()) return;
-    resetCheck("Checking…");
-    checking = true;
-    controls();
-    const token = checkNumber, revision = status.revision, route = routeId, owner = csrf;
-    const current = () => token === checkNumber && owner === csrf && ready();
-    try {
-      const reply = await request(path + "/check", {route_id: route, revision});
-      if (!current()) return;
-      if (reply.route_id !== route || reply.revision !== revision) {
-        revalidate(changed);
-        await refresh();
-        return;
-      }
-      const time = new Date();
-      renderCheck = () => {
-        const detail = {
-          passed: t("Exit IP") + " " + reply.exit_ip,
-          dns: t("DNS lookup failed"),
-          https: t("HTTPS request failed"),
-          exit_ip: t("Could not verify the exit IP")
-        };
-        const passed = reply.result === "passed";
-        result.classList.toggle("passed", passed);
-        result.textContent = t(passed ? "Last check passed" : "Last check") + " · " + time.toLocaleTimeString(document.documentElement.lang)
-          + " · " + reply.elapsed_ms + t(" ms") + "\n" + reply.upstream + " · " + detail[reply.result];
-        if (reply.groups) result.textContent += "\nCloudflare DNS " + (reply.groups.ordinary ? "OK" : t("failed"))
-          + " · Smart DNS " + (reply.groups.smart ? "OK" : t("failed"));
-      };
-      renderCheck();
-    } catch (error) {
-      if (!csrf && !suspended) notice(t("Session expired. Reload the page to continue."), true);
-      if (!current()) return;
-      if (error.status === 409 || error.status === 503) {
-        revalidate(error.status === 409 ? changed : "WireGuard forwarding unavailable.");
-        await refresh();
-        return;
-      }
-      const text = {
-        429: "Another check is running.",
-        504: "Server check timed out."
-      }[error.status] || "Server check failed.";
-      renderCheck = () => { result.textContent = t(text); };
-      renderCheck();
-    } finally {
-      if (current()) {
-        checking = false;
-        controls();
-      }
-    }
   }
 
   function edit(kind, row) {
@@ -376,7 +304,6 @@ window.wireguard = (() => {
     status = session = routeId = null;
     profileReady = false;
     revalidating = false;
-    resetCheck();
     clearProfile();
     el("wireguard").hidden = !text;
     el("wg-details").hidden = true;
@@ -406,13 +333,6 @@ window.wireguard = (() => {
     }
     if (!status) message("wg-notice", recovery);
     const route = view.forwarding ? view.route_id : null;
-    if (session !== csrf || route !== routeId || status?.enabled !== view.status.enabled
-        || status?.revision !== view.status.revision) {
-      if (!view.status.enabled) resetCheck("WireGuard is off.");
-      else if (!route) resetCheck("Forwarding unavailable.");
-      else if ((checking || revalidating) && session === csrf) resetCheck(changed);
-      else resetCheck("Not checked yet.");
-    }
     if (session !== csrf || status?.revision !== view.status.revision
         || status?.server_public !== view.status.server_public) traffic.clear();
     routeId = route;
@@ -449,7 +369,7 @@ window.wireguard = (() => {
 
   async function refresh(state, replaced) {
     if (state && (replaced || state.selected !== selected || state.running === false || state.recovery_pending)) {
-      revalidate(changed);
+      revalidate();
     }
     if (saving || suspended || !csrf) return;
     const token = ++reading;
@@ -497,7 +417,7 @@ window.wireguard = (() => {
       if (!ready()) return;
       if (token !== generation) {
         clearTraffic();
-        revalidate(changed);
+        revalidate();
         if (issuing) enrollmentNotice(t("Profile closed before delivery. Replace the key to create a new profile."));
         return;
       }
@@ -513,7 +433,7 @@ window.wireguard = (() => {
         clearProfile();
         if (error.status !== 400) {
           clearTraffic();
-          revalidate(error.status === 409 ? changed : "Not checked yet.");
+          revalidate();
         }
         if (error.status === 409) message("wg-notice", t("WireGuard settings changed. Review the updated list."));
         else if (error.status === 400) message("wg-notice", action.kind === "limits"
@@ -538,7 +458,6 @@ window.wireguard = (() => {
     unavailable("");
   }
 
-  checkButton.addEventListener("click", checkInternet);
   el("wg-add").addEventListener("click", () => edit("add"));
   el("wg-toggle").addEventListener("click", () => change({kind: "gateway", enabled: !status.enabled}));
   el("wg-close").addEventListener("click", clearProfile);

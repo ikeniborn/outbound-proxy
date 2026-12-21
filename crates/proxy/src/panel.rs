@@ -87,6 +87,7 @@ enum Request {
     Run(Action),
     WireGuard(Control, Instant),
     Internet(wireguard::InternetCheck, Instant),
+    ProfileCheck(crate::internet::ProfileCheck, Instant),
     Routing(Option<Box<crate::operations::RoutingEdit>>, Instant),
     Dns(Box<crate::operations::DnsEdit>, Instant),
 }
@@ -297,6 +298,7 @@ impl Panel {
         match path {
             "/api/session" => {}
             "/api/routing"
+            | "/api/routing/check"
             | "/api/analytics"
             | "/api/upstream/uri"
             | "/api/action"
@@ -362,6 +364,13 @@ impl Panel {
                 crate::strict_json(&body).ok_or(400u16)?,
                 expiry,
             ));
+        }
+        if path == "/api/routing/check" {
+            let check: crate::internet::ProfileCheck = crate::strict_json(&body).ok_or(400u16)?;
+            if check.profile.is_empty() || check.generation.is_empty() {
+                return Err(400);
+            }
+            return Ok(Request::ProfileCheck(check, expiry));
         }
         if path == "/api/wireguard/check" {
             let check: wireguard::InternetCheck = crate::strict_json(&body).ok_or(400u16)?;
@@ -488,6 +497,15 @@ impl Panel {
                     }
                     Err(_) => Reply::error(503, "Check the current DNS settings."),
                 }
+            }
+            Request::ProfileCheck(check, expiry) => {
+                let (code, body) = Box::pin(crate::internet::bounded_check(
+                    &self.internet,
+                    expiry,
+                    crate::internet::check_profile(&self.service.owner, check, expiry),
+                ))
+                .await;
+                Reply::json(code, body)
             }
             Request::Internet(check, expiry) => {
                 // Keep the large probe future off the stack of ordinary panel requests.

@@ -69,9 +69,11 @@
               <div><h3></h3><small class="domains"></small><small class="profile-dns" hidden></small></div>
               <div><strong class="preferred"></strong><small class="backup"></small><div class="priority"></div></div>
               <div class="routing-actions">
+                <button type="button" class="profile-check" disabled>Check internet</button>
                 <button type="button" class="profile-edit">Edit</button>
                 <button type="button" class="profile-remove">Remove</button>
               </div>
+              <small class="profile-result" role="status" aria-live="polite"></small>
             </article>
           </template>
           <small id="routing-unassigned" hidden></small>
@@ -123,13 +125,6 @@
           <dl class="summary">
             <div><dt>Public endpoint</dt><dd id="wg-endpoint"></dd></div>
             <div><dt>Proxy forwarding</dt><dd id="wg-forwarding"></dd></div>
-            <div>
-              <dt id="wg-scope">Tests server DNS and Cloudflare HTTPS through the global selection. Check each VPN device separately.</dt>
-              <dd class="wg-check">
-                <button type="button" id="wg-check" aria-describedby="wg-scope" disabled>Check internet</button>
-                <small id="wg-result" role="status" aria-live="polite"></small>
-              </dd>
-            </div>
           </dl>
           <p id="wg-profile-required" class="warning" hidden>Enable domain rules and configure a profile with a domain and an upstream first.
             <a href="#routing">Routing profiles</a>
@@ -229,10 +224,10 @@
         <select id="dns-mode">
           <option value="default">Default · Cloudflare DoH</option>
           <option value="custom">Custom · All domains</option>
-          <option value="smart">Smart DNS · All domains</option>
           <option value="split">Split · Listed domains</option>
         </select>
         <div id="dns-provider" hidden>
+          <small>Smart DNS uses the same fields. Your provider may require the exit IP of each upstream.</small>
           <label for="dns-protocol">Encrypted transport</label>
           <select id="dns-protocol">
             <option value="doh">HTTPS · 443 · /dns-query</option>
@@ -243,7 +238,7 @@
           <label for="dns-ips">Public IPv4 addresses · 1 to 3</label>
           <input id="dns-ips" placeholder="Comma-separated addresses" spellcheck="false" maxlength="64">
           <div id="dns-split" hidden>
-            <label for="dns-domains">Smart domains · Include subdomains</label>
+            <label for="dns-domains">Provider domains · Include subdomains</label>
             <textarea id="dns-domains" rows="4" placeholder="One domain per line, up to 128" autocapitalize="off" spellcheck="false"></textarea>
             <small>Other names use Cloudflare. A failed group never falls back to the other group.</small>
           </div>

@@ -48,7 +48,7 @@ The panel uses an HTTP-only cookie and a CSRF token. Sessions expire after 1,800
 A new session can evict an older one at the 256-session limit.
 The panel remains available when forwarding is disabled. The upstream list's **Check** buttons queue health measurements without selecting a route.
 
-The separate [WireGuard internet check](#check-internet-from-the-wireguard-card) requires an active route.
+The separate [profile internet check](#check-internet-for-a-profile) uses the first choice of one active profile.
 
 Select **English** or **Русский** in the header. The browser stores only the language preference for this feature.
 The default is English. The language setting leaves catalog values and WireGuard configuration files unchanged.
@@ -128,7 +128,7 @@ With rules and forwarding on, check **First choice for new connections** under *
 The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
 **Retry** means that every member has a known failure. The service can still try those members in priority order.
 **No upstream** means the profile has no members. **No data** means a current choice is unavailable.
-VPN DNS uses this order for every matching question. The global selection handles service checks. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
+VPN DNS uses this order for every matching question. Use **Check internet** on a profile to test its first choice. The global selection still handles automatic failover probes. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
 
 Open **Recent routing errors** in **Routing profiles**. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Choose **Refresh profiles** to update the log. A service restart clears it. It excludes request paths, bodies, headers and credentials.
 
@@ -186,7 +186,7 @@ The graphs generate no speed-test traffic. Totals reset after restart, removal o
 The card follows **Forwarding** when the [Linux gateway](container-install.md#install-the-optional-wireguard-gateway) is installed.
 For the managed site, follow the [MiniPC procedure](legacy-minipc.md#operate-the-wireguard-deployment).
 If the card reports an unavailable gateway, check the service and its private sockets before changing devices.
-A handshake within three minutes is **Recent**. Test the [server route](#check-internet-from-the-wireguard-card) and the device separately. RX and TX count bytes at the gateway and can reset on peer or service restart.
+A handshake within three minutes is **Recent**. Test the [profile](#check-internet-for-a-profile) and the device separately. RX and TX count bytes at the gateway and can reset on peer or service restart.
 
 The browser needs Web Crypto X25519 and local QR support. It sends only the device public key and action metadata to the service.
 The server never stores the device private key. Closing the dialog, ending the session or leaving the page clears the browser's output.
@@ -269,12 +269,11 @@ Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolve
 | Policy | Queries sent to the configured provider | Other queries |
 |---|---|---|
 | Default | None | Cloudflare over HTTPS |
-| Custom | All | None |
-| Smart DNS | All, using your Smart DNS subscription | None |
+| Custom | All, including when using a Smart DNS service | None |
 | Split | Listed names and their subdomains | Cloudflare over HTTPS |
 
 1. Edit the profile whose domains need this policy. Check its domains and upstreams.
-2. Choose a policy. Custom and Smart DNS use the same transport. A provider must offer the Smart DNS service and authorize your exit IP if required.
+2. Choose **Custom** for a DNS provider or a Smart DNS subscription. The provider controls special answers. Register each possible exit IP if required. The panel displays saved `smart` policies as **Custom** and preserves that mode on save.
 3. For a provider, choose [DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) on port 443 at `/dns-query` or [DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858.html) on port 853.
    Enter its TLS hostname and one to three distinct public IPv4 addresses for that name. Use no URL, token or password.
    The upstream must allow authenticated CONNECT to each address. TLS verifies the provider name inside that connection.
@@ -289,21 +288,22 @@ Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolve
 
 Provider requests use fresh encrypted connections. On transport or verification failure the proxy can try another listed address in order.
 A matching DNS reply, including a negative answer, ends the attempt. Neither group retries through the other or connects directly.
-The global server check retains the selected upstream’s legacy policy. Selecting another upstream leaves profile policies unchanged.
+Selecting another global upstream leaves profile policies unchanged.
 With WireGuard installed, [automatic failover](#automatic-failover) requires identical policies, including address and domain order.
 
-### Check internet from the WireGuard card
+### Check internet for a profile
 
-This check measures DNS and HTTPS through the global selection on the server. Test each profile separately from a VPN device.
+Use this check to test the first choice shown on a routing profile. It works independently of WireGuard.
+The server tests the profile directly, even when the diagnostic name would normally match another profile.
 
-1. Open the [local panel](#open-the-browser-panel). Read **Selected upstream** or **Global selection · Service checks** under **Forwarding**.
-2. Check that WireGuard is **On** and **Proxy forwarding** is **Ready**. Ready means the proxy has a committed forwarding route.
-3. Select **Check internet** once. **Checking…** clears the previous IP. Allow up to 15 seconds for the server check. Device controls remain available.
-4. Read **Last check**. A pass shows the tested upstream, the public exit IPv4 address, elapsed milliseconds and local completion time.
+1. Open **Routing profiles**. Enable forwarding and domain rules. The saved profile needs a domain or `*` and an upstream.
+2. Select **Check internet** on that profile. Allow up to 15 seconds. The panel runs one check at a time.
+3. Read **Last check** on that card. A pass shows the tested upstream, DNS and HTTPS results, public exit IPv4 address, elapsed time and local completion time.
 
 The browser contacts only the local panel. The server resolves `one.one.one.one` with the active rules and requires an A record for `1.1.1.1`.
 A provider that rewrites this name can fail the test. The HTTPS step separately verifies [Cloudflare Trace](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/) at `1.1.1.1:443`.
-All checks use the same selected upstream. The proxy never retries directly or selects another route for this check.
+Both steps use the same profile member and the profile’s DNS settings. The service uses the same priority order as new connections.
+The diagnostic stops on failure. It never switches to a reserve, a different profile or DIRECT during the test.
 
 Split tests both groups concurrently with up to eight seconds for each within the overall deadline.
 The second question requests an A record for the first listed domain. If the list covers `one.one.one.one`, the ordinary question requests root name servers instead.
@@ -312,20 +312,16 @@ An apex without an answer may fail even when a subdomain works. A DNS failure sk
 
 | Panel result | What to check |
 |---|---|
-| **Not checked yet** | Start a manual check. Loading the page and refreshing status do not run it. |
+| No result | Start a manual check. Loading the page and refreshing status do not run it. |
 | **DNS lookup failed** | Verify that the upstream permits CONNECT to the resolver and that the selected provider returns the expected answer. |
 | **HTTPS request failed** | Check TLS and the HTTP response from Cloudflare Trace. A failure at this endpoint does not establish a general outage. |
 | **Could not verify the exit IP** | The response did not contain exactly one public IPv4 address. The panel discards the previous address. |
 | **Server check timed out** or **Another check is running** | Wait for the active check to end. Try again manually. |
-| Settings changed, forwarding unavailable or gateway off | Refresh status. Check the gateway and the selected upstream. Run a new check when both are ready. |
+| Settings changed or profile unavailable | Refresh the profiles. Verify forwarding, domain rules, domains and membership before retrying. |
 
-The result stays in the open page across unchanged status refreshes. Reloading the page clears it.
-A route or gateway revision change, failed status read or expired session also clears it.
-When you save a nonempty URI for the active upstream, the panel clears the result even if the address looks unchanged.
-A credential change can leave the same host and port. A blank edit keeps the result.
-A device change conflict or an uncertain response clears the old IP before the next status read.
-If a CLI action or failover selects another upstream, the next successful status refresh updates **Forwarding**.
-The check does not change automatic failover, the upstream list's health measurements or the device configuration.
+Starting a check clears the old IP on that card. A reported change of first choice clears the affected result.
+Results stay in the current page. Refreshing profiles, leaving the page or losing the session clears them.
+The check leaves forwarding, health measurements and devices unchanged. It creates no domain analytics entries.
 
 To test a phone, enable its tunnel on mobile data and make a fresh DNS lookup and HTTPS request.
 Check the phone’s exit address against the route for that destination. DIRECT or another profile can use a different exit address. A recent handshake alone cannot establish that the phone can reach a website.
