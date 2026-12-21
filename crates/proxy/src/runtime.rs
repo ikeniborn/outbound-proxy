@@ -308,7 +308,7 @@ pub(crate) fn dns_changed(a: &gateway_api::Routing, b: &gateway_api::Routing) ->
     a.profiles
         .iter()
         .zip(&b.profiles)
-        .any(|(a, b)| a.dns != b.dns)
+        .any(|(a, b)| !a.disabled && (a.dns != b.dns || a.member_dns != b.member_dns))
 }
 
 impl ProfileRoutes {
@@ -421,7 +421,7 @@ impl Routes {
             .rules
             .profiles
             .iter()
-            .find(|p| p.name == name && !p.domains.is_empty())?;
+            .find(|p| !p.disabled && p.name == name && !p.domains.is_empty())?;
         let (_, first, _) = self
             .transport
             .profile_candidates(&active.entries, &profile.upstreams)
@@ -429,7 +429,7 @@ impl Routes {
             .next()?;
         // Pin both stages to the first live choice, including the profile's resolver.
         let mut entry = first.clone();
-        entry.dns = profile.dns.clone().unwrap_or_default();
+        entry.dns = profile.dns_for(&entry.name);
         Some(CheckRoute {
             id: generation,
             entry: Arc::new(entry),

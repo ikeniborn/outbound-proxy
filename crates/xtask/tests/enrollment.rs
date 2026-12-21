@@ -1128,7 +1128,7 @@ fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Resu
         || !$("#wg-devices").innerText.includes("Save") || !$("#wg-devices").innerText.includes("Удалить")
         || $("#routing-heading").textContent !== "Профили маршрутизации"
         || $("#routing-list h3").textContent !== "Remove" || $(".profile-edit").textContent !== "Изменить"
-        || !$("#routing-save").textContent.includes("Сохранить") || $("#dns-mode").value !== "default") return false;
+        || !$("#routing-save").textContent.includes("Сохранить") || $("#dns-mode").value !== "compare") return false;
       click(".profile-edit");
       if ($("#routing-save").textContent !== "Сохранить профиль" || $("#routing-domains").value !== "*.ru") return false;
       $("#routing-domains").value = "*telegram.org";
@@ -1354,7 +1354,7 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
       click("#routing-save");
       if(!await until(()=>saved.length===1 && !$("#panel").disabled)) return false;
       const [a,b]=routing.profiles;
-      if(a.dns.block_dot || !b.dns.block_dot || b.dns.provider.tls_name!=="dns.example.org"
+      if(a.dns.block_dot || !b.dns.block_dot || b.member_dns.next.tls_name!=="dns.example.org"
         || !$("#routing-list").textContent.includes("dns.example.org")) return false;
       await wireguard.refresh();
       if($("#wg-toggle").disabled || shown("#wg-profile-required")) return false;
@@ -1584,12 +1584,75 @@ fn custom_resolver_keeps_saved_smart_settings() -> Result {
       };
       await routingPanel.refresh();
       click(".profile-edit");
-      if($("#dns-mode").value!=="custom" || $("#dns-mode").options.length!==3
+      if($("#dns-mode").value!=="custom" || $("#dns-mode").options.length!==2
          || $("#dns-host").value!==dns.provider.tls_name || $("#dns-protocol").value!=="dot"
          || !$("#dns-block").checked || !$("#dns-provider").textContent.includes("Smart DNS")) return false;
       click("#routing-save");
       return await until(()=>saved && !$("#panel").disabled)
         && JSON.stringify(saved.routing.profiles[0].dns)===JSON.stringify(dns);
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn compare_dns_and_switch_profiles_independently() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Bind each choice to the tested member and save only on explicit selection",
+        r###"
+      const previous = window.fetch;
+      const dns = {mode:"default",provider:null,domains:[],block_dot:false};
+      const best = {protocol:"dot",tls_name:"common.dot.dns.yandex.net",addresses:["77.88.8.8"]};
+      const fallback = {protocol:"doh",tls_name:"dns.google",addresses:["8.8.8.8"]};
+      let routing = {enabled:true,profiles:[
+        {name:"ru",domains:["ru"],upstreams:["a","b"],dns},
+        {name:"other",domains:["*"],upstreams:["c"],dns}
+      ]};
+      const saved = [], probes = [];
+      window.confirm=()=>true;
+      window.fetch=async(path,opts)=>{
+        if(path==="/api/routing/dns"){
+          const query=JSON.parse(opts.body);
+          probes.push(query);
+          return Response.json({...query,results:[{provider:best,elapsed_ms:105},{provider:fallback,elapsed_ms:null}]});
+        }
+        if(path!=="/api/routing")return previous(path,opts);
+        if(opts.method==="GET")return Response.json({generation:"demo",routing,upstreams:["a","b","c"],dns_default:dns,errors:[]});
+        routing=JSON.parse(opts.body).routing;
+        saved.push(routing);
+        return Response.json({});
+      };
+      await routingPanel.refresh();
+      click(".profile-edit");
+      if ($("#dns-member").value!=="a" || $("#dns-mode").options.length!==2 || probes.length) return false;
+      click("#dns-test");
+      if (!await until(()=>$("#dns-results button")) || probes[0].name!=="a" || probes[0].generation!=="demo"
+        || !$("#dns-results").textContent.includes("Fastest") || !$("#dns-results button:last-child").disabled || saved.length) return false;
+      click("#dns-results button");
+      const choose=(id,value)=>{ $(id).value=value; $(id).dispatchEvent(new Event("change")); };
+      choose("#dns-member","b");
+      choose("#dns-mode","custom");
+      $("#dns-host").value="dns.google";
+      $("#dns-ips").value="8.8.8.8";
+      choose("#dns-member","a");
+      if (!$("#dns-current").textContent.includes("77.88.8.8")) return false;
+      click("#routing-save");
+      const committed=n=>until(()=>saved.length===n&&!$("#panel").disabled);
+      if(!await committed(1))return false;
+      const original=routing.profiles[0].member_dns;
+      if(original.a.protocol!=="dot" || original.b.tls_name!=="dns.google" || routing.profiles[1].member_dns) return false;
+      click(".profile-toggle");
+      if(!await committed(2) || !routing.profiles[0].disabled || !$(".profile-check").disabled
+        || !$(".profile-health-check").disabled || $(".profile-toggle").getAttribute("aria-checked")!=="false")return false;
+      click(".profile-toggle");
+      if(!await committed(3) || "disabled" in routing.profiles[0] || JSON.stringify(routing.profiles[0].member_dns)!==JSON.stringify(original))return false;
+      click('[aria-label="Edit profile other"]');
+      click('#routing-assignments input[value="a"]');
+      click("#routing-save");
+      return await committed(4) && !routing.profiles[0].member_dns.a
+        && routing.profiles[1].member_dns.a.tls_name===best.tls_name && probes.length===1;
     "###,
     )
 }

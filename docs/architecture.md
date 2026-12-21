@@ -19,7 +19,7 @@ flowchart TD
     profile -->|"Matching domain or *"| pool{"Profile member available?"}
     pool -->|"Yes"| route
     pool -->|"No"| failure["Fail and record error"]
-    profile -->|"No match and no *"| origin["DIRECT to public destination"]
+    profile -->|"Disabled suffix or no applicable rule"| origin["DIRECT to public destination"]
     route -->|"VLESS"| helper["Private Xray process"]
     route -->|"HTTPS"| https["HTTPS proxy"]
     helper -->|"TCP with TLS or REALITY"| vless["VLESS server"]
@@ -38,9 +38,9 @@ If setup fails, the request fails. The relay never replays an interrupted reques
 
 ## Optional routing profiles
 
-The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. Saving those drafts preserves active connections. The installer includes routing settings in restore checks. CLI status omits them.
+The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. A disabled suffix resolves to DIRECT before wildcard fallback. A disabled wildcard contributes no route. The startup migration never replaces explicitly disabled profiles with a legacy wildcard. The installer includes routing settings in restore checks. CLI status omits them.
 
-With rules disabled, published endpoints and Docker clients use the selected upstream. WireGuard activation requires enabled rules and a profile with both a domain and a member. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
+With rules disabled, published endpoints and Docker clients use the selected upstream. WireGuard activation requires enabled rules and an enabled profile with both a domain and a member. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
 
 The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 or 429 ends the CONNECT attempt and appears in the routing log. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
 
@@ -48,12 +48,14 @@ Published endpoints and the Docker bridge retain their source checks. The HTTP p
 
 The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. The VPN resolver matches the question independently. It preserves wire label boundaries and uses the same profile priority as TCP. A later connection can use a different member if availability changes.
 
-The proxy matches validated DNS questions against complete labels, independent of the question type. A match selects the profile resolver and restricts retries to that profile. A miss without `*` uses direct, verified Cloudflare DoH from the service. The deployment policy still excludes forbidden destinations. The service never sends a failed profile query through DIRECT.
+The proxy matches validated DNS questions against complete labels, independent of the question type. An enabled match restricts retries to that profile. Each attempted member uses its own provider from `member_dns` or inherits the saved profile policy. A miss without `*` uses direct, verified Cloudflare DoH from the service. The deployment policy still excludes forbidden destinations. The service never sends a failed profile query through DIRECT.
 
 Only the built-in DoH resolver can reuse a connection. Each immutable route keeps one idle slot and checks the upstream name or DIRECT before checkout. The previous grant owns the slot until a fresh authorized query takes it. A committed DNS policy change drains VPN sessions and replaces the snapshot. The HTTP listeners stay open.
 
+The authenticated comparison endpoint `POST /api/routing/dns` accepts a saved member name and catalog generation. It uses two batches of three fixed resolver addresses with a five-second limit per batch. Only a verified reply with a permitted IPv4 answer qualifies. The comparison shares the manual check slot and deadline, releases the catalog lock before network work and rejects a superseded generation. It leaves availability and priority unchanged.
+
 The [manual profile check](operations.md#check-internet-for-a-profile) uses authenticated POST `/api/routing/check`.
-The browser sends the profile name and catalog generation. The service selects the first active member and applies the profile DNS policy.
+The browser sends the profile name and catalog generation. The service selects the first active member and applies its effective DNS policy.
 It releases both locks before testing DNS and Cloudflare HTTPS. Route retirement cancels the probe.
 The service rechecks the generation and member before reporting the result. The legacy WireGuard API shares the concurrency limit and deadline.
 
@@ -109,7 +111,7 @@ The first passing eligible candidate wins. If no candidate passes, the current s
 
 Authenticated POST `/api/routing/health` accepts the saved generation and profile name. The owner checks both and queues all members on the existing worker. The panel polls `/api/health` for individual results. With active rules, the owner reads the catalog generation and measurements under the same lock. During a write, a poll can return byte counters without a verified generation. The panel only shows profile measurements and choices for the displayed generation. A changed endpoint, profile, DNS policy or test domain invalidates the old measurement. A test-domain change preserves live sessions and byte totals.
 
-The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with the profile DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
+The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with its effective DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
 
 For an active profile the health worker limits each DNS and HTTPS probe to five seconds. The resolver divides this budget equally among the configured DNS addresses. The outer deadline also covers HTTPS. On the first failure the worker schedules one retry for the same target after three seconds. Other targets can run during the delay. Only the final result updates the measurement and member priority. Replacing or removing the target discards the pending retry.
 

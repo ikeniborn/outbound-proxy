@@ -98,11 +98,11 @@ dialog h2 { margin-bottom: 1rem; }
 .routing-actions, .routing-mode { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 .routing-mode { margin: 1rem 0; gap: .75rem; }
 #routing-summary { flex: 1 1 18rem; }
-#routing-enabled { display: inline-flex; gap: .55rem; align-items: center; }
-#routing-enabled::before { content: ""; width: 2rem; height: 1.15rem; border-radius: 1rem;
+#routing-enabled, .profile-toggle { display: inline-flex; gap: .55rem; align-items: center; }
+#routing-enabled::before, .profile-toggle::before { content: ""; width: 2rem; height: 1.15rem; border-radius: 1rem;
   background: radial-gradient(circle at .58rem, white 36%, transparent 40%) #657780; }
-#routing-enabled[aria-checked="true"]::before { transform: rotate(180deg); background-color: var(--accent); }
-#routing-enabled[aria-checked="true"] { color: var(--accent); background: #dceee8; border-color: #60b39b; }
+#routing-enabled[aria-checked="true"]::before, .profile-toggle[aria-checked="true"]::before { transform: rotate(180deg); background-color: var(--accent); }
+#routing-enabled[aria-checked="true"], .profile-toggle[aria-checked="true"] { color: var(--accent); background: #dceee8; border-color: #60b39b; }
 #routing-notice, #routing-priority, #routing-unassigned { display: block; margin-top: .75rem; }
 #routing-unassigned { color: #854000; }
 #routing-list { display: grid; gap: .65rem; }
@@ -120,6 +120,10 @@ dialog h2 { margin-bottom: 1rem; }
 .profile-health-results { display: flex; flex-wrap: wrap; gap: .25rem 1.2rem; font-variant-numeric: tabular-nums; }
 .profile-health-results .available { color: var(--accent); }
 .profile-health-results .unavailable { color: #a33324; }
+#dns-results { display: grid; gap: .35rem; margin-top: .5rem; font-variant-numeric: tabular-nums; }
+#dns-results button { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+#dns-results button:first-child:enabled { color: var(--accent); border-color: var(--accent); }
+.profile-dns { white-space: pre-line; }
 #routing-check-domain { margin-bottom: .4rem; }
 #routing-list .domains { max-height: 4.5rem; overflow: auto; }
 #routing-list .priority { font-size: .92rem; font-weight: 600; }

@@ -1,11 +1,15 @@
 //! Private outgoing routes shared by the catalog and backup verifier.
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_dns: BTreeMap<String, crate::Provider>,
     pub domains: Vec<String>,
     pub upstreams: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +38,18 @@ fn suffix(domain: &str) -> &str {
     domain.strip_suffix('.').unwrap_or(domain)
 }
 
+impl Profile {
+    pub fn dns_for(&self, member: &str) -> crate::DnsRules {
+        let mut rules = self.dns.clone().unwrap_or_default();
+        if let Some(provider) = self.member_dns.get(member) {
+            rules.mode = crate::DnsMode::Custom;
+            rules.provider = Some(provider.clone());
+            rules.domains.clear();
+        }
+        rules
+    }
+}
+
 impl Routing {
     /// Preserve the v0.7 catalog shape until the next operator edit. A
     /// missing policy inherits the selected resolver when the catalog loads.
@@ -42,6 +58,8 @@ impl Routing {
             enabled: true,
             profiles: vec![Profile {
                 name: "Default".into(),
+                disabled: false,
+                member_dns: Default::default(),
                 domains: vec!["*".into()],
                 upstreams,
                 dns: None,
@@ -63,14 +81,17 @@ impl Routing {
             && self
                 .profiles
                 .iter()
-                .any(|p| !p.domains.is_empty() && !p.upstreams.is_empty())
+                .any(|p| !p.disabled && !p.domains.is_empty() && !p.upstreams.is_empty())
     }
 
     pub fn same_routes(&self, other: &Self) -> bool {
         self.enabled == other.enabled
             && self.profiles.len() == other.profiles.len()
             && self.profiles.iter().zip(&other.profiles).all(|(a, b)| {
-                a.name == b.name && a.domains == b.domains && a.upstreams == b.upstreams
+                a.name == b.name
+                    && a.disabled == b.disabled
+                    && a.domains == b.domains
+                    && (a.disabled || a.upstreams == b.upstreams)
             })
     }
 
@@ -87,7 +108,7 @@ impl Routing {
         for profile in &self.profiles {
             for domain in &profile.domains {
                 if domain == "*" {
-                    fallback = Some(profile);
+                    fallback = (!profile.disabled).then_some(profile);
                     continue;
                 }
                 let mut labels = host.rsplit('.');
@@ -96,7 +117,8 @@ impl Routing {
                         .next()
                         .is_some_and(|label| label.eq_ignore_ascii_case(part))
                 }) {
-                    return Some(profile);
+                    // Disabled suffixes reserve their names for DIRECT, even with an active wildcard.
+                    return (!profile.disabled).then_some(profile);
                 }
             }
         }
@@ -112,6 +134,9 @@ impl Routing {
         let mut domains = HashSet::new();
         for p in &self.profiles {
             if p.dns.as_ref().is_some_and(|dns| !dns.valid())
+                || p.member_dns
+                    .iter()
+                    .any(|(name, provider)| !provider.valid() || !p.upstreams.contains(name))
                 || !p.check_domain.contains('.')
                 || !crate::dns::domain_suffix(&p.check_domain)
                 || p.name.is_empty()

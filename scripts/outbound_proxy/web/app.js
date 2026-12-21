@@ -648,44 +648,134 @@ const routingPanel = (() => {
 
   const mode = el("dns-mode");
   const dnsSection = el("profile-dns");
-  function dnsFields() {
-    const custom = mode.value !== "default", split = mode.value === "split";
-    el("dns-provider").hidden = !custom;
-    el("dns-split").hidden = !split;
-    el("dns-ips").required = el("dns-host").required = custom;
-    el("dns-domains").required = split;
+  const memberSelect = el("dns-member");
+  const results = el("dns-results");
+  const compare = el("dns-test");
+  const selectedMembers = () => [...fields.querySelectorAll("input:checked")].map(check => check.value);
+  const builtin = {protocol: "doh", tls_name: "cloudflare-dns.com", addresses: ["1.1.1.1"]};
+
+  function providerLabel(provider) {
+    return [provider.tls_name, provider.protocol === "dot" ? "DoT" : "DoH", provider.addresses.join(", ")].join(" · ");
   }
 
-  function policyLabel({mode, provider, block_dot}) {
-    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: t("Custom"), split: t("Split DNS")}[mode];
-    const via = provider ? " · " + provider.tls_name + " · " + (provider.protocol === "dot" ? "DoT" : "DoH") : "";
-    return label + via + (block_dot ? " · " + t("Device TCP 853 blocked") : "");
+  function policyLabel(rules) {
+    if (!rules.provider) return "Cloudflare · DoH · 1.1.1.1";
+    return (rules.mode === "split" ? t("Saved Split DNS") + " · " : "") + providerLabel(rules.provider);
   }
 
-  function loadDns(rules) {
+  function withProviders(profile, providers) {
+    const next = {...profile};
+    delete next.member_dns;
+    if (providers.length) next.member_dns = Object.fromEntries(providers);
+    return next;
+  }
+
+  // Keep the comparison and unsaved provider specific to one dialog and member.
+  function editDns(rules, generation, routing) {
     dnsSection.hidden = dnsSection.disabled = !rules;
-    if (!rules) return;
-    const {provider, domains, block_dot} = rules;
-    mode.value = rules.mode === "smart" ? "custom" : rules.mode;
-    el("dns-protocol").value = provider?.protocol || "doh";
-    el("dns-host").value = provider?.tls_name || "";
-    el("dns-ips").value = provider?.addresses.join(", ") || "";
-    el("dns-domains").value = domains.join("\n");
-    el("dns-block").checked = block_dot;
-    dnsFields();
-  }
-  mode.addEventListener("change", dnsFields);
-
-  function readDns(previous) {
-    const words = id => el(id).value.trim().split(/[\s,]+/);
-    const canonical = name => name.trim().toLowerCase().replace(/\.$/, "");
-    const provider = mode.value === "default" ? null : {
-      protocol: el("dns-protocol").value, tls_name: canonical(el("dns-host").value), addresses: words("dns-ips")
+    if (!rules) return () => [];
+    el("dns-block").checked = rules.block_dot;
+    const drafts = new Map();
+    let editingMember;
+    const providerOf = member => {
+      const saved = owner(routing, member)?.member_dns;
+      return saved && Object.hasOwn(saved, member) ? saved[member] : undefined;
     };
-    const domains = mode.value === "split" ? words("dns-domains").map(canonical) : [];
-    // Retain the legacy alias so saving an unchanged profile cannot retire VPN sessions.
-    const savedMode = mode.value === "custom" && previous?.mode === "smart" ? "smart" : mode.value;
-    return {mode: savedMode, provider, domains, block_dot: el("dns-block").checked};
+    function displayMember() {
+      editingMember = memberSelect.value;
+      const present = Boolean(editingMember);
+      el("dns-member-settings").hidden = !present;
+      el("dns-empty").hidden = present;
+      results.replaceChildren();
+      if (!present) {
+        el("dns-ips").required = el("dns-host").required = false;
+        return;
+      }
+      const saved = providerOf(editingMember);
+      const draft = drafts.get(editingMember);
+      const provider = draft?.provider || saved || rules.provider || builtin;
+      mode.value = draft?.mode || (saved || rules.provider ? "custom" : "compare");
+      el("dns-protocol").value = provider.protocol;
+      el("dns-host").value = provider.tls_name;
+      el("dns-ips").value = provider.addresses.join(", ");
+      el("dns-current").textContent = t("DNS for {0}", editingMember) + " · " +
+        (draft?.provider || saved ? providerLabel(provider) : policyLabel(rules));
+      showMode();
+    }
+
+    function showMode() {
+      const manual = mode.value === "custom";
+      el("dns-provider").hidden = !manual;
+      el("dns-compare").hidden = manual;
+      el("dns-ips").required = el("dns-host").required = manual;
+    }
+
+    function remember() {
+      if (!editingMember) return;
+      const draft = drafts.get(editingMember) || {};
+      draft.mode = mode.value;
+      if (mode.value === "custom") {
+        const provider = {
+          protocol: el("dns-protocol").value,
+          tls_name: el("dns-host").value.trim().toLowerCase().replace(/\.$/, ""),
+          addresses: el("dns-ips").value.trim().split(/[\s,]+/)
+        };
+        const before = providerOf(editingMember) || rules.provider || builtin;
+        if (providerLabel(provider) !== providerLabel(before)) draft.provider = provider;
+        else delete draft.provider;
+      }
+      drafts.set(editingMember, draft);
+    }
+
+    function updateMembers() {
+      remember();
+      const members = selectedMembers();
+      memberSelect.replaceChildren(...members.map(member => new Option(member, member)));
+      if (members.includes(editingMember)) memberSelect.value = editingMember;
+      displayMember();
+    }
+    fields.onchange = updateMembers;
+    memberSelect.onchange = () => { remember(); displayMember(); };
+    mode.onchange = showMode;
+    updateMembers();
+    compare.disabled = false;
+    compare.onclick = async () => {
+      const member = editingMember;
+      const run = compare.onclick;
+      const current = () => dialog.open && member === editingMember && compare.onclick === run;
+      compare.disabled = true;
+      results.textContent = t("Checking…");
+      try {
+        const response = await request("/api/routing/dns", {generation, name: member});
+        if (!current()) return;
+        if (snapshot?.generation !== generation || response.generation !== generation || response.name !== member) {
+          throw new Error(t("Settings changed. Refresh status and try again."));
+        }
+        results.replaceChildren();
+        const any = response.results.some(row => row.elapsed_ms !== null);
+        if (!any) results.textContent = t("No DNS server answered through this upstream.");
+        for (const [i, row] of response.results.entries()) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.disabled = row.elapsed_ms === null;
+          const time = button.disabled ? t("Unavailable") : row.elapsed_ms + t(" ms");
+          button.textContent = (any && i === 0 ? t("Fastest") + " · " : "") + time + " · " + providerLabel(row.provider);
+          button.onclick = () => {
+            drafts.set(member, {mode: "compare", provider: row.provider});
+            displayMember();
+          };
+          results.append(button);
+        }
+      } catch (failure) {
+        if (current()) results.textContent = failure.status === 429 ? t("A check is already running. Try again shortly.") : failure.message;
+      } finally {
+        if (compare.onclick === run) compare.disabled = false;
+      }
+    };
+    return members => {
+      remember();
+      return members.map(member => [member, drafts.get(member)?.provider || providerOf(member)]).filter(([, p]) => p);
+    };
   }
 
   // Older panel versions stored suffixes without the wildcard.
@@ -828,14 +918,17 @@ const routingPanel = (() => {
     const dns = profile.dns ?? snapshot.dns_default;
     if (dns && snapshot.dns_default) {
       const summary = item.querySelector(".profile-dns");
-      summary.textContent = t("Profile DNS") + " · " + policyLabel(dns);
+      const overrides = profile.member_dns;
+      const providers = overrides ? profile.upstreams.map(member =>
+        member + " · " + (Object.hasOwn(overrides, member) ? providerLabel(overrides[member]) : policyLabel(dns))).join("\n") : policyLabel(dns);
+      summary.textContent = t("Profile DNS") + " · " + providers + (dns.block_dot ? " · " + t("Device TCP 853 blocked") : "");
       summary.hidden = false;
     }
     const members = snapshot.upstreams.filter(u => profile.upstreams.includes(u));
     item.querySelector(".profile-target").textContent = t("Test domain") + " · " + (profile.check_domain ?? defaultDomain);
     const health = item.querySelector(".profile-health-check");
     health.setAttribute("aria-label", t("Check upstreams") + " · " + profile.name);
-    if (snapshot.routing.enabled) {
+    if (snapshot.routing.enabled && !profile.disabled) {
       const results = item.querySelector(".profile-health-results");
       for (const member of members) {
         const sample = document.createElement("small");
@@ -861,6 +954,20 @@ const routingPanel = (() => {
     const check = item.querySelector(".profile-check");
     check.setAttribute("aria-label", t("Check internet") + " · " + profile.name);
     check.onclick = () => checkInternet(profile, item);
+    const toggle = item.querySelector(".profile-toggle");
+    toggle.textContent = profile.disabled ? t("Disabled") : t("Enabled");
+    toggle.setAttribute("aria-label", t("Profile") + " " + profile.name);
+    toggle.setAttribute("aria-checked", String(!profile.disabled));
+    toggle.onclick = () => {
+      const {generation, routing} = snapshot;
+      const prompt = profile.disabled ? t("Enable profile {0}?", profile.name)
+        : t("Disable profile {0}? Its domains will go DIRECT even if another profile has *.", profile.name);
+      if (routing.enabled && !window.confirm(prompt + " " + t("Active sessions will close."))) return;
+      const changed = {...profile};
+      if (profile.disabled) delete changed.disabled;
+      else changed.disabled = true;
+      commit(generation, {...routing, profiles: routing.profiles.map(p => p === profile ? changed : p)});
+    };
     const editButton = item.querySelector(".profile-edit");
     editButton.setAttribute("aria-label", t("Edit profile") + " " + profile.name);
     editButton.onclick = () => edit(index);
@@ -913,10 +1020,11 @@ const routingPanel = (() => {
     }
     for (const [index, profile] of (rules?.profiles || []).entries()) {
       const item = list.children[index];
-      showAvailability(item, profile, rules.enabled);
+      item.querySelector(".profile-health").hidden = Boolean(profile.disabled);
+      showAvailability(item, profile, rules.enabled && !profile.disabled);
       const field = item.querySelector(".preferred");
       const check = item.querySelector(".profile-check");
-      const ready = active && profile.domains.length && profile.upstreams.length;
+      const ready = active && !profile.disabled && profile.domains.length && profile.upstreams.length;
       check.disabled = !ready || Boolean(checkingProfile);
       check.title = t(ready ? "Tests DNS and Cloudflare HTTPS through this profile’s first choice."
         : "Enable forwarding and domain rules, then assign a domain and an upstream.");
@@ -929,11 +1037,12 @@ const routingPanel = (() => {
       const value = !choice ? t("No data") : !choice.upstream ? t("No upstream")
         : choice.retry ? t("Retry {0} (all failed)", choice.upstream) : choice.upstream;
       const failed = Boolean(choice && (!choice.upstream || choice.retry));
-      field.textContent = active ? t("First choice: {0}", value) : "";
+      field.textContent = !active ? "" : profile.disabled ? "DIRECT" : t("First choice: {0}", value);
+      if (profile.disabled) item.querySelector(".backup").textContent = t("Settings saved");
       field.classList.toggle("failed", failed);
-      if (active) add(profile.name, value, failed);
+      if (active && !profile.disabled) add(profile.name, value, failed);
     }
-    if (active && !rules.profiles.some(p => p.domains.includes("*"))) {
+    if (active && !rules.profiles.some(p => !p.disabled && p.domains.includes("*"))) {
       add(t("Other destinations"), "DIRECT", false);
     }
   }
@@ -951,7 +1060,7 @@ const routingPanel = (() => {
       enabled.disabled = !routing.enabled && (!routing.profiles.length || free.length > 0);
       enabled.textContent = routing.enabled ? t("Domain rules on") : t("Domain rules off");
       enabled.setAttribute("aria-checked", String(routing.enabled));
-      const fallback = routing.profiles.find(p => p.domains.includes("*"));
+      const fallback = routing.profiles.find(p => !p.disabled && p.domains.includes("*"));
       const remaining = fallback ? t("Other destinations use {0}.", fallback.name) : t("Other destinations go DIRECT from this server.");
       el("routing-summary").textContent = routing.enabled
         ? t("Profiles route VPN connections, VPN DNS, published endpoints and Docker. {0}", remaining)
@@ -1031,7 +1140,6 @@ const routingPanel = (() => {
     name.value = profile?.name || "";
     testDomain.value = profile?.check_domain ?? defaultDomain;
     const previousDns = snapshot.dns_default && (profile?.dns ?? snapshot.dns_default);
-    loadDns(previousDns);
     const saved = new Map(profile?.domains.map(rule => [display(rule), rule]));
     domains.value = [...saved.keys(), host].filter(Boolean).join("\n");
     message(error, "");
@@ -1054,14 +1162,15 @@ const routingPanel = (() => {
       label.append(check, (i + 1) + ". " + upstream + move);
       fields.append(label);
     }
+    const readProviders = editDns(previousDns, generation, routing);
     el("routing-form").onsubmit = event => {
       event.preventDefault();
       if (dialog.inert) return;
-      const members = [...fields.querySelectorAll("input:checked")].map(check => check.value);
+      const members = selectedMembers();
       // Preserve bare suffixes and member order on an unchanged save. A rewrite can close live sessions.
       const rules = domains.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean).map(rule => saved.get(rule) || rule);
       const unchanged = profile && members.length === profile.upstreams.length && members.every(u => profile.upstreams.includes(u));
-      const changed = {...profile, name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
+      let changed = {...profile, name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
       const target = testDomain.value.trim().toLowerCase().replace(/\.$/, "");
       if (!target.includes(".") || !validDomain(target) || /[^\x00-\x7F]/.test(testDomain.value)) {
         message(error, t("Enter a test domain such as example.com without a wildcard, URL or port."));
@@ -1070,10 +1179,16 @@ const routingPanel = (() => {
       }
       if (target === defaultDomain) delete changed.check_domain;
       else changed.check_domain = target;
-      if (!dnsSection.disabled) changed.dns = readDns(previousDns);
+      if (previousDns) {
+        changed.dns = {...previousDns, block_dot: el("dns-block").checked};
+        changed = withProviders(changed, readProviders(members));
+      }
       const moves = members.filter(u => !profile?.upstreams.includes(u) && owner(routing, u));
-      const profiles = routing.profiles.map(p => p === profile ? changed
-        : {...p, upstreams: p.upstreams.filter(u => !moves.includes(u))});
+      const profiles = routing.profiles.map(p => {
+        if (p === profile) return changed;
+        const remaining = p.upstreams.filter(u => !moves.includes(u));
+        return withProviders({...p, upstreams: remaining}, Object.entries(p.member_dns || {}).filter(([u]) => !moves.includes(u)));
+      });
       if (!profile) profiles.push(changed);
       const problem = validate(profiles);
       if (problem) return message(error, problem);

@@ -26,6 +26,82 @@ use tokio::{
 const QUERY: &[u8] = b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x03one\x03one\x03one\x03one\0\0\x01\0\x01";
 const TARGET: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443);
 
+// Compare only fixed public resolvers. Never send a user's domain list to candidates.
+const SAMPLE: &[u8] = b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+const DNS_BUDGET: Duration = Duration::from_secs(5);
+
+#[derive(serde::Serialize)]
+pub(crate) struct Timing {
+    provider: gateway_api::Provider,
+    elapsed_ms: Option<u128>,
+}
+
+async fn measure_dns(
+    transport: &transport::Transport,
+    member: &crate::catalog::Entry,
+    policy: &Policy,
+    provider: gateway_api::Provider,
+) -> Timing {
+    let mut entry = member.clone();
+    entry.dns = gateway_api::DnsRules {
+        mode: DnsMode::Custom,
+        provider: Some(provider.clone()),
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let elapsed_ms = tokio::time::timeout(DNS_BUDGET, async {
+        let mut resolver =
+            Resolver::new(transport.clone(), std::sync::Arc::new(entry), policy).ok()?;
+        let answer = Box::pin(resolver.query(SAMPLE)).await.ok()?;
+        gateway_api::ipv4_answers(&answer)
+            .into_iter()
+            .any(|ip| policy.allows_tcp(SocketAddrV4::new(ip, 443)))
+            .then(|| start.elapsed().as_millis())
+    })
+    .await
+    .ok()
+    .flatten();
+    Timing {
+        provider,
+        elapsed_ms,
+    }
+}
+
+pub(crate) async fn compare_dns(
+    transport: &transport::Transport,
+    entry: &crate::catalog::Entry,
+    policy: &Policy,
+) -> Vec<Timing> {
+    use gateway_api::Protocol::{Doh, Dot};
+    let probe = |protocol, host: &str, ip| {
+        measure_dns(
+            transport,
+            entry,
+            policy,
+            gateway_api::Provider {
+                protocol,
+                tls_name: host.into(),
+                addresses: vec![Ipv4Addr::from(ip)],
+            },
+        )
+    };
+    let mut results = Vec::new();
+    // Two batches keep a slow server from starving the other candidates.
+    for (yandex, cloudflare, google) in [
+        ([77, 88, 8, 8], [1, 1, 1, 1], [8, 8, 8, 8]),
+        ([77, 88, 8, 1], [1, 0, 0, 1], [8, 8, 4, 4]),
+    ] {
+        let (a, b, c) = tokio::join!(
+            probe(Dot, "common.dot.dns.yandex.net", yandex),
+            probe(Doh, "cloudflare-dns.com", cloudflare),
+            probe(Doh, "dns.google", google),
+        );
+        results.extend([a, b, c]);
+    }
+    results.sort_by_key(|r| r.elapsed_ms.unwrap_or(u128::MAX));
+    results
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Dns,
@@ -287,6 +363,53 @@ mod tests {
         reply[7] = 1;
         reply.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\x01\x01\x01\x01");
         reply
+    }
+
+    #[tokio::test]
+    async fn resolver_comparison_sends_authenticated_queries_and_ranks_only_valid_answers() {
+        within(async {
+            let f = Fixture::new().await;
+            let transport = f.ca.transport();
+            let policy =
+                Policy::deployment("9.9.9.9:51821".parse().unwrap(), "9.9.9.9/32").unwrap();
+            let server = async {
+                for _ in 0..6 {
+                    let mut outer = f.proxy().await;
+                    let request = head(&mut outer).await;
+                    assert!(authenticated(&request));
+                    if !request.starts_with("CONNECT 77.88.8.8:853 ") {
+                        outer
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    outer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                    outer.flush().await.unwrap();
+                    let mut tls =
+                        f.ca.server("common.dot.dns.yandex.net")
+                            .accept(outer)
+                            .await
+                            .unwrap();
+                    let mut query = vec![0; tls.read_u16().await.unwrap() as usize];
+                    tls.read_exact(&mut query).await.unwrap();
+                    assert_eq!(query, SAMPLE);
+                    query[2] = 0x81;
+                    query[7] = 1;
+                    query.extend_from_slice(&answer()[QUESTION.len()..]);
+                    tls.write_u16(query.len() as u16).await.unwrap();
+                    tls.write_all(&query).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+            };
+            let (rows, ()) = tokio::join!(compare_dns(&transport, &f.entry, &policy), server);
+            assert_eq!(rows.len(), 6);
+            assert_eq!(rows[0].provider.addresses, [Ipv4Addr::new(77, 88, 8, 8)]);
+            assert!(rows[0].elapsed_ms.is_some());
+            assert!(rows[1..].iter().all(|row| row.elapsed_ms.is_none()));
+            assert!(f.entry.dns.is_default());
+        })
+        .await;
     }
 
     async fn connect(f: &Fixture) -> TlsStream<TcpStream> {

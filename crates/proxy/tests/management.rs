@@ -1170,3 +1170,38 @@ async fn analytics_requires_a_session_and_an_explicit_clear() {
     time::advance(Duration::from_secs(1801)).await;
     server.get(path, &auth, 403).await;
 }
+
+#[tokio::test]
+async fn resolver_comparison_is_local_authenticated_and_bound_to_a_saved_member() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    let path = "/api/routing/dns";
+    server.get(path, &auth, 404).await;
+    server.post(path, "{}", "", 403).await;
+    let generation = server.get("/api/routing", &auth, 200).await.json()["generation"].clone();
+    for input in [
+        json!({"generation":generation,"name":"missing","uri":"https://untrusted.test"}),
+        json!({"generation":generation,"name":"missing","addresses":["127.0.0.1"]}),
+    ] {
+        server.post(path, &input.to_string(), &auth, 400).await;
+    }
+    let missing = json!({"generation":generation,"name":"missing"});
+    server.post(path, &missing.to_string(), &auth, 409).await;
+    let action = json!({"action":"add","name":"stub","uri":"https://test:private@127.0.0.1:1"});
+    server.action(&action.to_string(), &auth, 200).await;
+    let stale = json!({"generation":generation,"name":"stub"});
+    server.post(path, &stale.to_string(), &auth, 409).await;
+    let before = server.get("/api/routing", &auth, 200).await.json();
+    let query = json!({"generation":before["generation"],"name":"stub"});
+    let response = server
+        .post(path, &query.to_string(), &auth, 200)
+        .await
+        .json();
+    assert_eq!(response["name"], "stub");
+    assert_eq!(response["generation"], before["generation"]);
+    assert!(!response.to_string().contains("private"));
+    let rows = response["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| r["elapsed_ms"].is_null()));
+    assert_eq!(server.get("/api/routing", &auth, 200).await.json(), before);
+}
