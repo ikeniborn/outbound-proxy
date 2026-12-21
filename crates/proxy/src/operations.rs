@@ -1645,8 +1645,7 @@ check_domain: "example.com".into(),
         .await;
     }
 
-    #[tokio::test]
-    async fn profile_availability_failover_uses_the_alternate_profile_site_and_dns() {
+    async fn profile_with_standby() -> (Fixture, TcpListener) {
         let f = Fixture::new().await;
         let standby = listener().await;
         f.profile_site().await;
@@ -1661,6 +1660,12 @@ check_domain: "example.com".into(),
             ))
             .await
             .unwrap();
+        (f, standby)
+    }
+
+    #[tokio::test]
+    async fn profile_availability_failover_uses_the_alternate_profile_site_and_dns() {
+        let (f, standby) = profile_with_standby().await;
         let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
         edit.routing.profiles[0].upstreams = vec!["standby".into()];
         edit.routing.profiles.push(serde_json::from_value(serde_json::json!({
@@ -1691,6 +1696,80 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
+    async fn profile_health_delay_allows_other_checks_and_cancels_on_removal() {
+        let (f, standby) = profile_with_standby().await;
+        let monitor = crate::health::Monitor::new(f.owner.entries(), f.owner.0.transport.clone());
+        let worker = tokio::spawn(monitor.clone().run());
+        let rows = || serde_json::json!(monitor.snapshot());
+        within(async {
+            drop(f.upstream.accept().await.unwrap());
+            f.site_reply(&f.upstream, 200).await;
+            drop(standby.accept().await.unwrap());
+            f.site_reply(&standby, 503).await;
+            while rows()[1]["checking"] != true {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        monitor.request(Some("selected")).unwrap();
+        drop(
+            timeout(Duration::from_secs(2), f.upstream.accept())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        within(f.site_reply(&f.upstream, 204)).await;
+        assert_eq!(rows()[1]["checking"], true);
+        f.owner.run(Action::Remove("standby".into())).await.unwrap();
+        assert_eq!(monitor.snapshot().len(), 1);
+        advance(4).await;
+        assert!(timeout(Duration::from_millis(100), standby.accept())
+            .await
+            .is_err());
+        worker.abort();
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn profile_health_retries_a_stalled_probe_without_lowering_priority() {
+        let f = Fixture::new().await;
+        f.profile_site().await;
+        let monitor = crate::health::Monitor::new(f.owner.entries(), f.owner.0.transport.clone());
+        let worker = tokio::spawn(monitor.clone().run());
+        let row = || serde_json::json!(monitor.snapshot())[0].clone();
+        drop(within(f.upstream.accept()).await.unwrap());
+        let _stalled = within(f.upstream.accept()).await.unwrap();
+        advance(5).await;
+        timeout(Duration::from_secs(1), async {
+            while row()["checking"] != true {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(row()["health"].is_null());
+        assert_eq!(f.profile_choices().unwrap()[0]["retry"], false);
+        monitor.request_profile("work").unwrap();
+        advance(2).await;
+        assert!(timeout(Duration::from_millis(100), f.upstream.accept())
+            .await
+            .is_err());
+        advance(1).await;
+        within(async {
+            drop(f.upstream.accept().await.unwrap());
+            f.site_reply(&f.upstream, 302).await;
+            while row()["checking"] == true {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(row()["health"]["connect"].is_number());
+        assert_eq!(f.profile_choices().unwrap()[0]["retry"], false);
+        worker.abort();
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn profile_availability_edits_reset_health_without_interrupting_vpn() {
         within(async {
             let f = Fixture::with_vpn().await;
@@ -1713,6 +1792,16 @@ check_domain: "example.com".into(),
             drop(f.upstream.accept().await.unwrap());
             f.site_reply(&f.upstream, 503).await;
             let row = || serde_json::json!(monitor.snapshot())[0].clone();
+            while row()["checking"] != true && row()["health"].is_null() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(row()["checking"], true);
+            assert_eq!(f.profile_choices().unwrap()[0]["retry"], false);
+            vpn.write_u8(41).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 41);
+            advance(3).await;
+            drop(f.upstream.accept().await.unwrap());
+            f.site_reply(&f.upstream, 503).await;
             while row()["health"].is_null() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

@@ -302,7 +302,11 @@ If another tab edits the catalog, the next health poll discards outdated profile
 
 The test domain does not add a routing rule. Each check uses just that member for both DNS and HTTPS, even if the name matches another profile. Split DNS applies to the test name. The service requests an A record and selects the first permitted public IPv4 address. The proxy host itself still uses the system resolver.
 
-The service requests a tunnel to that IP on port 443, validates the site's certificate against the test name and sends an HTTPS GET for `/` with that host. A 2xx or 3xx response passes. The check stops at the headers and never follows a redirect. A DNS error, excluded destination, refused tunnel, invalid certificate, 4xx, 5xx or timeout fails that member. Allow up to 15 seconds per site check, plus the separate TCP and ICMP measurements.
+The service requests a tunnel to that IP on port 443, validates the site's certificate against the test name and sends an HTTPS GET for `/` with that host. A 2xx or 3xx response passes. The check stops at the headers and never follows a redirect. A DNS error, excluded destination, refused tunnel, invalid certificate, 4xx, 5xx or timeout fails the attempt.
+
+For active profiles, each automatic or manual availability attempt allows five seconds for DNS and HTTPS combined. TCP and ICMP timings are separate. After the first failure, the panel shows **Checking…** and the previous priority remains in effect. The worker can check other members during the three-second wait. It retries the same member once when the worker is free. A successful retry marks the member **Available**. Two failed attempts mark it **Unavailable** and lower its priority. A profile with one member still tries that member for new connections.
+
+This retry applies only to availability measurements. Client connections, selection, automatic failover and **Check internet** keep their existing deadlines. A real traffic failure can still affect the next connection immediately.
 
 A site outage or a block on automated requests can mark every member unavailable. Check the site's response and DNS before replacing upstreams. The same site and DNS apply to individual, bulk and scheduled checks, candidate validation, selection and automatic failover. Each alternate uses its own profile. A failed member cannot borrow another member's result.
 
@@ -391,7 +395,7 @@ The **Availability** column shows three measurements in milliseconds.
 
 Outside active profiles the legacy target remains `example.com:443`. HTTPS measures the authenticated CONNECT response. VLESS requires a complete HTTPS probe. Selection and failover require a complete HTTPS probe with HTTP 200 on this legacy path.
 
-A passing measurement marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
+A passing measurement marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable** after the [profile retry](#check-profile-upstream-availability) or immediately outside active profiles. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
 
 The image supplies unprivileged ping where the kernel permits it. A blocked or missing echo result does not invalidate CONNECT.
 Monitoring informs profile member selection. The saved global selection stays unchanged. Results stay in memory and disappear at restart.

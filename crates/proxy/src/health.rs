@@ -2,7 +2,7 @@
 
 use crate::{
     catalog::{parse_uri, Entry, State},
-    transport::Transport,
+    transport::{bounded, Transport},
     Error,
 };
 use serde::Serialize;
@@ -22,6 +22,8 @@ use tokio::{
 };
 
 const HOUR: u64 = 3600;
+const PROFILE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROFILE_RETRY_DELAY: Duration = Duration::from_secs(3);
 
 pub fn next_due(now: u64, due: u64) -> u64 {
     if now < due {
@@ -228,7 +230,7 @@ async fn measure(transport: &Transport, target: &Target, host: &str, port: u16) 
             // TCP timing is independent of the DNS and HTTPS round trip.
             drop(socket);
             let start = Instant::now();
-            target.probe(transport, None).await?;
+            bounded(PROFILE_PROBE_TIMEOUT, target.probe(transport, None)).await?;
             Ok(start.elapsed())
         },
         Command::new("/bin/ping"),
@@ -257,9 +259,18 @@ struct Slot {
     target: Arc<Target>,
     row: Row,
     due: u64,
+    retry_at: Option<Instant>,
 }
 
 impl Slot {
+    fn ready_at(&self, start: Instant) -> Instant {
+        match self.retry_at {
+            Some(retry) => retry,
+            None if self.row.checking => start,
+            None => start + Duration::from_secs(self.due),
+        }
+    }
+
     fn new(target: &Arc<Target>) -> Self {
         let endpoint = parse_uri(&target.entry.uri).expect("Owner publishes validated entries");
         Self {
@@ -281,6 +292,7 @@ impl Slot {
                 health: None,
             },
             due: 0,
+            retry_at: None,
         }
     }
 }
@@ -383,14 +395,14 @@ impl Monitor {
         let mut updates = self.entries.clone();
         let mut cursor = 0;
         loop {
-            let now = start.elapsed().as_secs();
+            let now = Instant::now();
             let (work, next) = {
                 let slots = self.slots();
                 let next = slots
                     .iter()
-                    .map(|slot| slot.due)
+                    .map(|slot| slot.ready_at(start))
                     .min()
-                    .unwrap_or(now + HOUR);
+                    .unwrap_or(now + Duration::from_secs(HOUR));
                 // Finish a pass even when earlier rows are requested again.
                 let work = slots
                     .iter()
@@ -398,7 +410,7 @@ impl Monitor {
                     .cycle()
                     .skip(cursor)
                     .take(slots.len())
-                    .find(|(_, slot)| slot.due <= now || slot.row.checking)
+                    .find(|(_, slot)| slot.ready_at(start) <= now)
                     .map(|(index, slot)| {
                         cursor = index + 1;
                         (slot.target.clone(), slot.row.clone())
@@ -410,7 +422,7 @@ impl Monitor {
                 tokio::select! {
                     changed = updates.changed() => if changed.is_err() { return; },
                     _ = self.wake.notified() => {},
-                    _ = sleep_until(start + Duration::from_secs(next)) => {},
+                    _ = sleep_until(next) => {},
                 }
                 continue;
             };
@@ -436,9 +448,17 @@ impl Monitor {
                             if !live.iter().any(|item| Arc::ptr_eq(item, &target)) {
                                 break;
                             }
-                            channel.observed(matches!(health.connect, Signal::Milliseconds(_)));
+                            let available = matches!(health.connect, Signal::Milliseconds(_));
+                            if !available && target.profile.is_some() && slot.retry_at.is_none() {
+                                // Keep the last result and let other members run during the delay.
+                                slot.retry_at = Some(Instant::now() + PROFILE_RETRY_DELAY);
+                                slot.row.checking = true;
+                                break;
+                            }
+                            slot.retry_at = None;
+                            channel.observed(available);
                             slot.row.health = Some(health);
-                            slot.due = next_due(now, slot.due);
+                            slot.due = next_due(now.duration_since(start).as_secs(), slot.due);
                             if row.checking {
                                 slot.row.checking = false;
                             }
