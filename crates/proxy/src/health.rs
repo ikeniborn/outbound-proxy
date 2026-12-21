@@ -1,7 +1,7 @@
 //! Panel measurements also inform profile admission. They never change the saved selection.
 
 use crate::{
-    catalog::{parse_uri, Entry},
+    catalog::{parse_uri, Entry, State},
     transport::Transport,
     Error,
 };
@@ -131,12 +131,106 @@ where
     Health { tcp, connect, icmp }
 }
 
-async fn measure(transport: &Transport, entry: &Entry, host: &str, port: u16) -> Health {
+// Each measurement owns one immutable endpoint and its effective check settings.
+// A profile lookup must never retry through another member.
+pub struct Target {
+    pub entry: Entry,
+    profile: Option<ProbeProfile>,
+}
+
+struct ProbeProfile {
+    name: String,
+    domain: String,
+    policy: Arc<gateway_api::Policy>,
+}
+
+impl From<Entry> for Target {
+    fn from(entry: Entry) -> Self {
+        Self {
+            entry,
+            profile: None,
+        }
+    }
+}
+
+impl Target {
+    fn profile<'a>(state: &'a State, entry: &Entry) -> Option<&'a gateway_api::Profile> {
+        if !state.routing.enabled {
+            return None;
+        }
+        state
+            .routing
+            .profiles
+            .iter()
+            .find(|p| p.upstreams.contains(&entry.name))
+    }
+
+    pub(crate) fn matches(&self, state: &State, entry: &Entry) -> bool {
+        self.entry.name == entry.name
+            && self.entry.uri == entry.uri
+            && match (&self.profile, Self::profile(state, entry)) {
+                (None, None) => true,
+                (Some(old), Some(p)) => {
+                    old.name == p.name
+                        && old.domain == p.check_domain
+                        && p.dns.as_ref().unwrap_or(&entry.dns) == &self.entry.dns
+                }
+                _ => false,
+            }
+    }
+
+    pub(crate) fn new(state: &State, entry: &Entry, policy: &Arc<gateway_api::Policy>) -> Self {
+        let mut target = Self::from(entry.clone());
+        if let Some(p) = Self::profile(state, entry) {
+            // A legacy catalog can still omit the inherited profile policy.
+            target.entry.dns = p
+                .dns
+                .clone()
+                .or_else(|| state.selected_dns())
+                .unwrap_or_default();
+            target.profile = Some(ProbeProfile {
+                name: p.name.clone(),
+                domain: p.check_domain.clone(),
+                policy: policy.clone(),
+            });
+        }
+        target
+    }
+
+    pub(crate) async fn probe(
+        &self,
+        transport: &Transport,
+        frontend: Option<SocketAddr>,
+    ) -> Result<(), Error> {
+        match &self.profile {
+            Some(p) => {
+                transport
+                    .probe_domain(&self.entry, &p.domain, &p.policy, frontend)
+                    .await
+            }
+            None => match frontend {
+                Some(address) => transport.probe_via(address).await,
+                None => transport.probe(&self.entry).await,
+            },
+        }
+    }
+}
+
+async fn measure(transport: &Transport, target: &Target, host: &str, port: u16) -> Health {
     let tcp = dial(lookup_host((host, port)), TcpStream::connect).await;
     observe(
         tcp,
         host,
-        |socket| transport.measure_connect(entry, socket),
+        |socket| async move {
+            if target.profile.is_none() {
+                return transport.measure_connect(&target.entry, socket).await;
+            }
+            // TCP timing is independent of the DNS and HTTPS round trip.
+            drop(socket);
+            let start = Instant::now();
+            target.probe(transport, None).await?;
+            Ok(start.elapsed())
+        },
         Command::new("/bin/ping"),
     )
     .await
@@ -153,21 +247,27 @@ pub struct Row {
     pub tx_bytes: u64,
     pub protocol: &'static str,
     health: Option<Health>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_domain: Option<String>,
 }
 
 struct Slot {
-    entry: Arc<Entry>,
+    target: Arc<Target>,
     row: Row,
     due: u64,
 }
 
 impl Slot {
-    fn new(entry: &Arc<Entry>) -> Self {
-        let endpoint = parse_uri(&entry.uri).expect("Owner publishes validated entries");
+    fn new(target: &Arc<Target>) -> Self {
+        let endpoint = parse_uri(&target.entry.uri).expect("Owner publishes validated entries");
         Self {
-            entry: entry.clone(),
+            target: target.clone(),
             row: Row {
-                name: entry.name.clone(),
+                name: target.entry.name.clone(),
+                profile: target.profile.as_ref().map(|p| p.name.clone()),
+                check_domain: target.profile.as_ref().map(|p| p.domain.clone()),
                 host: endpoint.host.clone(),
                 port: endpoint.port,
                 checking: false,
@@ -187,14 +287,14 @@ impl Slot {
 
 #[derive(Clone)]
 pub struct Monitor {
-    entries: watch::Receiver<Vec<Arc<Entry>>>,
+    entries: watch::Receiver<Vec<Arc<Target>>>,
     slots: Arc<Mutex<Vec<Slot>>>,
     wake: Arc<Notify>,
     transport: Transport,
 }
 
 impl Monitor {
-    pub fn new(entries: watch::Receiver<Vec<Arc<Entry>>>, transport: Transport) -> Self {
+    pub fn new(entries: watch::Receiver<Vec<Arc<Target>>>, transport: Transport) -> Self {
         Self {
             entries,
             slots: Arc::default(),
@@ -213,7 +313,7 @@ impl Monitor {
                 && slots
                     .iter()
                     .zip(entries.iter())
-                    .all(|(slot, entry)| Arc::ptr_eq(&slot.entry, entry))
+                    .all(|(slot, target)| Arc::ptr_eq(&slot.target, target))
             {
                 return slots;
             }
@@ -223,10 +323,10 @@ impl Monitor {
             .drain(..)
             .map(|slot| (slot.row.name.clone(), slot))
             .collect();
-        slots.extend(entries.iter().map(|entry| {
-            old.remove(&entry.name)
-                .filter(|slot| Arc::ptr_eq(&slot.entry, entry))
-                .unwrap_or_else(|| Slot::new(entry))
+        slots.extend(entries.iter().map(|target| {
+            old.remove(&target.entry.name)
+                .filter(|slot| Arc::ptr_eq(&slot.target, target))
+                .unwrap_or_else(|| Slot::new(target))
         }));
         slots
     }
@@ -248,12 +348,30 @@ impl Monitor {
         Ok(())
     }
 
+    pub(crate) fn request_profile(&self, name: &str) -> Result<(), Error> {
+        let mut slots = self.slots();
+        let mut queued = false;
+        for slot in slots
+            .iter_mut()
+            .filter(|s| s.row.profile.as_deref() == Some(name))
+        {
+            slot.row.checking = true;
+            queued = true;
+        }
+        if !queued {
+            return Err(Error::MissingProfile);
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Vec<Row> {
         self.slots()
             .iter()
             .map(|slot| {
                 let mut row = slot.row.clone();
-                (row.rx_bytes, row.tx_bytes) = self.transport.channels.get(&slot.entry).totals();
+                (row.rx_bytes, row.tx_bytes) =
+                    self.transport.channels.get(&slot.target.entry).totals();
                 row
             })
             .collect()
@@ -283,11 +401,11 @@ impl Monitor {
                     .find(|(_, slot)| slot.due <= now || slot.row.checking)
                     .map(|(index, slot)| {
                         cursor = index + 1;
-                        (slot.entry.clone(), slot.row.clone())
+                        (slot.target.clone(), slot.row.clone())
                     });
                 (work, next)
             };
-            let Some((entry, row)) = work else {
+            let Some((target, row)) = work else {
                 cursor = 0;
                 tokio::select! {
                     changed = updates.changed() => if changed.is_err() { return; },
@@ -297,8 +415,8 @@ impl Monitor {
                 continue;
             };
 
-            let channel = self.transport.channels.get(&entry);
-            let measurement = measure(&self.transport, &entry, &row.host, row.port);
+            let channel = self.transport.channels.get(&target.entry);
+            let measurement = measure(&self.transport, &target, &row.host, row.port);
             tokio::pin!(measurement);
             loop {
                 // Invalidate outstanding work on removal or edit, even if a
@@ -306,12 +424,18 @@ impl Monitor {
                 tokio::select! {
                     changed = updates.changed() => {
                         if changed.is_err() { return; }
-                        if !self.slots().iter().any(|slot| Arc::ptr_eq(&slot.entry, &entry)) {
+                        if !self.slots().iter().any(|slot| Arc::ptr_eq(&slot.target, &target)) {
                             break;
                         }
                     }
                     health = &mut measurement => {
-                        if let Some(slot) = self.slots().iter_mut().find(|slot| Arc::ptr_eq(&slot.entry, &entry)) {
+                        if let Some(slot) = self.slots().iter_mut().find(|slot| Arc::ptr_eq(&slot.target, &target)) {
+                            // Hold the watch read lock until publishing availability. A
+                            // concurrent policy edit resets the old observation under its write lock.
+                            let live = self.entries.borrow();
+                            if !live.iter().any(|item| Arc::ptr_eq(item, &target)) {
+                                break;
+                            }
                             channel.observed(matches!(health.connect, Signal::Milliseconds(_)));
                             slot.row.health = Some(health);
                             slot.due = next_due(now, slot.due);

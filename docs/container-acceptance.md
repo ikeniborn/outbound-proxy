@@ -33,7 +33,7 @@ The isolated VLESS results do not establish compatibility with a specific provid
 
 ## WireGuard internet check on 2026-12-17
 
-This release adds the manual [server check](operations.md#check-internet-from-the-wireguard-card) to the [existing gateway](#wireguard-release-on-2026-12-17).
+This release added the manual server check (now [per profile](operations.md#check-internet-for-a-profile)) to the [existing gateway](#wireguard-release-on-2026-12-17).
 
 The first installation used `4eb4650a3071` with AMD64 image `sha256:715220c2c019f0888d0ae4b481af8eb0f76a0621926c982de3e325f1f857ae73`. Chrome measured the selected upstream in 1,597 ms and a separate proxied trace matched the reported IP.
 Final review found that the old IP could remain visible during a delayed status read after an upstream edit or a device revision conflict.

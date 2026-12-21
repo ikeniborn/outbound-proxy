@@ -110,6 +110,17 @@ dialog h2 { margin-bottom: 1rem; }
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; border: 1px solid var(--border); border-radius: .55rem; }
 #routing-list h3 { font-size: 1rem; margin: 0; }
 #routing-list small { display: block; }
+#routing-list .profile-result { grid-column: 1 / -1; white-space: pre-line; font-variant-numeric: tabular-nums; }
+#routing-list .profile-result:empty { display: none; }
+#routing-list .profile-result.passed { color: var(--accent); }
+#routing-list .profile-result.failed { color: #a33324; }
+.profile-health { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem;
+  border-top: 1px solid #dce4e5; margin-top: .35rem; padding-top: .65rem; }
+.profile-health > div { flex: 1 1 18rem; min-width: 0; }
+.profile-health-results { display: flex; flex-wrap: wrap; gap: .25rem 1.2rem; font-variant-numeric: tabular-nums; }
+.profile-health-results .available { color: var(--accent); }
+.profile-health-results .unavailable { color: #a33324; }
+#routing-check-domain { margin-bottom: .4rem; }
 #routing-list .domains { max-height: 4.5rem; overflow: auto; }
 #routing-list .priority { font-size: .92rem; font-weight: 600; }
 #routing-dialog { width: min(36rem, 94vw); }
@@ -131,11 +142,6 @@ dialog h2 { margin-bottom: 1rem; }
 #profile-dns select { margin-bottom: .75rem; }
 #wireguard h3 { font-size: 1rem; margin: 0; }
 #wireguard .summary, #wg-notice, #wg-error { margin-top: 1rem; }
-#wireguard .summary { grid-template-columns: 1fr 1fr 2.4fr; }
-.wg-check { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .8rem; }
-#wg-scope { text-wrap: balance; }
-#wg-result { flex: 1 1 14rem; white-space: pre-line; font-variant-numeric: tabular-nums; }
-#wg-result.passed { color: var(--accent); }
 #wireguard p:last-child, #wg-notice { margin-bottom: 0; }
 #wg-toggle { display: inline-flex; gap: .55rem; align-items: center; border: 0; padding: .5rem; }
 #wg-toggle::after { content: ""; width: 2.3rem; height: 1.35rem; border-radius: 2rem;
@@ -188,8 +194,6 @@ dialog h2 { margin-bottom: 1rem; }
   #analytics-rows tr { display: block; border-top: 1px solid var(--border); padding-block: .5rem; }
   #analytics-rows td { border: 0; padding: .15rem 0; display: grid; grid-template-columns: 42% 1fr; gap: .45rem; }
   #analytics-rows td::before { content: attr(data-label); font-size: .83rem; font-weight: 400; color: var(--muted); }
-  #wireguard .summary { grid-template-columns: 1fr 1fr; }
-  #wireguard .summary > div:last-child { grid-column: 1 / -1; }
   #wg-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   #wg-devices, #wg-table table { display: block; }
   #wg-devices tr { display: grid; gap: .4rem; border-block: 1px solid #dce4e5; padding: .75rem 0; }

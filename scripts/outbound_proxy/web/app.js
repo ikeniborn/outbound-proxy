@@ -121,6 +121,7 @@ async function request(path, data) {
     const wasSignedIn = Boolean(csrf);
     csrf = "";
     clearUpstreamRates();
+    routingPanel.clearChecks();
     window.wireguard?.reset();
     domainAnalytics.close();
     el("routing-dialog").close();
@@ -175,7 +176,6 @@ async function refreshHealth() {
   try {
     const state = await request("/api/health");
     if (rows !== healthRows) return;
-    routingPanel.updateChoices(state.choices);
     checking(state.rows.some(item => item.checking), state.rows.every(item => item.checking));
     const results = new Map(state.rows.map(item => [item.name, item]));
     clearTimeout(upstreamExpiry);
@@ -184,6 +184,7 @@ async function refreshHealth() {
     for (const {entry, cell, button, traffic, protocol} of rows) {
       const current = results.get(entry.name);
       const matches = current && current.host === entry.host && current.port === entry.port;
+      if (!matches) results.delete(entry.name);
       if (matches && !document.hidden) {
         protocol.textContent = current.protocol;
         const points = sampleTraffic(upstreamTraffic, {...current, id: entry.name}, true, now, healthInterval);
@@ -196,6 +197,10 @@ async function refreshHealth() {
       if (button.disabled) cell.textContent = t("Checking…");
       else showHealth(cell, matches ? current.health : null);
     }
+    // A legacy response has no active rules. A busy owner can still report
+    // profile rows without a verified generation.
+    const generation = state.generation ?? (state.rows.some(row => row.profile) ? undefined : null);
+    routingPanel.updateChoices(state.choices, results, generation);
   } catch (error) {
     if (rows !== healthRows) return;
     clearUpstreamRates();
@@ -214,12 +219,16 @@ async function refreshHealth() {
   if (rows === healthRows) healthTimer = setTimeout(refreshHealth, el("check-all").disabled ? 1000 : healthInterval);
 }
 
+function restartHealthPoll() {
+  // Discard any outstanding read of the previous measurements.
+  healthRows = healthRows.slice();
+  return refreshHealth();
+}
+
 function checkHealth(action) {
   return perform(async () => {
     await request("/api/action", action);
-    // Discard any outstanding read of the previous measurements.
-    healthRows = healthRows.slice();
-    await refreshHealth();
+    await restartHealthPoll();
   });
 }
 
@@ -632,6 +641,8 @@ const routingPanel = (() => {
   const enabled = el("routing-enabled");
   const name = el("routing-name");
   const domains = el("routing-domains");
+  const testDomain = el("routing-check-domain");
+  const defaultDomain = "example.com";
   const log = el("routing-errors");
   let snapshot;
 
@@ -646,7 +657,7 @@ const routingPanel = (() => {
   }
 
   function policyLabel({mode, provider, block_dot}) {
-    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: "Smart DNS", split: t("Split DNS")}[mode];
+    const label = {default: "Cloudflare · DoH", custom: t("Custom"), smart: t("Custom"), split: t("Split DNS")}[mode];
     const via = provider ? " · " + provider.tls_name + " · " + (provider.protocol === "dot" ? "DoT" : "DoH") : "";
     return label + via + (block_dot ? " · " + t("Device TCP 853 blocked") : "");
   }
@@ -655,7 +666,7 @@ const routingPanel = (() => {
     dnsSection.hidden = dnsSection.disabled = !rules;
     if (!rules) return;
     const {provider, domains, block_dot} = rules;
-    mode.value = rules.mode;
+    mode.value = rules.mode === "smart" ? "custom" : rules.mode;
     el("dns-protocol").value = provider?.protocol || "doh";
     el("dns-host").value = provider?.tls_name || "";
     el("dns-ips").value = provider?.addresses.join(", ") || "";
@@ -665,14 +676,16 @@ const routingPanel = (() => {
   }
   mode.addEventListener("change", dnsFields);
 
-  function readDns() {
+  function readDns(previous) {
     const words = id => el(id).value.trim().split(/[\s,]+/);
     const canonical = name => name.trim().toLowerCase().replace(/\.$/, "");
     const provider = mode.value === "default" ? null : {
       protocol: el("dns-protocol").value, tls_name: canonical(el("dns-host").value), addresses: words("dns-ips")
     };
     const domains = mode.value === "split" ? words("dns-domains").map(canonical) : [];
-    return {mode: mode.value, provider, domains, block_dot: el("dns-block").checked};
+    // Retain the legacy alias so saving an unchanged profile cannot retire VPN sessions.
+    const savedMode = mode.value === "custom" && previous?.mode === "smart" ? "smart" : mode.value;
+    return {mode: savedMode, provider, domains, block_dot: el("dns-block").checked};
   }
 
   // Older panel versions stored suffixes without the wildcard.
@@ -707,6 +720,107 @@ const routingPanel = (() => {
     }
   }
 
+  let checkingProfile, checkExpiry;
+  function clearResult(result) {
+    result.textContent = "";
+    result.classList.remove("passed", "failed");
+    delete result.dataset.upstream;
+  }
+
+  function discardChecks() {
+    clearTimeout(checkExpiry);
+    checkingProfile = null;
+    list.querySelectorAll(".profile-result").forEach(clearResult);
+  }
+
+  function clearChecks() {
+    discardChecks();
+    showChoices();
+  }
+
+  async function checkInternet(profile, item) {
+    if (!csrf || checkingProfile || !snapshot || !item.isConnected) return;
+    const generation = snapshot.generation;
+    const initialChoices = choices;
+    const result = item.querySelector(".profile-result");
+    const started = Date.now();
+    const token = Symbol();
+    const current = () => checkingProfile === token && item.isConnected && snapshot?.generation === generation;
+    checkingProfile = token;
+    clearResult(result);
+    result.textContent = t("Checking…");
+    showChoices();
+    try {
+      const reply = await request("/api/routing/check", {generation, profile: profile.name});
+      if (!current()) return;
+      if (reply.generation !== generation || reply.profile !== profile.name || !profile.upstreams.includes(reply.upstream)) {
+        result.textContent = t("Route or settings changed. Not checked yet.");
+        return;
+      }
+      const remaining = reply.session_remaining_secs * 1000 - (Date.now() - started);
+      if (!(remaining > 0)) return clearChecks();
+      // A pre-check health sample can lag the server's verified choice.
+      // Keep any newer sample so it can still invalidate a delayed result.
+      if (choices === initialChoices && choices?.some(c => c.name === profile.name && c.upstream !== reply.upstream)) {
+        choices = choices.filter(c => c.name !== profile.name);
+        restartHealthPoll();
+      }
+      clearTimeout(checkExpiry);
+      checkExpiry = setTimeout(clearChecks, remaining);
+      const detail = {
+        passed: "DNS OK · HTTPS OK · " + reply.upstream + " · " + t("Exit IP") + " " + reply.exit_ip,
+        dns: reply.upstream + " · " + t("DNS lookup failed"),
+        https: reply.upstream + " · DNS OK · " + t("HTTPS request failed"),
+        exit_ip: reply.upstream + " · DNS OK · " + t("Could not verify the exit IP")
+      };
+      result.dataset.upstream = reply.upstream;
+      result.classList.add(reply.result === "passed" ? "passed" : "failed");
+      result.textContent = t("Last check") + " · " + new Date().toLocaleTimeString(document.documentElement.lang)
+        + " · " + reply.elapsed_ms + t(" ms") + " · " + detail[reply.result];
+      if (reply.groups) result.textContent += "\nCloudflare DNS " + (reply.groups.ordinary ? "OK" : t("failed"))
+        + " · " + t("Custom") + " " + (reply.groups.smart ? "OK" : t("failed"));
+    } catch (error) {
+      if (!csrf) window.notice(error.message, true);
+      if (!current()) return;
+      result.classList.add("failed");
+      result.textContent = t({
+        409: "Route or settings changed. Not checked yet.",
+        429: "Another check is running.",
+        503: "Profile unavailable. Refresh profiles.",
+        504: "Server check timed out."
+      }[error.status] || "Server check failed.");
+    } finally {
+      if (current()) {
+        checkingProfile = null;
+        showChoices();
+      }
+    }
+  }
+
+  let measurements;
+  function showAvailability(item, profile, enabled) {
+    const domain = profile.check_domain ?? defaultDomain;
+    const button = item.querySelector(".profile-health-check");
+    button.disabled = !enabled || !profile.upstreams.length;
+    for (const member of item.querySelectorAll(".profile-health-results small")) {
+      const upstream = member.dataset.name;
+      const sample = measurements?.get(upstream);
+      const current = sample?.profile === profile.name && sample.check_domain === domain;
+      const value = current ? sample.health?.connect : undefined;
+      const checking = current && sample.checking;
+      const available = typeof value === "number";
+      let status = current ? t("Pending") : t("No data");
+      if (checking) {
+        button.disabled = true;
+        status = t("Checking…");
+      } else if (available) status = t("Available") + " · " + value + t(" ms");
+      else if (value) status = t("Unavailable") + " · " + t(value);
+      member.className = checking || value == null ? "" : available ? "available" : "unavailable";
+      const text = upstream + " · " + status;
+      if (member.textContent !== text) member.textContent = text;
+    }
+  }
+
   function row(profile, index) {
     const item = el("routing-profile").content.firstElementChild.cloneNode(true);
     item.querySelector("h3").textContent = profile.name;
@@ -714,13 +828,39 @@ const routingPanel = (() => {
     const dns = profile.dns ?? snapshot.dns_default;
     if (dns && snapshot.dns_default) {
       const summary = item.querySelector(".profile-dns");
-      summary.textContent = t("VPN DNS") + " · " + policyLabel(dns);
+      summary.textContent = t("Profile DNS") + " · " + policyLabel(dns);
       summary.hidden = false;
     }
     const members = snapshot.upstreams.filter(u => profile.upstreams.includes(u));
+    item.querySelector(".profile-target").textContent = t("Test domain") + " · " + (profile.check_domain ?? defaultDomain);
+    const health = item.querySelector(".profile-health-check");
+    health.setAttribute("aria-label", t("Check upstreams") + " · " + profile.name);
+    if (snapshot.routing.enabled) {
+      const results = item.querySelector(".profile-health-results");
+      for (const member of members) {
+        const sample = document.createElement("small");
+        sample.dataset.name = member;
+        results.append(sample);
+      }
+    } else health.title = t("Enable domain rules to check this profile.");
+    health.onclick = () => perform(async () => {
+      message(notice, "");
+      try {
+        await request("/api/routing/health", {generation: snapshot.generation, profile: profile.name});
+      } catch (failure) {
+        if (failure.status !== 409) throw failure;
+        measurements = null;
+        showChoices();
+        return message(notice, t("Settings changed. Refresh status and try again."));
+      }
+      await restartHealthPoll();
+    });
     item.querySelector(".priority").textContent = members.join(" → ") || t("No upstream");
     item.querySelector(".backup").textContent = members.length > 1 ? t("Catalog priority")
       : members.length ? t("No backup") : t("Matching requests fail");
+    const check = item.querySelector(".profile-check");
+    check.setAttribute("aria-label", t("Check internet") + " · " + profile.name);
+    check.onclick = () => checkInternet(profile, item);
     const editButton = item.querySelector(".profile-edit");
     editButton.setAttribute("aria-label", t("Edit profile") + " " + profile.name);
     editButton.onclick = () => edit(index);
@@ -743,9 +883,17 @@ const routingPanel = (() => {
     return item;
   }
 
-  let choices;
+  let choices, healthGeneration;
   function showChoices() {
     const rules = snapshot?.routing;
+    // Profiles and health arrive independently. Even if names are identical,
+    // a resolver or credentials may have changed in another tab.
+    if (rules?.enabled && healthGeneration !== undefined && healthGeneration !== snapshot.generation) {
+      choices = measurements = null;
+      healthGeneration = undefined;
+      discardChecks();
+      message(notice, t("Settings changed. Refresh status and try again."));
+    }
     el("selection-label").textContent = rules?.enabled ? t("Global selection · Service checks")
       : rules ? t("Selected upstream") : t("Global selection");
     el("failover-note").hidden = !rules?.enabled;
@@ -764,8 +912,20 @@ const routingPanel = (() => {
       summary.append(item);
     }
     for (const [index, profile] of (rules?.profiles || []).entries()) {
-      const field = list.children[index].querySelector(".preferred");
+      const item = list.children[index];
+      showAvailability(item, profile, rules.enabled);
+      const field = item.querySelector(".preferred");
+      const check = item.querySelector(".profile-check");
+      const ready = active && profile.domains.length && profile.upstreams.length;
+      check.disabled = !ready || Boolean(checkingProfile);
+      check.title = t(ready ? "Tests DNS and Cloudflare HTTPS through this profile’s first choice."
+        : "Enable forwarding and domain rules, then assign a domain and an upstream.");
       const choice = choices?.find(item => item.name === profile.name);
+      const result = item.querySelector(".profile-result");
+      if (result.dataset.upstream && (!ready || (choice && choice.upstream !== result.dataset.upstream))) {
+        clearResult(result);
+        result.textContent = t("Route or settings changed. Not checked yet.");
+      }
       const value = !choice ? t("No data") : !choice.upstream ? t("No upstream")
         : choice.retry ? t("Retry {0} (all failed)", choice.upstream) : choice.upstream;
       const failed = Boolean(choice && (!choice.upstream || choice.retry));
@@ -780,7 +940,7 @@ const routingPanel = (() => {
 
   async function load() {
     snapshot = null;
-    showChoices();
+    clearChecks();
     el("routing-add").disabled = true;
     el("routing-content").hidden = true;
     message(notice, "");
@@ -827,6 +987,11 @@ const routingPanel = (() => {
     });
   }
 
+  function validDomain(domain) {
+    return domain.length <= 253 && /[a-z]/.test(domain.split(".").at(-1))
+      && domain.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  }
+
   function validate(profiles) {
     const seen = new Map();
     const names = new Set();
@@ -842,8 +1007,7 @@ const routingPanel = (() => {
           return t("Invalid rule “{0}”. Use {1} or * alone for remaining traffic.", rule, example);
         }
         const domain = rule.toLowerCase().replace(/^\*\./, "").replace(/\.$/, "");
-        if (domain !== "*" && (domain.length > 253 || !/[a-z]/.test(domain.split(".").at(-1))
-          || domain.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) {
+        if (domain !== "*" && !validDomain(domain)) {
           return t("Invalid domain “{0}”. Enter an ASCII or Punycode name without a URL or port.", rule);
         }
         if (seen.has(domain)) return t("Duplicate domain {0} in {1} and {2}.", domain, seen.get(domain), profile.name);
@@ -865,13 +1029,15 @@ const routingPanel = (() => {
     const profile = routing.profiles[index];
     el("routing-title").textContent = profile ? t("Edit profile") : t("Add profile");
     name.value = profile?.name || "";
-    loadDns(snapshot.dns_default && (profile?.dns ?? snapshot.dns_default));
+    testDomain.value = profile?.check_domain ?? defaultDomain;
+    const previousDns = snapshot.dns_default && (profile?.dns ?? snapshot.dns_default);
+    loadDns(previousDns);
     const saved = new Map(profile?.domains.map(rule => [display(rule), rule]));
     domains.value = [...saved.keys(), host].filter(Boolean).join("\n");
     message(error, "");
     message(notice, "");
     el("routing-impact").textContent = routing.enabled
-      ? t("DNS-only changes close VPN sessions. Other routing changes close all forwarding sessions.") : t("Rules are off. Saving keeps current connections open.");
+      ? t("Changing only the test domain keeps connections open. DNS changes close VPN sessions. Routing changes close all forwarding sessions.") : t("Rules are off. Saving keeps current connections open.");
     el("routing-membership").textContent = routing.enabled
       ? t("To move a member, select it in the destination profile.") : t("Each upstream can belong to one profile.");
     fields.replaceChildren();
@@ -896,7 +1062,15 @@ const routingPanel = (() => {
       const rules = domains.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean).map(rule => saved.get(rule) || rule);
       const unchanged = profile && members.length === profile.upstreams.length && members.every(u => profile.upstreams.includes(u));
       const changed = {...profile, name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
-      if (!dnsSection.disabled) changed.dns = readDns();
+      const target = testDomain.value.trim().toLowerCase().replace(/\.$/, "");
+      if (!target.includes(".") || !validDomain(target) || /[^\x00-\x7F]/.test(testDomain.value)) {
+        message(error, t("Enter a test domain such as example.com without a wildcard, URL or port."));
+        testDomain.focus();
+        return;
+      }
+      if (target === defaultDomain) delete changed.check_domain;
+      else changed.check_domain = target;
+      if (!dnsSection.disabled) changed.dns = readDns(previousDns);
       const moves = members.filter(u => !profile?.upstreams.includes(u) && owner(routing, u));
       const profiles = routing.profiles.map(p => p === profile ? changed
         : {...p, upstreams: p.upstreams.filter(u => !moves.includes(u))});
@@ -917,15 +1091,21 @@ const routingPanel = (() => {
       : t("Enable rules for VPN, VPN DNS, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”.");
     if (window.confirm(prompt + " " + t("Active sessions will close."))) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
   };
-  el("routing-refresh").onclick = () => perform(load);
+  el("routing-refresh").onclick = () => perform(refresh);
   el("routing-add").onclick = () => edit(-1);
   el("routing-cancel").onclick = () => dialog.close();
   dialog.oncancel = event => { if (dialog.inert) event.preventDefault(); };
-  window.addEventListener("pagehide", () => dialog.close());
+  window.addEventListener("pagehide", () => { dialog.close(); clearChecks(); });
   return {
+    clearChecks,
     refresh: load,
     generation: () => snapshot?.generation,
-    updateChoices(next) { choices = next; showChoices(); }
+    updateChoices(next, rows, generation) {
+      healthGeneration = generation;
+      choices = generation ? next : null;
+      measurements = generation ? rows : null;
+      showChoices();
+    }
   };
 })();
 

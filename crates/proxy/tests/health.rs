@@ -194,24 +194,28 @@ async fn edits_and_removal_invalidate_outstanding_results_even_for_the_same_name
     let worker = tokio::spawn(monitor.clone().run());
     tokio::task::yield_now().await;
     let initial = entry("west", &server);
-    catalog.send(vec![Arc::new(initial.clone())]).unwrap();
+    catalog
+        .send(vec![Arc::new(initial.clone().into())])
+        .unwrap();
     let first = receive(&ca, &server, true).await;
     let mut changed = initial.clone();
     changed.uri = changed.uri.replace("fixture-pass", "wrong");
-    catalog.send(vec![Arc::new(changed)]).unwrap();
+    catalog.send(vec![Arc::new(changed.into())]).unwrap();
     reply(first, 200).await;
     let current = receive(&ca, &server, false).await;
     assert!(json!(monitor.snapshot())[0]["health"].is_null());
     reply(current, 407).await;
     assert_eq!(completed(&monitor).await[0]["health"]["connect"], "failed");
 
-    catalog.send(vec![Arc::new(initial.clone())]).unwrap();
+    catalog
+        .send(vec![Arc::new(initial.clone().into())])
+        .unwrap();
     assert!(json!(monitor.snapshot())[0]["health"].is_null());
     let old = receive(&ca, &server, true).await;
     catalog.send(vec![]).unwrap();
     assert!(monitor.snapshot().is_empty());
     assert_eq!(monitor.request(Some("west")), Err(Error::UnknownUpstream));
-    catalog.send(vec![Arc::new(initial)]).unwrap();
+    catalog.send(vec![Arc::new(initial.into())]).unwrap();
     reply(old, 407).await;
     let fresh = receive(&ca, &server, true).await;
     assert!(json!(monitor.snapshot())[0]["health"].is_null());
@@ -225,7 +229,7 @@ async fn edits_and_removal_invalidate_outstanding_results_even_for_the_same_name
 async fn connect_timeout_and_wrong_tls_identity_preserve_tcp() {
     let server = listener().await;
     let ca = Ca::new();
-    let (_catalog, entries) = watch::channel(vec![Arc::new(entry("west", &server))]);
+    let (_catalog, entries) = watch::channel(vec![Arc::new(entry("west", &server).into())]);
     let monitor = Monitor::new(entries, ca.transport());
     let worker = tokio::spawn(monitor.clone().run());
     let silent = receive(&ca, &server, true).await;
@@ -302,9 +306,9 @@ async fn repeated_bulk_requests_do_not_starve_later_rows() {
     let second = listener().await;
     let third = listener().await;
     let (_catalog, entries) = watch::channel(vec![
-        Arc::new(entry("a", &first)),
-        Arc::new(entry("b", &second)),
-        Arc::new(entry("c", &third)),
+        Arc::new(entry("a", &first).into()),
+        Arc::new(entry("b", &second).into()),
+        Arc::new(entry("c", &third).into()),
     ]);
     let monitor = Monitor::new(entries, ca.transport());
     monitor.request(None).unwrap();

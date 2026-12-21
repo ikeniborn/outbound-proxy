@@ -1060,6 +1060,19 @@ fn independent_snapshots_preserve_last_good_on_corruption_or_partial_write() {
 }
 
 #[test]
+fn backup_checks_the_profile_test_domain_before_replacing_the_archive() {
+    let f = Fixture::new();
+    f.live.borrow_mut()["routing"] = json!({"enabled":true,"profiles":[
+        {"name":"work","domains":["*"],"upstreams":["one"],"check_domain":"probe.test"}
+    ]});
+    f.backup().unwrap();
+    let good = fs::read(f.file()).unwrap();
+    f.live.borrow_mut()["routing"]["profiles"][0]["check_domain"] = "https://invalid.test/".into();
+    assert!(f.backup().is_err());
+    assert!(fs::read(f.file()).unwrap() == good);
+}
+
+#[test]
 fn invalid_committed_generation_is_rejected_without_replacing_backup() {
     let f = Fixture::new();
     f.backup().unwrap();

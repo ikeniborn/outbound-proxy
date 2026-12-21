@@ -10,6 +10,8 @@ pub struct Profile {
     pub upstreams: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<crate::DnsRules>,
+    #[serde(default = "default_domain", skip_serializing_if = "is_default_domain")]
+    pub check_domain: String,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -17,6 +19,14 @@ pub struct Profile {
 pub struct Routing {
     pub enabled: bool,
     pub profiles: Vec<Profile>,
+}
+
+fn default_domain() -> String {
+    "example.com".into()
+}
+
+fn is_default_domain(domain: &str) -> bool {
+    domain == "example.com"
 }
 
 fn suffix(domain: &str) -> &str {
@@ -35,6 +45,7 @@ impl Routing {
                 domains: vec!["*".into()],
                 upstreams,
                 dns: None,
+                check_domain: default_domain(),
             }],
         }
     }
@@ -101,6 +112,8 @@ impl Routing {
         let mut domains = HashSet::new();
         for p in &self.profiles {
             if p.dns.as_ref().is_some_and(|dns| !dns.valid())
+                || !p.check_domain.contains('.')
+                || !crate::dns::domain_suffix(&p.check_domain)
                 || p.name.is_empty()
                 || p.name.len() > 64
                 || p.name.trim() != p.name
@@ -133,5 +146,40 @@ impl Routing {
             }
         }
         !self.enabled || available.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_domain_is_a_hostname_independent_of_matching_and_omitted_by_default() {
+        let original =
+            r#"{"enabled":true,"profiles":[{"name":"a","domains":["ru"],"upstreams":["one"]}]}"#;
+        let mut rules: Routing = serde_json::from_str(original).unwrap();
+        assert_eq!(serde_json::to_string(&rules).unwrap(), original);
+        let custom = original.replace(
+            "\"domains\"",
+            "\"check_domain\":\"test.example\",\"domains\"",
+        );
+        rules = serde_json::from_str(&custom).unwrap();
+        assert!(rules.valid(["one"]));
+        assert!(rules.matching("test.example").is_none());
+        for domain in [
+            "",
+            "localhost",
+            "*.ru",
+            "user@a.test",
+            "https://a.test",
+            "a.test:443",
+            "1.2.3.4",
+            "a..test",
+            "a.test/path",
+        ] {
+            let changed: Routing =
+                serde_json::from_str(&custom.replace("test.example", domain)).unwrap();
+            assert!(!changed.valid(["one"]), "{domain}");
+        }
     }
 }

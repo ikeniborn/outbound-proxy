@@ -52,6 +52,11 @@ The proxy matches validated DNS questions against complete labels, independent o
 
 Only the built-in DoH resolver can reuse a connection. Each immutable route keeps one idle slot and checks the upstream name or DIRECT before checkout. The previous grant owns the slot until a fresh authorized query takes it. A committed DNS policy change drains VPN sessions and replaces the snapshot. The HTTP listeners stay open.
 
+The [manual profile check](operations.md#check-internet-for-a-profile) uses authenticated POST `/api/routing/check`.
+The browser sends the profile name and catalog generation. The service selects the first active member and applies the profile DNS policy.
+It releases both locks before testing DNS and Cloudflare HTTPS. Route retirement cancels the probe.
+The service rechecks the generation and member before reporting the result. The legacy WireGuard API shares the concurrency limit and deadline.
+
 The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
 
 ## Listeners and management
@@ -98,14 +103,18 @@ flowchart TD
 
 The [scheduler](../crates/proxy/src/failover.rs) is opt-in. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
 
-The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. A manual selection changes the DNS policy for service checks. VPN devices use the matching profile policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
+The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. Each candidate uses its own active profile DNS and check domain. VPN devices use the matching profile policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
 
 ## Measurements and traffic
 
+Authenticated POST `/api/routing/health` accepts the saved generation and profile name. The owner checks both and queues all members on the existing worker. The panel polls `/api/health` for individual results. With active rules, the owner reads the catalog generation and measurements under the same lock. During a write, a poll can return byte counters without a verified generation. The panel only shows profile measurements and choices for the displayed generation. A changed endpoint, profile, DNS policy or test domain invalidates the old measurement. A test-domain change preserves live sessions and byte totals.
+
+The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with the profile DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
+
 | Signal | Producer | Effect |
 | --- | --- | --- |
-| [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. HTTPS measures CONNECT through verified TLS. VLESS requires an end-to-end HTTPS probe. | Updates the panel and informs profile priority. It preserves the global selection. |
-| Route validation | Selection, activation and the failover scheduler check CONNECT and an HTTPS response from `example.com`. | Can reject a candidate or commit a verified replacement. |
+| [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. Profile members use encrypted DNS and end-to-end HTTPS. Outside profiles, HTTPS measures CONNECT and VLESS probes the site. | Updates the panel and informs profile priority. It preserves the global selection. |
+| Route validation | Selection, activation and the failover scheduler check the member’s profile site or the legacy `example.com` target outside active profiles. | Can reject a candidate or commit a verified replacement. |
 | Profile choices | The authenticated health response uses the live routing snapshot and the same candidate ordering as forwarding. | Shows the first candidate for each active profile, including a retry warning if all members previously failed. |
 | [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes on the VPN, published and Docker paths. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |

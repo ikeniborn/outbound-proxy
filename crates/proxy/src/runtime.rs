@@ -72,6 +72,22 @@ fn subnet(raw: &str) -> Result<Ipv4Net, Error> {
 }
 
 impl Network {
+    pub(crate) fn destination_policy(&self) -> gateway_api::Policy {
+        let mut policy = self.vpn.clone().unwrap_or_else(|| gateway_api::Policy {
+            dns: Ipv4Addr::UNSPECIFIED,
+            excluded: Vec::new(),
+        });
+        for endpoint in [&self.forward, &self.management]
+            .into_iter()
+            .chain(&self.client)
+        {
+            policy.excluded.push(endpoint.ip.into());
+            policy.excluded.extend(&endpoint.sources);
+        }
+        policy.excluded.extend(self.lan.map(Ipv4Net::from));
+        policy
+    }
+
     pub fn vpn_installed(&self) -> bool {
         self.vpn.is_some()
     }
@@ -287,6 +303,14 @@ pub(crate) struct ProfileRoutes {
     pub entries: Vec<Entry>,
 }
 
+// Call only after matching the routing rules. Probe domains do not affect live sessions.
+pub(crate) fn dns_changed(a: &gateway_api::Routing, b: &gateway_api::Routing) -> bool {
+    a.profiles
+        .iter()
+        .zip(&b.profiles)
+        .any(|(a, b)| a.dns != b.dns)
+}
+
 impl ProfileRoutes {
     fn from_state(state: &State) -> Self {
         if !state.routing.enabled {
@@ -303,7 +327,8 @@ impl ProfileRoutes {
         if !state.routing.enabled {
             return !self.rules.enabled;
         }
-        self.rules == state.routing
+        self.rules.same_routes(&state.routing)
+            && !dns_changed(&self.rules, &state.routing)
             && self
                 .entries
                 .iter()
@@ -315,6 +340,8 @@ impl ProfileRoutes {
 struct Route {
     entry: Arc<Entry>,
     routing: Arc<ProfileRoutes>,
+    policy: gateway_api::Policy,
+    checks: tokio::sync::watch::Sender<()>,
     docker: bool,
     sockets: Vec<(Arc<Listener>, Frontend)>,
 }
@@ -333,6 +360,7 @@ impl Route {
 }
 
 pub(crate) struct Routes {
+    pub(crate) health_generation: Option<String>,
     pub network: Network,
     pub(crate) vpn: Option<VpnRoutes>,
     transport: Transport,
@@ -355,6 +383,7 @@ impl Routes {
             transport,
             host: Frontend::new(),
             client: Frontend::new(),
+            health_generation: None,
             live: None,
             staged: None,
             accepting: JoinSet::new(),
@@ -375,6 +404,39 @@ impl Routes {
     pub(crate) fn active_profiles(&self) -> Option<Arc<ProfileRoutes>> {
         let live = self.live.as_ref()?;
         (self.running() && live.routing.rules.enabled).then(|| live.routing.clone())
+    }
+
+    pub(crate) fn profile_check(
+        &self,
+        state: &State,
+        generation: String,
+        name: &str,
+    ) -> Option<CheckRoute> {
+        let active = self.active_profiles()?;
+        let live = self
+            .live
+            .as_ref()
+            .filter(|r| r.matches(state, &self.network))?;
+        let profile = active
+            .rules
+            .profiles
+            .iter()
+            .find(|p| p.name == name && !p.domains.is_empty())?;
+        let (_, first, _) = self
+            .transport
+            .profile_candidates(&active.entries, &profile.upstreams)
+            .into_iter()
+            .next()?;
+        // Pin both stages to the first live choice, including the profile's resolver.
+        let mut entry = first.clone();
+        entry.dns = profile.dns.clone().unwrap_or_default();
+        Some(CheckRoute {
+            id: generation,
+            entry: Arc::new(entry),
+            paused: live.checks.subscribe(),
+            transport: self.transport.clone(),
+            policy: live.policy.clone(),
+        })
     }
 
     fn bind(&self, state: &State) -> Result<Option<Route>, Error> {
@@ -411,22 +473,7 @@ impl Routes {
         };
         // The in-container failover probe must always exercise the upstream.
         add(&local, &self.host)?;
-        let mut policy = self
-            .network
-            .vpn
-            .clone()
-            .unwrap_or_else(|| gateway_api::Policy {
-                dns: Ipv4Addr::UNSPECIFIED,
-                excluded: Vec::new(),
-            });
-        for endpoint in [&self.network.forward, &self.network.management]
-            .into_iter()
-            .chain(&self.network.client)
-        {
-            policy.excluded.push(endpoint.ip.into());
-            policy.excluded.extend(&endpoint.sources);
-        }
-        policy.excluded.extend(self.network.lan.map(Ipv4Net::from));
+        let policy = self.network.destination_policy();
         let routing = Arc::new(ProfileRoutes::from_state(state));
         if self.network.forward.ip != LOCAL {
             add(
@@ -443,6 +490,8 @@ impl Routes {
         Ok(Some(Route {
             entry: Arc::new(entry.clone()),
             routing,
+            policy,
+            checks: tokio::sync::watch::channel(()).0,
             docker: state.docker && self.network.docker_supported(),
             sockets,
         }))
@@ -450,7 +499,14 @@ impl Routes {
 
     // Only the blocking operation worker calls these methods. Accept tasks
     // and sessions never acquire the catalog or operation lock.
+    fn retire_checks(&self) {
+        if let Some(live) = &self.live {
+            live.checks.send_replace(());
+        }
+    }
+
     pub(crate) fn pause(&mut self) {
+        self.retire_checks();
         if let Some(vpn) = &mut self.vpn {
             vpn.pause();
         }
@@ -467,9 +523,11 @@ impl Routes {
 
     // Publish only after the operation worker has verified the current state
     // and journal. A failed recovery can leave ordinary tunnels alive.
-    pub(crate) fn refresh_vpn(&mut self, committed: Option<&State>) {
+    pub(crate) fn refresh_dns_routes(&mut self, committed: Option<&State>) {
         let running = self.running();
-        let Some(vpn) = &mut self.vpn else { return };
+        if committed.is_none() {
+            self.retire_checks();
+        }
         if let (Some(route), Some(state)) = (&mut self.live, committed) {
             // HTTP sessions depend only on the endpoint. A name or DNS commit
             // replaces the VPN snapshot without rebinding the HTTP listener.
@@ -482,21 +540,24 @@ impl Routes {
                     route.entry = Arc::new(selected.clone());
                 }
             }
-            // Only a DNS-only profile edit can replace the snapshot here.
+            // Profile checks also need the committed DNS policy without a gateway.
             // Domain and membership changes require a forwarding cutover.
             if state.routing.enabled
-                && route.routing.rules != state.routing
                 && route.routing.rules.same_routes(&state.routing)
+                && dns_changed(&route.routing.rules, &state.routing)
             {
                 route.routing = Arc::new(ProfileRoutes::from_state(state));
             }
+            let Some(vpn) = &mut self.vpn else { return };
             if running && route.matches(state, &self.network) {
                 vpn.resume(route.entry.clone(), route.routing.clone());
                 return;
             }
         }
-        vpn.pause();
-        Handle::current().block_on(vpn.drain());
+        if let Some(vpn) = &mut self.vpn {
+            vpn.pause();
+            Handle::current().block_on(vpn.drain());
+        }
     }
 
     pub fn shutdown(&mut self) {
