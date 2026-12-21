@@ -132,7 +132,7 @@ window.fetch = async (path, opts) => {
   if (path === "/api/state") return panelState();
   if (path === "/api/routing") return Response.json({generation:qa.generation || "empty",routing:qa.routing || {enabled:false,profiles:[]},
     upstreams:upstreams.map(u=>u.name),errors:[]});
-  if (path === "/api/health") return Response.json({rows:qa.health || [],choices:qa.choices});
+  if (path === "/api/health") return Response.json({generation:qa.generation || "empty",rows:qa.health || [],choices:qa.choices});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
   if (path === "/api/action" && opts.method === "POST") {
     const change = JSON.parse(opts.body);
@@ -308,7 +308,7 @@ fn internet_check_rejects_late_success_on_panel_change() -> Result {
         }
         await routingPanel.refresh();
         click('.profile-check'); if (!await until(passed)) return false;
-        routingPanel.updateChoices([{name:'ru',upstream:'replacement'}]);
+        routingPanel.updateChoices([{name:'ru',upstream:'replacement'}], null, qa.generation);
         if (passed()) return false;
         await refresh(); block=true; click('.profile-check');
         window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
@@ -1229,7 +1229,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         window.fetch = async (path,opts) => {
           if (path === "/api/routing") return Response.json({generation:"demo",routing:{enabled,profiles},
             upstreams:upstreams.map(u=>u.name),errors:[]});
-          if (path === "/api/health") return Response.json({rows:[],choices:enabled && qa.forwarding ? choices : null});
+          if (path === "/api/health") return Response.json({generation:"demo",rows:[],choices:enabled && qa.forwarding ? choices : null});
           return original(path,opts);
         };
         qa.forwarding = true;
@@ -1405,6 +1405,52 @@ fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
       if(!await until(()=>removals.length===2 && !$("#panel").disabled)) return false;
       return posts.length===1 && !qa.status.enabled && removals.every(r=>r.generation==="empty")
         && $("#notice").textContent.includes("Check WireGuard");
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn profile_health_matches_the_catalog_after_external_changes() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Never pair a DNS or member edit with another generation's measurements or exit IP",
+        r###"
+        if (!await setupChecks()) return false;
+        qa.choices = [{name:"ru",upstream:"second"}];
+        qa.health = [{...upstreams[1],profile:"ru",check_domain:"example.com",protocol:"HTTPS",
+            health:{connect:250},rx_bytes:0,tx_bytes:0,checking:false}];
+        await refreshHealth();
+        const results=()=>$(".profile-health-results").innerText;
+        click(".profile-check");
+        if (!await until(passed) || !results().includes("250 ms")) return false;
+        // A second tab changes only the resolver. The site and endpoint are identical.
+        qa.generation="new-dns";
+        qa.routing.profiles[0].dns={mode:"custom",provider:{tls_name:"resolver.test",
+            protocol:"dot",addresses:["8.8.8.8"]},domains:[],block_dot:false};
+        qa.health[0].health.connect=412;
+        await refreshHealth();
+        if (passed() || results().includes("ms") || !shown("#routing-notice")) return false;
+        qa.generation="newer-dns";
+        qa.health[0].health.connect=734;
+        click("#routing-refresh");
+        if (!await until(()=>!$("#panel").disabled && results().includes("734 ms"))) return false;
+        block=true;
+        click(".profile-check");
+        qa.generation="other-member";
+        qa.choices[0].upstream="first";
+        await refreshHealth();
+        block=false; release(); await pause(25);
+        if (passed() || results().includes("ms") || $(".preferred").textContent.includes("first")) return false;
+        qa.choices[0].upstream="second";
+        await refresh();
+        click(".profile-check");
+        if (!await until(passed)) return false;
+        const original=window.fetch;
+        window.fetch=(path,opts)=>path==="/api/health" ? Response.json({rows:[]}) : original(path,opts);
+        await refreshHealth();
+        return !passed() && checks.length===3 && !posts.length;
     "###,
     )
 }

@@ -107,7 +107,7 @@ The first passing eligible candidate wins. If no candidate passes, the current s
 
 ## Measurements and traffic
 
-Authenticated POST `/api/routing/health` accepts the saved generation and profile name. The owner checks both and queues all members on the existing worker. The panel polls `/api/health` for individual results. A changed endpoint, profile, DNS policy or test domain invalidates the old measurement. A test-domain change preserves live sessions and byte totals.
+Authenticated POST `/api/routing/health` accepts the saved generation and profile name. The owner checks both and queues all members on the existing worker. The panel polls `/api/health` for individual results. With active rules, the owner reads the catalog generation and measurements under the same lock. During a write, a poll can return byte counters without a verified generation. The panel only shows profile measurements and choices for the displayed generation. A changed endpoint, profile, DNS policy or test domain invalidates the old measurement. A test-domain change preserves live sessions and byte totals.
 
 The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with the profile DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
 

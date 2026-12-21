@@ -566,6 +566,7 @@ async fn profile_check_is_authenticated_and_uses_only_the_saved_profile_without_
     raw(&f.panel, &health(&queue.to_string()), 202).await;
     let rows = format!("GET /api/health HTTP/1.1\r\n{HOST}{}\r\n", f.auth);
     let (_, snapshot) = raw(&f.panel, &rows, 200).await;
+    assert_eq!(snapshot["generation"], current["generation"]);
     let rows = snapshot["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {

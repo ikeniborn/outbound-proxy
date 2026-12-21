@@ -253,9 +253,25 @@ impl Owner {
         }))
     }
 
-    // Never block a health poll on a catalog change. Only publish committed, live choices.
-    pub(crate) fn profile_choices(&self) -> Option<Vec<serde_json::Value>> {
-        let routes = self.0.routes.try_lock().ok()?.as_ref()?.active_profiles()?;
+    // Read the generation and measurements under the same lock as publication.
+    // During a catalog change, keep byte counters available without attributing
+    // the sample to an unverified profile.
+    pub(crate) fn health(&self, monitor: &crate::health::Monitor) -> serde_json::Value {
+        let guard = self.0.routes.try_lock().ok();
+        let mut data = serde_json::json!({"rows":monitor.snapshot()});
+        if let Some(routes) = guard.as_deref().and_then(Option::as_ref) {
+            if let Some(generation) = &routes.health_generation {
+                data["generation"] = serde_json::json!(generation);
+            }
+            if let Some(choices) = self.profile_choices(routes) {
+                data["choices"] = serde_json::json!(choices);
+            }
+        }
+        data
+    }
+
+    fn profile_choices(&self, routes: &Routes) -> Option<Vec<serde_json::Value>> {
+        let routes = routes.active_profiles()?;
         Some(
             routes
                 .rules
@@ -417,6 +433,7 @@ impl Owner {
             let routes = guard.as_mut().ok_or(Error::RecoveryFailed)?;
             let was_running = routes.running();
             let suspend = |routes: &mut Routes| {
+                routes.health_generation = None;
                 // A failed operation may already have paused the listener.
                 if was_running || routes.running() {
                     routes.pause();
@@ -426,16 +443,16 @@ impl Owner {
             };
             let store = Store::open(&inner.root).inspect_err(|_| suspend(routes))?;
             let result = operation(&store, routes);
-            let state = store.load().inspect_err(|_| suspend(routes))?;
+            let (state, generation) = store.load_versioned().inspect_err(|_| suspend(routes))?;
             // A failed recovery sync can leave current pointing at a stop.
             // Withdraw the old sessions without clearing the recovery journal.
             if result.is_err() && !state.enabled {
                 routes.shutdown();
             }
             if inner.vpn_installed || state.routing.enabled {
-                let verified = matches!(store.pending(), Ok(None));
-                routes.refresh_dns_routes(verified.then_some(&state));
+                routes.refresh_dns_routes(generation.as_ref().map(|_| &state));
             }
+            routes.health_generation = generation.filter(|_| state.routing.enabled);
             inner.set_schedule(Schedule::from_state(&state, routes.running()));
             inner.entries.send_if_modified(|entries| {
                 // Only active profile settings affect measurements.
@@ -1050,6 +1067,11 @@ mod tests {
     }
 
     impl Fixture {
+        fn profile_choices(&self) -> Option<Vec<serde_json::Value>> {
+            let guard = self.owner.0.routes.lock().unwrap();
+            self.owner.profile_choices(guard.as_ref()?)
+        }
+
         async fn with_vpn() -> Self {
             let mut fixture = Self::new().await;
             // Keep the host's fixed IPC paths untouched. Supply the verified local peer below.
@@ -1201,7 +1223,7 @@ mod tests {
             let original = serde_json::to_value(f.owner.analytics().rows()).unwrap();
             assert_eq!(original[0]["upstream"], "selected");
             assert!(original[0]["profile"].is_null());
-            assert!(f.owner.profile_choices().is_none());
+            assert!(f.profile_choices().is_none());
             f.owner.analytics().clear();
 
             let backup = listener().await;
@@ -1237,7 +1259,7 @@ check_domain: "example.com".into(),
                 .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
                 .await
                 .unwrap();
-            let choices = || f.owner.profile_choices().unwrap();
+            let choices = || f.profile_choices().unwrap();
             assert_eq!(choices()[0]["upstream"], "selected");
             assert_eq!(choices()[1]["name"], "empty");
             assert!(choices()[1]["upstream"].is_null());
@@ -1695,7 +1717,7 @@ check_domain: "example.com".into(),
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(row()["health"]["connect"], "failed");
-            assert_eq!(f.owner.profile_choices().unwrap()[0]["retry"], true);
+            assert_eq!(f.profile_choices().unwrap()[0]["retry"], true);
             let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
             edit.routing.profiles[0].check_domain = "new.test".into();
             f.owner
@@ -1704,7 +1726,7 @@ check_domain: "example.com".into(),
                 .unwrap();
             assert_eq!(row()["check_domain"], "new.test");
             assert!(row()["health"].is_null());
-            assert_eq!(f.owner.profile_choices().unwrap()[0]["retry"], false);
+            assert_eq!(f.profile_choices().unwrap()[0]["retry"], false);
             vpn.write_u8(42).await.unwrap();
             assert_eq!(peer.read_u8().await.unwrap(), 42);
             worker.abort();

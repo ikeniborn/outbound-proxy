@@ -248,11 +248,16 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<State, Error> {
+        self.load_versioned().map(|(state, _)| state)
+    }
+
+    pub(crate) fn load_versioned(&self) -> Result<(State, Option<String>), Error> {
         let id = self.current()?;
-        if let Some(pending) = self.pending()? {
+        let journal = self.pending()?;
+        if let Some(pending) = &journal {
             committed(&pending.previous, &pending.candidate, &id)?;
         }
-        self.read(&id)
+        Ok((self.read(&id)?, journal.is_none().then_some(id)))
     }
 
     pub fn read(&self, id: &str) -> Result<State, Error> {

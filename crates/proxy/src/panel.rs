@@ -411,13 +411,7 @@ impl Panel {
             {
                 Reply::error(503, "Upstream measurements unavailable.")
             }
-            Request::Health => {
-                let mut data = json!({"rows":self.monitor.snapshot()});
-                if let Some(choices) = self.service.owner.profile_choices() {
-                    data["choices"] = json!(choices);
-                }
-                Reply::json(200, data)
-            }
+            Request::Health => Reply::json(200, self.service.owner.health(&self.monitor)),
             Request::Check(name) => match self.monitor.request(name.as_deref()) {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),

@@ -298,6 +298,8 @@ With WireGuard installed, [automatic failover](#automatic-failover) requires ide
 3. Set **Profile DNS** and save. Changing only the test domain refreshes the affected measurements and keeps existing connections open.
 4. With rules enabled, choose **Check upstreams** on the card. Read each member's result and elapsed time. The service tests members in turn, even with forwarding or WireGuard off.
 
+If another tab edits the catalog, the next health poll discards outdated profile results and exit IPs. Choose **Refresh profiles** to reload the settings, upstreams and measurements together.
+
 The test domain does not add a routing rule. Each check uses just that member for both DNS and HTTPS, even if the name matches another profile. Split DNS applies to the test name. The service requests an A record and selects the first permitted public IPv4 address. The proxy host itself still uses the system resolver.
 
 The service requests a tunnel to that IP on port 443, validates the site's certificate against the test name and sends an HTTPS GET for `/` with that host. A 2xx or 3xx response passes. The check stops at the headers and never follows a redirect. A DNS error, excluded destination, refused tunnel, invalid certificate, 4xx, 5xx or timeout fails that member. Allow up to 15 seconds per site check, plus the separate TCP and ICMP measurements.

@@ -197,7 +197,10 @@ async function refreshHealth() {
       if (button.disabled) cell.textContent = t("Checking…");
       else showHealth(cell, matches ? current.health : null);
     }
-    routingPanel.updateChoices(state.choices, results);
+    // A legacy response has no active rules. A busy owner can still report
+    // profile rows without a verified generation.
+    const generation = state.generation ?? (state.rows.some(row => row.profile) ? undefined : null);
+    routingPanel.updateChoices(state.choices, results, generation);
   } catch (error) {
     if (rows !== healthRows) return;
     clearUpstreamRates();
@@ -724,10 +727,14 @@ const routingPanel = (() => {
     delete result.dataset.upstream;
   }
 
-  function clearChecks() {
+  function discardChecks() {
     clearTimeout(checkExpiry);
     checkingProfile = null;
     list.querySelectorAll(".profile-result").forEach(clearResult);
+  }
+
+  function clearChecks() {
+    discardChecks();
     showChoices();
   }
 
@@ -876,9 +883,17 @@ const routingPanel = (() => {
     return item;
   }
 
-  let choices;
+  let choices, healthGeneration;
   function showChoices() {
     const rules = snapshot?.routing;
+    // Profiles and health arrive independently. Even if names are identical,
+    // a resolver or credentials may have changed in another tab.
+    if (rules?.enabled && healthGeneration !== undefined && healthGeneration !== snapshot.generation) {
+      choices = measurements = null;
+      healthGeneration = undefined;
+      discardChecks();
+      message(notice, t("Settings changed. Refresh status and try again."));
+    }
     el("selection-label").textContent = rules?.enabled ? t("Global selection · Service checks")
       : rules ? t("Selected upstream") : t("Global selection");
     el("failover-note").hidden = !rules?.enabled;
@@ -1076,7 +1091,7 @@ const routingPanel = (() => {
       : t("Enable rules for VPN, VPN DNS, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”.");
     if (window.confirm(prompt + " " + t("Active sessions will close."))) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
   };
-  el("routing-refresh").onclick = () => perform(load);
+  el("routing-refresh").onclick = () => perform(refresh);
   el("routing-add").onclick = () => edit(-1);
   el("routing-cancel").onclick = () => dialog.close();
   dialog.oncancel = event => { if (dialog.inert) event.preventDefault(); };
@@ -1085,7 +1100,12 @@ const routingPanel = (() => {
     clearChecks,
     refresh: load,
     generation: () => snapshot?.generation,
-    updateChoices(next, rows) { choices = next; measurements = rows; showChoices(); }
+    updateChoices(next, rows, generation) {
+      healthGeneration = generation;
+      choices = generation ? next : null;
+      measurements = generation ? rows : null;
+      showChoices();
+    }
   };
 })();
 

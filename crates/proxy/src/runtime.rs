@@ -360,6 +360,7 @@ impl Route {
 }
 
 pub(crate) struct Routes {
+    pub(crate) health_generation: Option<String>,
     pub network: Network,
     pub(crate) vpn: Option<VpnRoutes>,
     transport: Transport,
@@ -382,6 +383,7 @@ impl Routes {
             transport,
             host: Frontend::new(),
             client: Frontend::new(),
+            health_generation: None,
             live: None,
             staged: None,
             accepting: JoinSet::new(),
