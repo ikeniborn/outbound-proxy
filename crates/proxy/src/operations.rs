@@ -413,7 +413,7 @@ impl Owner {
                 // A failed operation may already have paused the listener.
                 if was_running || routes.running() {
                     routes.pause();
-                    routes.refresh_vpn(None);
+                    routes.refresh_dns_routes(None);
                     inner.set_schedule(Schedule::Restart);
                 }
             };
@@ -425,9 +425,9 @@ impl Owner {
             if result.is_err() && !state.enabled {
                 routes.shutdown();
             }
-            if inner.vpn_installed {
+            if inner.vpn_installed || state.routing.enabled {
                 let verified = matches!(store.pending(), Ok(None));
-                routes.refresh_vpn(verified.then_some(&state));
+                routes.refresh_dns_routes(verified.then_some(&state));
             }
             inner.set_schedule(Schedule::from_state(&state, routes.running()));
             inner.entries.send_if_modified(|entries| {
@@ -556,7 +556,7 @@ impl Owner {
                 check_profile_loss(&state.routing, &edit.routing, enabled)?;
                 let dns_only = state.routing.same_routes(&edit.routing);
                 if dns_only && state.routing.enabled {
-                    routes.refresh_vpn(None);
+                    routes.refresh_dns_routes(None);
                 }
                 let effect =
                     (state.enabled && !dns_only && (state.routing.enabled || edit.routing.enabled))
@@ -609,7 +609,7 @@ impl Owner {
                 // Retire DNS channels and any established external DoT flows.
                 // locked() restores admission from the actual commit point even on error.
                 if active {
-                    routes.refresh_vpn(None);
+                    routes.refresh_dns_routes(None);
                 }
                 activation::publish(store, routes, &edit.generation, &state, None)?;
             }
@@ -1506,6 +1506,45 @@ mod tests {
             assert_eq!(Store::open(&catalog).unwrap().current().unwrap(), restored.generation);
             f.owner.shutdown().await;
         }).await;
+    }
+
+    #[tokio::test]
+    async fn profile_check_uses_dns_edits_without_a_gateway() {
+        let f = Fixture::new().await;
+        let mut edit = *f.owner.run(Action::Boot).await.unwrap().routing.unwrap();
+        edit.routing = gateway_api::Routing::legacy_vpn(vec!["selected".into()]);
+        let expiry = tokio::time::Instant::now() + Duration::from_secs(5);
+        f.owner.configure_routing(edit, expiry).await.unwrap();
+
+        let (mut client, mut peer) = within(f.tunnel()).await;
+        let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+        let name = edit.routing.profiles[0].name.clone();
+        let old = f
+            .owner
+            .profile_check(edit.generation.clone(), name.clone())
+            .await
+            .unwrap();
+        let dns: gateway_api::DnsRules = serde_json::from_value(serde_json::json!({
+            "mode":"custom", "domains":[], "block_dot":false,
+            "provider":{"protocol":"dot","tls_name":"resolver.test","addresses":["8.8.8.8"]}
+        }))
+        .unwrap();
+        edit.routing.profiles[0].dns = Some(dns.clone());
+        f.owner.configure_routing(edit, expiry).await.unwrap();
+        assert!(old.paused.has_changed().unwrap());
+        let generation = f
+            .owner
+            .run(Action::Status)
+            .await
+            .unwrap()
+            .routing
+            .unwrap()
+            .generation;
+        let current = f.owner.profile_check(generation, name).await.unwrap();
+        assert!(current.entry.dns == dns);
+        client.write_u8(42).await.unwrap();
+        assert_eq!(within(peer.read_u8()).await.unwrap(), 42);
+        f.owner.shutdown().await;
     }
 
     #[tokio::test]

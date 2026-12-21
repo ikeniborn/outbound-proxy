@@ -727,6 +727,7 @@ const routingPanel = (() => {
   async function checkInternet(profile, item) {
     if (!csrf || checkingProfile || !snapshot || !item.isConnected) return;
     const generation = snapshot.generation;
+    const initialChoices = choices;
     const result = item.querySelector(".profile-result");
     const started = Date.now();
     const token = Symbol();
@@ -744,6 +745,13 @@ const routingPanel = (() => {
       }
       const remaining = reply.session_remaining_secs * 1000 - (Date.now() - started);
       if (!(remaining > 0)) return clearChecks();
+      // A pre-check health sample can lag the server's verified choice.
+      // Keep any newer sample so it can still invalidate a delayed result.
+      if (choices === initialChoices && choices?.some(c => c.name === profile.name && c.upstream !== reply.upstream)) {
+        choices = choices.filter(c => c.name !== profile.name);
+        healthRows = healthRows.slice();
+        refreshHealth();
+      }
       clearTimeout(checkExpiry);
       checkExpiry = setTimeout(clearChecks, remaining);
       const detail = {

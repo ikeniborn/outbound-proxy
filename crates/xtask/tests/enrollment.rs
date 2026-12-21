@@ -132,7 +132,7 @@ window.fetch = async (path, opts) => {
   if (path === "/api/state") return panelState();
   if (path === "/api/routing") return Response.json({generation:qa.generation || "empty",routing:qa.routing || {enabled:false,profiles:[]},
     upstreams:upstreams.map(u=>u.name),errors:[]});
-  if (path === "/api/health") return Response.json({rows:qa.health || []});
+  if (path === "/api/health") return Response.json({rows:qa.health || [],choices:qa.choices});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
   if (path === "/api/action" && opts.method === "POST") {
     const change = JSON.parse(opts.body);
@@ -256,6 +256,35 @@ fn internet_check_is_manual_and_bound_to_the_current_profile() -> Result {
         if (!$('.profile-check').disabled || passed()) return false;
         qa.routing.enabled=true; qa.forwarding=false; await refresh();
         return $('.profile-check').disabled && !passed() && checks.length===2;
+    "#,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn internet_check_refreshes_an_old_first_choice_but_rejects_late_results() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Distinguish a cached first choice from a choice reported during the probe",
+        r#"
+        if (!await setupChecks()) return false;
+        upstreams.push({name:'third',host:'localhost',port:8081});
+        qa.routing.profiles[0].upstreams.push('third');
+        qa.choices = [{name:'ru',upstream:'third'}];
+        await refresh();
+        const preferred = () => $('.preferred').textContent;
+        if (!await until(()=>preferred().includes('third'))) return false;
+        qa.choices = [{name:'ru',upstream:'second'}];
+        click('.profile-check');
+        if (!await until(()=>passed() && preferred().includes('second'))) return false;
+        block=true;
+        click('.profile-check');
+        qa.choices = [{name:'ru',upstream:'third'}];
+        await refreshHealth();
+        block=false; release();
+        return await until(()=>!$('.profile-check').disabled) && !passed()
+          && preferred().includes('third') && /changed/i.test(observation()) && checks.length===2;
     "#,
     )
 }

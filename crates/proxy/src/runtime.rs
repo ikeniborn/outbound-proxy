@@ -511,12 +511,11 @@ impl Routes {
 
     // Publish only after the operation worker has verified the current state
     // and journal. A failed recovery can leave ordinary tunnels alive.
-    pub(crate) fn refresh_vpn(&mut self, committed: Option<&State>) {
+    pub(crate) fn refresh_dns_routes(&mut self, committed: Option<&State>) {
         let running = self.running();
         if committed.is_none() {
             self.retire_checks();
         }
-        let Some(vpn) = &mut self.vpn else { return };
         if let (Some(route), Some(state)) = (&mut self.live, committed) {
             // HTTP sessions depend only on the endpoint. A name or DNS commit
             // replaces the VPN snapshot without rebinding the HTTP listener.
@@ -529,7 +528,7 @@ impl Routes {
                     route.entry = Arc::new(selected.clone());
                 }
             }
-            // Only a DNS-only profile edit can replace the snapshot here.
+            // Profile checks also need the committed DNS policy without a gateway.
             // Domain and membership changes require a forwarding cutover.
             if state.routing.enabled
                 && route.routing.rules != state.routing
@@ -537,13 +536,16 @@ impl Routes {
             {
                 route.routing = Arc::new(ProfileRoutes::from_state(state));
             }
+            let Some(vpn) = &mut self.vpn else { return };
             if running && route.matches(state, &self.network) {
                 vpn.resume(route.entry.clone(), route.routing.clone());
                 return;
             }
         }
-        vpn.pause();
-        Handle::current().block_on(vpn.drain());
+        if let Some(vpn) = &mut self.vpn {
+            vpn.pause();
+            Handle::current().block_on(vpn.drain());
+        }
     }
 
     pub fn shutdown(&mut self) {
