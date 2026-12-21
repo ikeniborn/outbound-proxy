@@ -88,6 +88,7 @@ enum Request {
     WireGuard(Control, Instant),
     Internet(wireguard::InternetCheck, Instant),
     ProfileCheck(crate::internet::ProfileCheck, Instant),
+    ProfileHealth(crate::internet::ProfileCheck, Instant),
     Routing(Option<Box<crate::operations::RoutingEdit>>, Instant),
     Dns(Box<crate::operations::DnsEdit>, Instant),
 }
@@ -299,6 +300,7 @@ impl Panel {
             "/api/session" => {}
             "/api/routing"
             | "/api/routing/check"
+            | "/api/routing/health"
             | "/api/analytics"
             | "/api/upstream/uri"
             | "/api/action"
@@ -365,10 +367,13 @@ impl Panel {
                 expiry,
             ));
         }
-        if path == "/api/routing/check" {
+        if matches!(path, "/api/routing/check" | "/api/routing/health") {
             let check: crate::internet::ProfileCheck = crate::strict_json(&body).ok_or(400u16)?;
             if check.profile.is_empty() || check.generation.is_empty() {
                 return Err(400);
+            }
+            if path == "/api/routing/health" {
+                return Ok(Request::ProfileHealth(check, expiry));
             }
             return Ok(Request::ProfileCheck(check, expiry));
         }
@@ -401,7 +406,9 @@ impl Panel {
             Request::Session => self
                 .login()
                 .unwrap_or_else(|| Reply::error(503, "Browser authorization is unavailable.")),
-            Request::Health | Request::Check(_) if self.worker.is_finished() => {
+            Request::Health | Request::Check(_) | Request::ProfileHealth(..)
+                if self.worker.is_finished() =>
+            {
                 Reply::error(503, "Upstream measurements unavailable.")
             }
             Request::Health => {
@@ -446,14 +453,12 @@ impl Panel {
                 _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
                 Ok(view) if view.routing.is_some() => {
                     let mut data = json!(view.routing);
-                    if self.service.owner.vpn_installed() {
-                        data["dns_default"] = json!(view
-                            .dns
-                            .iter()
-                            .find(|e| e.upstream.is_some() && e.upstream == view.selected)
-                            .map(|e| e.rules.clone())
-                            .unwrap_or_default());
-                    }
+                    data["dns_default"] = json!(view
+                        .dns
+                        .iter()
+                        .find(|e| e.upstream.is_some() && e.upstream == view.selected)
+                        .map(|e| e.rules.clone())
+                        .unwrap_or_default());
                     data["upstreams"] =
                         json!(view.upstreams.iter().map(|u| &u.name).collect::<Vec<_>>());
                     data["errors"] = json!(self.service.owner.routing_errors());
@@ -496,6 +501,21 @@ impl Panel {
                         Reply::error(409, "Settings changed. Refresh and try again.")
                     }
                     Err(_) => Reply::error(503, "Check the current DNS settings."),
+                }
+            }
+            Request::ProfileHealth(check, expiry) => {
+                match self
+                    .service
+                    .owner
+                    .queue_profile(check, self.monitor.clone(), expiry)
+                    .await
+                {
+                    _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
+                    Ok(()) => Reply::json(202, json!({"checking": true})),
+                    Err(crate::Error::InvalidGeneration | crate::Error::MissingProfile) => {
+                        Reply::error(409, "Settings changed. Refresh status and try again.")
+                    }
+                    Err(_) => Reply::error(503, "Upstream measurements unavailable."),
                 }
             }
             Request::ProfileCheck(check, expiry) => {

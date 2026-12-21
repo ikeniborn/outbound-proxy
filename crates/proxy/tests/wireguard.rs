@@ -532,12 +532,16 @@ async fn profile_check_is_authenticated_and_uses_only_the_saved_profile_without_
     let check = |body: &str| post("routing/check", &f.auth, body);
     let stale = r#"{"generation":"old","profile":"work"}"#;
     raw(&f.panel, &post("routing/check", "", stale), 403).await;
+    let health = |body: &str| post("routing/health", &f.auth, body);
+    raw(&f.panel, &post("routing/health", "", stale), 403).await;
+    raw(&f.panel, &health(stale), 409).await;
     for invalid in [
         r#"{"generation":"old","profile":""}"#,
         r#"{"generation":"old","profile":"work","upstream":"selected"}"#,
         r#"{"generation":"old","profile":"work","profile":"another"}"#,
     ] {
         raw(&f.panel, &check(invalid), 400).await;
+        raw(&f.panel, &health(invalid), 400).await;
     }
     raw(&f.panel, &check(stale), 409).await;
     let read = format!("GET /api/routing HTTP/1.1\r\n{HOST}{}\r\n", f.auth);
@@ -557,6 +561,16 @@ async fn profile_check_is_authenticated_and_uses_only_the_saved_profile_without_
     let (_, current) = raw(&f.panel, &read, 200).await;
     for name in ["empty", "missing"] {
         raw(&f.panel, &command(&current["generation"], name), 503).await;
+    }
+    let queue = serde_json::json!({"generation":current["generation"],"profile":"work"});
+    raw(&f.panel, &health(&queue.to_string()), 202).await;
+    let rows = format!("GET /api/health HTTP/1.1\r\n{HOST}{}\r\n", f.auth);
+    let (_, snapshot) = raw(&f.panel, &rows, 200).await;
+    let rows = snapshot["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["checking"], row["name"] == "test");
+        assert_eq!(row["check_domain"], "example.com");
     }
     let body = command(&current["generation"], "work");
     let ((_, failed), ()) = within(async {

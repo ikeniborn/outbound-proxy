@@ -10,7 +10,7 @@ use proxy::{
     Error,
 };
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 use support::{authenticated, head, listener, within, Ca};
 use tempfile::TempDir;
 use tokio::{
@@ -254,10 +254,8 @@ async fn catalog_actions_are_serialized_redacted_and_notify_committed_entry_chan
     let server = listener().await;
     let one = entry("one", &server);
     let add = owner.run(Action::Add(one.clone())).await.unwrap();
-    assert_eq!(
-        entries.borrow_and_update().as_slice(),
-        &[Arc::new(one.clone())]
-    );
+    assert_eq!(entries.borrow_and_update().len(), 1);
+    assert_eq!(entries.borrow()[0].entry, one);
     assert!(!format!("{add:?}").contains("fixture"));
     let json = serde_json::to_value(add).unwrap();
     assert_eq!(
@@ -304,7 +302,8 @@ async fn catalog_actions_are_serialized_redacted_and_notify_committed_entry_chan
         })
         .await
         .unwrap();
-    assert_eq!(entries.borrow_and_update().as_slice(), &[Arc::new(other)]);
+    assert_eq!(entries.borrow_and_update().len(), 1);
+    assert_eq!(entries.borrow()[0].entry, other);
     assert!(lab.probe(Action::Enable, &two, 503).await.is_err());
     assert!(!owner.run(Action::Status).await.unwrap().enabled);
     let enabled = lab.probe(Action::Enable, &two, 200).await.unwrap();
@@ -800,7 +799,7 @@ async fn verified_active_credential_edit_replaces_the_tunnel_only_after_success(
             assert_eq!(operation.await.unwrap().is_ok(), status == 200);
             assert_eq!(updates.has_changed().unwrap(), status == 200);
         }
-        assert_eq!(updates.borrow_and_update()[0].uri, edited);
+        assert_eq!(updates.borrow_and_update()[0].entry.uri, edited);
         assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
         assert!(peer.read_u8().await.is_err());
     })

@@ -114,6 +114,13 @@ dialog h2 { margin-bottom: 1rem; }
 #routing-list .profile-result:empty { display: none; }
 #routing-list .profile-result.passed { color: var(--accent); }
 #routing-list .profile-result.failed { color: #a33324; }
+.profile-health { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem;
+  border-top: 1px solid #dce4e5; margin-top: .35rem; padding-top: .65rem; }
+.profile-health > div { flex: 1 1 18rem; min-width: 0; }
+.profile-health-results { display: flex; flex-wrap: wrap; gap: .25rem 1.2rem; font-variant-numeric: tabular-nums; }
+.profile-health-results .available { color: var(--accent); }
+.profile-health-results .unavailable { color: #a33324; }
+#routing-check-domain { margin-bottom: .4rem; }
 #routing-list .domains { max-height: 4.5rem; overflow: auto; }
 #routing-list .priority { font-size: .92rem; font-weight: 600; }
 #routing-dialog { width: min(36rem, 94vw); }

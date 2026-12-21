@@ -1,6 +1,6 @@
 //! Synthetic destinations. Never dial an address supplied by a client.
 use crate::{
-    gateway::{dns_reply, secret_free, DIAGNOSTIC_QUERY},
+    gateway::{dns_reply, secret_free, AVAILABILITY_QUERY, DIAGNOSTIC_QUERY},
     load::{self, head, Fixture},
     smoke::*,
 };
@@ -89,12 +89,23 @@ impl Origins {
                 outer.flush()?;
                 Ok(())
             }
+            "11.22.33.45:443" => {
+                established(&mut outer)?;
+                let mut stream = StreamOwned::new(ServerConnection::new(config)?, outer);
+                let request = head(&mut stream)?.to_ascii_lowercase();
+                require(
+                    stream.conn.server_name() == Some("example.com")
+                        && request.starts_with("get / http/1.1\r\n")
+                        && request.contains("\r\nhost: example.com\r\n")
+                        && !request.contains("authorization:"),
+                    "Unexpected availability request",
+                )?;
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+                stream.flush()?;
+                Ok(())
+            }
             "1.1.1.1:443" => {
                 established(&mut outer)?;
-                self.cloudflare
-                    .lock()
-                    .unwrap()
-                    .push(Cloudflare::Connect(port));
                 let invalid = self.invalid_resolver.load(SeqCst);
                 let config = if invalid {
                     self.bad_tls.fetch_add(1, SeqCst);
@@ -106,10 +117,10 @@ impl Origins {
                 let request = head(&mut stream);
                 let resolver = stream.conn.server_name() == Some("cloudflare-dns.com");
                 if invalid && resolver && request.is_err() && stream.conn.is_handshaking() {
-                    self.cloudflare
-                        .lock()
-                        .unwrap()
-                        .push(Cloudflare::RejectedResolver(port));
+                    self.cloudflare.lock().unwrap().extend([
+                        Cloudflare::Connect(port),
+                        Cloudflare::RejectedResolver(port),
+                    ]);
                 }
                 let request = request?;
                 let req = request.to_ascii_lowercase();
@@ -130,6 +141,7 @@ impl Origins {
                     )?;
                     {
                         let mut events = self.cloudflare.lock().unwrap();
+                        events.push(Cloudflare::Connect(port));
                         require(
                             events.as_slice()
                                 == [
@@ -163,8 +175,11 @@ impl Origins {
                 stream.read_exact(&mut wire)?;
                 let answer = dns_reply(&wire).ok_or("Unexpected DNS name")?;
                 if wire == DIAGNOSTIC_QUERY {
-                    self.cloudflare.lock().unwrap().push(Cloudflare::Dns(port));
-                } else {
+                    self.cloudflare
+                        .lock()
+                        .unwrap()
+                        .extend([Cloudflare::Connect(port), Cloudflare::Dns(port)]);
+                } else if wire != AVAILABILITY_QUERY {
                     self.questions.lock().unwrap().push(port);
                 }
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",answer.len())?;
@@ -511,6 +526,10 @@ fn blocked_dns(peer: &Peer, fixture: &Fixture, p: &mut Value, label: &str) -> Re
 fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
     use Cloudflare::*;
     let view = || browser.execute("return request('/api/wireguard')", json!([]));
+    browser.until(
+        "initial profile checks",
+        "request('/api/health').then(({rows}) => rows.some(r => r.profile === 'VPN' && typeof r.health?.connect === 'number') && rows.every(r => r.health && !r.checking))",
+    )?;
     let before = view()?;
     require(
         before["selected"] == "first"

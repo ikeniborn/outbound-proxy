@@ -259,7 +259,7 @@ impl Transport {
     pub async fn probe(&self, entry: &Entry) -> Result<(), Error> {
         bounded(SETUP, async {
             let (tls, auth) = self.authenticated(entry).await?;
-            self.check_tunnel(tls, auth).await
+            self.check_tunnel(tls, auth, None).await
         })
         .await
     }
@@ -270,7 +270,54 @@ impl Transport {
             let tcp = TcpStream::connect(frontend)
                 .await
                 .map_err(|_| Error::Upstream)?;
-            self.check_tunnel(tcp, None).await
+            self.check_tunnel(tcp, None, None).await
+        })
+        .await
+    }
+
+    /// Keep DNS and HTTPS on this member, including when it is a reserve.
+    /// Pin CONNECT to a vetted answer and use the domain only for TLS and Host.
+    pub(crate) async fn probe_domain(
+        &self,
+        entry: &Entry,
+        domain: &str,
+        policy: &gateway_api::Policy,
+        frontend: Option<SocketAddr>,
+    ) -> Result<(), Error> {
+        bounded(SETUP, async {
+            // Exercise the active listener on both failover attempts, even on DNS failure.
+            let frontend = match frontend {
+                Some(address) => Some(
+                    TcpStream::connect(address)
+                        .await
+                        .map_err(|_| Error::Upstream)?,
+                ),
+                None => None,
+            };
+            let mut wire = b"\0\0\x01\0\0\x01\0\0\0\0\0\0".to_vec();
+            for label in domain.split('.') {
+                wire.push(label.len() as u8);
+                wire.extend_from_slice(label.as_bytes());
+            }
+            wire.extend_from_slice(b"\0\0\x01\0\x01");
+            let mut resolver =
+                crate::doh::Resolver::new(self.clone(), Arc::new(entry.clone()), policy)?;
+            let answer = Box::pin(resolver.query(&wire)).await?;
+            drop(resolver);
+            let target = gateway_api::ipv4_answers(&answer)
+                .into_iter()
+                .map(|ip| std::net::SocketAddrV4::new(ip, 443))
+                .find(|addr| policy.allows_tcp(*addr))
+                .ok_or(Error::Upstream)?
+                .to_string();
+            if let Some(stream) = frontend {
+                self.check_tunnel(stream, None, Some((&target, domain)))
+                    .await
+            } else {
+                let (stream, auth) = self.authenticated(entry).await?;
+                self.check_tunnel(stream, auth, Some((&target, domain)))
+                    .await
+            }
         })
         .await
     }
@@ -279,15 +326,17 @@ impl Transport {
         &self,
         stream: S,
         auth: Option<HeaderValue>,
+        profile_site: Option<(&str, &str)>,
     ) -> Result<(), Error> {
-        let (status, parts) = tunnel(stream, PROBE_TARGET, auth).await?;
+        let (target, domain) = profile_site.unwrap_or((PROBE_TARGET, "example.com"));
+        let (status, parts) = tunnel(stream, target, auth).await?;
         // A TLS server cannot send application bytes before our ClientHello.
         if status != StatusCode::OK || !parts.read_buf.is_empty() {
             return Err(Error::Upstream);
         }
-        let tls = self.tls("example.com", parts.io.into_inner()).await?;
+        let tls = self.tls(domain, parts.io.into_inner()).await?;
         let request = Request::get("/")
-            .header(HOST, "example.com")
+            .header(HOST, domain)
             .header("connection", "close")
             .body(Empty::<Bytes>::new())
             .map_err(|_| Error::Upstream)?;
@@ -300,6 +349,12 @@ impl Transport {
                 .send_request(request)
                 .await
                 .map_err(|_| Error::Upstream)?;
+            // Do not follow redirects or download an arbitrary site body.
+            if profile_site.is_some() {
+                return (response.status().is_success() || response.status().is_redirection())
+                    .then_some(())
+                    .ok_or(Error::Upstream);
+            }
             if response.status() != StatusCode::OK {
                 return Err(Error::Upstream);
             }
@@ -394,6 +449,7 @@ mod tests {
             ];
             transport.channels.sync(&entries);
             let profile = gateway_api::Profile {
+                check_domain: "example.com".into(),
                 dns: None,
                 name: "example".into(),
                 domains: vec!["example.com".into()],

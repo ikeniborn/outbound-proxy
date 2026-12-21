@@ -119,6 +119,8 @@ pub fn accepted(data: &Value, revision: &str, index: &str, image: &str, phase: &
         })
 }
 
+pub(crate) const AVAILABILITY_QUERY: &[u8] =
+    b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
 pub(crate) const DIAGNOSTIC_QUERY: &[u8] =
     b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x03one\x03one\x03one\x03one\0\0\x01\0\x01";
 
@@ -129,6 +131,7 @@ pub fn dns_reply(query: &[u8]) -> Option<Vec<u8>> {
     let (answers, address) = match &query[12..] {
         b"\x05small\x07invalid\0\0\x01\0\x01" => (1, [11, 22, 33, 44]),
         b"\x05large\x07invalid\0\0\x01\0\x01" => (36, [11, 22, 33, 44]),
+        _ if query == AVAILABILITY_QUERY => (1, [11, 22, 33, 45]),
         _ if query == DIAGNOSTIC_QUERY => (1, [1, 1, 1, 1]),
         _ => return None,
     };

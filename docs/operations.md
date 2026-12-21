@@ -128,7 +128,7 @@ With rules and forwarding on, check **First choice for new connections** under *
 The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
 **Retry** means that every member has a known failure. The service can still try those members in priority order.
 **No upstream** means the profile has no members. **No data** means a current choice is unavailable.
-VPN DNS uses this order for every matching question. Use **Check internet** on a profile to test its first choice. The global selection still handles automatic failover probes. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
+VPN DNS uses this order for every matching question. Use **Check upstreams** for all members. Use **Check internet** for the first choice and its exit IP. The global selection still handles automatic failover probes. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
 
 Open **Recent routing errors** in **Routing profiles**. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Choose **Refresh profiles** to update the log. A service restart clears it. It excludes request paths, bodies, headers and credentials.
 
@@ -249,7 +249,7 @@ Each direction uses its own vertical scale. Compare the numbers when comparing s
 
 ### Configure VPN DNS
 
-Open **Routing profiles → Edit → VPN DNS**. Each profile has one encrypted DNS policy shared by all its members. These settings apply to all devices using the VPN resolver.
+Open **Routing profiles → Edit → Profile DNS**. Each profile has one encrypted DNS policy shared by all its members. It applies to VPN DNS and the profile checks. The editor also works on proxy-only installations.
 
 | Domain rules | Query | Resolver path |
 |---|---|---|
@@ -291,9 +291,24 @@ A matching DNS reply, including a negative answer, ends the attempt. Neither gro
 Selecting another global upstream leaves profile policies unchanged.
 With WireGuard installed, [automatic failover](#automatic-failover) requires identical policies, including address and domain order.
 
+### Check profile upstream availability
+
+1. Open **Routing profiles** and add or edit a profile.
+2. Set **Test domain** to a stable site reachable through those upstreams. Enter a single ASCII or Punycode hostname such as `www.example.org`. Omit the scheme, path, wildcard, IP address and port. Existing and new profiles default to `example.com`.
+3. Set **Profile DNS** and save. Changing only the test domain refreshes the affected measurements and keeps existing connections open.
+4. With rules enabled, choose **Check upstreams** on the card. Read each member's result and elapsed time. The service tests members in turn, even with forwarding or WireGuard off.
+
+The test domain does not add a routing rule. Each check uses just that member for both DNS and HTTPS, even if the name matches another profile. Split DNS applies to the test name. The service requests an A record and selects the first permitted public IPv4 address. The proxy host itself still uses the system resolver.
+
+The service requests a tunnel to that IP on port 443, validates the site's certificate against the test name and sends an HTTPS GET for `/` with that host. A 2xx or 3xx response passes. The check stops at the headers and never follows a redirect. A DNS error, excluded destination, refused tunnel, invalid certificate, 4xx, 5xx or timeout fails that member. Allow up to 15 seconds per site check, plus the separate TCP and ICMP measurements.
+
+A site outage or a block on automated requests can mark every member unavailable. Check the site's response and DNS before replacing upstreams. The same site and DNS apply to individual, bulk and scheduled checks, candidate validation, selection and automatic failover. Each alternate uses its own profile. A failed member cannot borrow another member's result.
+
+**Before downgrading to v0.8.0**, back up the current catalog. Use the newer panel to reset every custom test domain to `example.com`, including drafts. Save and verify the catalog with both versions on a copy. The default is omitted on disk. The old service and backup reader reject the new `check_domain` field.
+
 ### Check internet for a profile
 
-Use this check to test the first choice shown on a routing profile. It works independently of WireGuard.
+Use this separate Cloudflare check to verify the exit IP of the first choice shown on a routing profile. The configured test domain does not change this diagnostic. It works independently of WireGuard.
 The server tests the profile directly, even when the diagnostic name would normally match another profile.
 
 1. Open **Routing profiles**. Enable forwarding and domain rules. The saved profile needs a domain or `*` and an upstream.
@@ -368,13 +383,13 @@ The **Availability** column shows three measurements in milliseconds.
 
 | Measurement | Meaning |
 | --- | --- |
-| CONNECT | For HTTPS, time from sending an authenticated HTTP CONNECT request through the verified TLS connection to receiving the response headers for `example.com:443`. |
+| CONNECT | With active rules, elapsed time for profile DNS, tunnel setup, certificate validation and HTTPS response headers for the [test domain](#check-profile-upstream-availability). |
 | ICMP | Echo round-trip time to the proxy host. |
 | TCP | Time to establish the connection to the proxy port, excluding DNS resolution and TLS negotiation. |
 
-For VLESS, CONNECT measures a complete HTTPS probe through the route to `example.com`. A local socket response alone cannot verify the remote route.
+Outside active profiles the legacy target remains `example.com:443`. HTTPS measures the authenticated CONNECT response. VLESS requires a complete HTTPS probe. Selection and failover require a complete HTTPS probe with HTTP 200 on this legacy path.
 
-For HTTPS, a successful CONNECT response marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
+A passing measurement marks the proxy **Available**. A failed connection, TLS error, refusal or timeout marks it **Unavailable**. An ICMP timeout or missing measurement (`—`) does not change availability. **Pending** indicates that no check has completed yet. **No data** indicates that the panel could not retrieve results.
 
 The image supplies unprivileged ping where the kernel permits it. A blocked or missing echo result does not invalidate CONNECT.
 Monitoring informs profile member selection. The saved global selection stays unchanged. Results stay in memory and disappear at restart.

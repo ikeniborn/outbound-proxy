@@ -23,24 +23,25 @@ pub(crate) async fn select(
     owner: &Owner,
     source: &str,
 ) -> Result<Option<String>, Error> {
-    if transport.probe_via(active).await.is_ok() {
+    let selected = state
+        .upstreams
+        .iter()
+        .find(|e| Some(&e.name) == state.selected.as_ref())
+        .ok_or(Error::MissingSelection)?;
+    let current = owner.target(state, selected);
+    if current.probe(transport, Some(active)).await.is_ok() {
         return Ok(None);
     }
     let retry_at = Instant::now() + Duration::from_secs(3);
     owner.ensure_current(source).await?;
     sleep_until(retry_at).await;
     owner.ensure_current(source).await?;
-    if transport.probe_via(active).await.is_ok() {
+    if current.probe(transport, Some(active)).await.is_ok() {
         return Ok(None);
     }
     if state.upstreams.len() == 1 {
         return Err(Error::NoAlternate);
     }
-    let selected = state
-        .upstreams
-        .iter()
-        .find(|e| Some(&e.name) == state.selected.as_ref())
-        .ok_or(Error::MissingSelection)?;
     for entry in &state.upstreams {
         // An automatic switch must not silently change who receives protected names.
         if owner.vpn_installed() && entry.dns != selected.dns {
@@ -48,7 +49,12 @@ pub(crate) async fn select(
         }
         if Some(&entry.name) != state.selected.as_ref() {
             owner.ensure_current(source).await?;
-            if transport.probe(entry).await.is_ok() {
+            if owner
+                .target(state, entry)
+                .probe(transport, None)
+                .await
+                .is_ok()
+            {
                 return Ok(Some(entry.name.clone()));
             }
         }

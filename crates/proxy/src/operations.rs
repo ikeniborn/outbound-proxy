@@ -4,6 +4,7 @@ use crate::{
     activation,
     catalog::{parse_uri, Entry, State},
     failover::{self, Schedule},
+    health::Target,
     runtime::{Network, Routes, FORWARD_PORT},
     store::{Effect, Store},
     transport::Transport,
@@ -205,7 +206,8 @@ struct Inner {
     routes: Mutex<Option<Routes>>,
     schedule: watch::Sender<Schedule>,
     transport: Transport,
-    entries: watch::Sender<Vec<Arc<Entry>>>,
+    policy: Arc<gateway_api::Policy>,
+    entries: watch::Sender<Vec<Arc<Target>>>,
 }
 
 impl Inner {
@@ -242,6 +244,7 @@ impl Owner {
         Self(Arc::new(Inner {
             root: root.into(),
             vpn_installed: network.vpn_installed(),
+            policy: Arc::new(network.destination_policy()),
             vpn_transition: Arc::default(),
             routes: Mutex::new(Some(Routes::new(network, transport.clone()))),
             schedule: watch::channel(Schedule::Off).0,
@@ -304,6 +307,10 @@ impl Owner {
         self.0.transport.routing_errors()
     }
 
+    pub(crate) fn target(&self, state: &State, entry: &Entry) -> Target {
+        Target::new(state, entry, &self.0.policy)
+    }
+
     pub(crate) async fn vpn_transition(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.0.vpn_transition.clone().lock_owned().await
     }
@@ -313,7 +320,7 @@ impl Owner {
     }
 
     /// Private input for the in-process measurement worker. Never serialize this feed.
-    pub fn entries(&self) -> watch::Receiver<Vec<Arc<Entry>>> {
+    pub fn entries(&self) -> watch::Receiver<Vec<Arc<Target>>> {
         self.0.entries.subscribe()
     }
 
@@ -431,12 +438,12 @@ impl Owner {
             }
             inner.set_schedule(Schedule::from_state(&state, routes.running()));
             inner.entries.send_if_modified(|entries| {
-                // A VPN DNS edit does not change the measured proxy or trigger a probe.
+                // Only active profile settings affect measurements.
                 if entries.len() == state.upstreams.len()
                     && entries
                         .iter()
                         .zip(&state.upstreams)
-                        .all(|(a, b)| a.name == b.name && a.uri == b.uri)
+                        .all(|(a, b)| a.matches(&state, b))
                 {
                     return false;
                 }
@@ -445,14 +452,17 @@ impl Owner {
                 // only for unchanged entries that survived every commit.
                 let old: HashMap<_, _> = entries
                     .iter()
-                    .map(|item| (item.name.as_str(), item))
+                    .map(|item| (item.entry.name.as_str(), item))
                     .collect();
                 *entries = state
                     .upstreams
                     .iter()
                     .map(|item| match old.get(item.name.as_str()) {
-                        Some(previous) if previous.uri == item.uri => Arc::clone(previous),
-                        _ => Arc::new(item.clone()),
+                        Some(previous) if previous.matches(&state, item) => Arc::clone(previous),
+                        _ => {
+                            inner.transport.channels.get(item).observed(true);
+                            Arc::new(Target::new(&state, item, &inner.policy))
+                        }
                     })
                     .collect();
                 true
@@ -464,6 +474,24 @@ impl Owner {
         })
         .await
         .map_err(|_| Error::RecoveryFailed)?
+    }
+
+    pub(crate) async fn queue_profile(
+        &self,
+        check: crate::internet::ProfileCheck,
+        monitor: crate::health::Monitor,
+        expiry: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        self.locked(move |store, _| {
+            current(store, &check.generation)?;
+            if tokio::time::Instant::now() >= expiry {
+                return Err(Error::InvalidGeneration);
+            }
+            monitor.request_profile(&check.profile)?;
+            Ok(None)
+        })
+        .await
+        .map(|_| ())
     }
 
     pub(crate) async fn ensure_current(&self, source: &str) -> Result<(), Error> {
@@ -540,8 +568,10 @@ impl Owner {
                             }
                         });
                 }
-                if let (Some(dns), Some(policy)) = (&profile.dns, &routes.network.vpn) {
-                    if !dns.is_default() && !crate::doh::allowed(dns, policy) {
+                if let Some(dns) = &profile.dns {
+                    if !dns.is_default()
+                        && !crate::doh::allowed(dns, &routes.network.destination_policy())
+                    {
                         return Err(Error::InvalidDns);
                     }
                 }
@@ -554,13 +584,17 @@ impl Owner {
                     return Err(Error::InvalidSettings);
                 }
                 check_profile_loss(&state.routing, &edit.routing, enabled)?;
-                let dns_only = state.routing.same_routes(&edit.routing);
-                if dns_only && state.routing.enabled {
+                let same_routes = state.routing.same_routes(&edit.routing);
+                if same_routes
+                    && state.routing.enabled
+                    && crate::runtime::dns_changed(&state.routing, &edit.routing)
+                {
                     routes.refresh_dns_routes(None);
                 }
-                let effect =
-                    (state.enabled && !dns_only && (state.routing.enabled || edit.routing.enabled))
-                        .then_some(Effect::Forwarding);
+                let effect = (state.enabled
+                    && !same_routes
+                    && (state.routing.enabled || edit.routing.enabled))
+                    .then_some(Effect::Forwarding);
                 state.routing = edit.routing;
                 activation::publish(store, routes, &edit.generation, &state, effect)?;
             }
@@ -641,9 +675,8 @@ impl Owner {
             };
             let verified = match probe.check {
                 Check::Candidate { item, publish } => self
-                    .0
-                    .transport
-                    .probe(&probe.candidate.upstreams[item])
+                    .target(&probe.candidate, &probe.candidate.upstreams[item])
+                    .probe(&self.0.transport, None)
                     .await
                     .map(|()| publish)
                     .map_err(|_| Error::CandidateFailed),
@@ -1080,6 +1113,7 @@ mod tests {
             let f = Fixture::with_vpn().await;
             let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
             edit.routing.profiles.push(gateway_api::Profile {
+                check_domain: "example.com".into(),
                 dns: None,
                 name: "draft".into(),
                 domains: vec!["example.org".into()],
@@ -1184,12 +1218,14 @@ mod tests {
                 enabled: true,
                 profiles: vec![
                     gateway_api::Profile {
+check_domain: "example.com".into(),
                         dns: None,
                         name: "office".into(),
                         upstreams: vec!["backup".into(), "selected".into()],
                         domains: vec!["example.org".into()],
                     },
                     gateway_api::Profile {
+check_domain: "example.com".into(),
                         dns: None,
                         name: "empty".into(),
                         upstreams: vec![],
@@ -1291,11 +1327,11 @@ mod tests {
                     .0
                     .transport
                     .channels
-                    .get(&entries[1])
+                    .get(&entries[1].entry)
                     .observed(false);
                 assert_eq!(choices()[0]["upstream"], "selected");
                 assert_eq!(choices()[0]["retry"], true);
-                f.owner.0.transport.channels.get(&entries[0]).observed(true);
+                f.owner.0.transport.channels.get(&entries[0].entry).observed(true);
                 assert_eq!(choices()[0]["retry"], false);
             }
             f.owner.shutdown().await;
@@ -1506,6 +1542,175 @@ mod tests {
             assert_eq!(Store::open(&catalog).unwrap().current().unwrap(), restored.generation);
             f.owner.shutdown().await;
         }).await;
+    }
+
+    impl Fixture {
+        async fn profile_site(&self) {
+            let mut edit = *self.owner.run(Action::Boot).await.unwrap().routing.unwrap();
+            edit.routing = serde_json::from_value(serde_json::json!({
+                "enabled":true, "profiles":[{
+                    "name":"work","domains":["*"],"upstreams":["selected"],"check_domain":"probe.test",
+                    "dns":{"mode":"custom","domains":[],"block_dot":false,
+                           "provider":{"protocol":"dot","tls_name":"resolver.test","addresses":["8.8.8.8"]}}
+                }]
+            })).unwrap();
+            self.owner
+                .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+
+        async fn resolve_site(&self, listener: &TcpListener, address: [u8; 4]) {
+            let peer = self.upstream_connect(listener, "8.8.8.8:853").await;
+            let mut dns = self.ca.server("resolver.test").accept(peer).await.unwrap();
+            let mut wire = vec![0; dns.read_u16().await.unwrap() as usize];
+            dns.read_exact(&mut wire).await.unwrap();
+            assert_eq!(&wire[12..], b"\x05probe\x04test\0\0\x01\0\x01");
+            wire[2..4].copy_from_slice(&[0x81, 0x80]);
+            wire[7] = 1;
+            wire.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x01\0\x04");
+            wire.extend_from_slice(&address);
+            dns.write_u16(wire.len() as u16).await.unwrap();
+            dns.write_all(&wire).await.unwrap();
+            dns.flush().await.unwrap();
+        }
+
+        async fn site_reply(&self, listener: &TcpListener, status: u16) {
+            self.resolve_site(listener, [11, 22, 33, 44]).await;
+            let peer = self.upstream_connect(listener, "11.22.33.44:443").await;
+            let mut site = self.ca.server("probe.test").accept(peer).await.unwrap();
+            assert_eq!(site.get_ref().1.server_name(), Some("probe.test"));
+            let request = head(&mut site).await.to_ascii_lowercase();
+            assert!(request.starts_with("get / http/1.1\r\n"));
+            assert!(request.contains("\r\nhost: probe.test\r\n"));
+            assert!(!request.contains("authorization:"));
+            let response = format!("HTTP/1.1 {status} Response\r\nLocation: https://other.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            site.write_all(response.as_bytes()).await.unwrap();
+            site.flush().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_availability_checks_dns_tls_and_status_on_the_requested_member() {
+        within(async {
+            let f = Fixture::new().await;
+            f.profile_site().await;
+            f.owner.run(Action::Failover(true)).await.unwrap();
+            for (action, status) in [
+                (Action::Check("selected".into()), 302),
+                (Action::Tick, 204),
+                (Action::Use("selected".into()), 403),
+            ] {
+                let (result, ()) =
+                    tokio::join!(f.owner.run(action), f.site_reply(&f.upstream, status));
+                if status == 403 {
+                    assert!(matches!(result, Err(Error::CandidateFailed)));
+                } else {
+                    result.unwrap();
+                }
+            }
+            let check = || f.owner.run(Action::Check("selected".into()));
+            let (bad_ip, ()) = tokio::join!(check(), f.resolve_site(&f.upstream, [127, 0, 0, 1]));
+            assert!(matches!(bad_ip, Err(Error::CandidateFailed)));
+            let (bad_tls, ()) = tokio::join!(check(), async {
+                f.resolve_site(&f.upstream, [11, 22, 33, 44]).await;
+                let peer = f.upstream_connect(&f.upstream, "11.22.33.44:443").await;
+                assert!(f.ca.server("other.test").accept(peer).await.is_err());
+            });
+            assert!(matches!(bad_tls, Err(Error::CandidateFailed)));
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn profile_availability_failover_uses_the_alternate_profile_site_and_dns() {
+        let f = Fixture::new().await;
+        let standby = listener().await;
+        f.profile_site().await;
+        f.owner
+            .run(Action::AddToProfile(
+                Entry {
+                    name: "standby".into(),
+                    uri: format!("https://test:synthetic@{}", standby.local_addr().unwrap()),
+                    dns: Default::default(),
+                },
+                "work".into(),
+            ))
+            .await
+            .unwrap();
+        let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+        edit.routing.profiles[0].upstreams = vec!["standby".into()];
+        edit.routing.profiles.push(serde_json::from_value(serde_json::json!({
+            "name":"primary","domains":["org"],"upstreams":["selected"],"check_domain":"primary.test"
+        })).unwrap());
+        f.owner
+            .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        f.owner.run(Action::Failover(true)).await.unwrap();
+        let owner = f.owner.clone();
+        let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
+        drop(within(f.upstream_connect(&f.upstream, "1.1.1.1:443")).await);
+        assert!(timeout(Duration::from_millis(100), f.upstream.accept())
+            .await
+            .is_err());
+        advance(3).await;
+        within(async {
+            drop(f.upstream_connect(&f.upstream, "1.1.1.1:443").await);
+            f.site_reply(&standby, 307).await;
+            assert_eq!(
+                tick.await.unwrap().unwrap().selected.as_deref(),
+                Some("standby")
+            );
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn profile_availability_edits_reset_health_without_interrupting_vpn() {
+        within(async {
+            let f = Fixture::with_vpn().await;
+            f.profile_site().await;
+            let mut vpn = f.vpn_request();
+            assert_eq!(
+                gateway_api::read_frame::<gateway_api::Ack>(&mut vpn)
+                    .await
+                    .unwrap(),
+                gateway_api::Ack::Tcp
+            );
+            vpn.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+                .await
+                .unwrap();
+            let mut peer = f.upstream_connect(&f.upstream, "8.8.8.8:443").await;
+            head(&mut peer).await;
+            let monitor =
+                crate::health::Monitor::new(f.owner.entries(), f.owner.0.transport.clone());
+            let worker = tokio::spawn(monitor.clone().run());
+            drop(f.upstream.accept().await.unwrap());
+            f.site_reply(&f.upstream, 503).await;
+            let row = || serde_json::json!(monitor.snapshot())[0].clone();
+            while row()["health"].is_null() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(row()["health"]["connect"], "failed");
+            assert_eq!(f.owner.profile_choices().unwrap()[0]["retry"], true);
+            let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            edit.routing.profiles[0].check_domain = "new.test".into();
+            f.owner
+                .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(row()["check_domain"], "new.test");
+            assert!(row()["health"].is_null());
+            assert_eq!(f.owner.profile_choices().unwrap()[0]["retry"], false);
+            vpn.write_u8(42).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 42);
+            worker.abort();
+            f.owner.shutdown().await;
+        })
+        .await;
     }
 
     #[tokio::test]

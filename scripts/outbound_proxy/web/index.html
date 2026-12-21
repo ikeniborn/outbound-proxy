@@ -74,6 +74,13 @@
                 <button type="button" class="profile-remove">Remove</button>
               </div>
               <small class="profile-result" role="status" aria-live="polite"></small>
+              <div class="profile-health">
+                <div>
+                  <small class="profile-target"></small>
+                  <div class="profile-health-results" role="status"></div>
+                </div>
+                <button type="button" class="profile-health-check" disabled>Check upstreams</button>
+              </div>
             </article>
           </template>
           <small id="routing-unassigned" hidden></small>
@@ -212,13 +219,16 @@
       <textarea id="routing-domains" rows="4" spellcheck="false" autocapitalize="off" placeholder="*.com, *.ai" aria-describedby="routing-help"></textarea>
       <small id="routing-help">Separate domains with commas or new lines. Both <code>example.org</code> and <code>*.example.org</code> include the domain and its subdomains.
         Use <code>*</code> for all remaining traffic, including IPs. Up to 128 ASCII or Punycode domains. No overlaps.</small>
+      <label for="routing-check-domain">Test domain</label>
+      <input id="routing-check-domain" required maxlength="254" autocapitalize="off" spellcheck="false" aria-describedby="routing-check-help">
+      <small id="routing-check-help">Each upstream checks this site using the profile DNS. HTTPS requires a valid certificate and a 2xx or 3xx response. Redirects are not followed.</small>
       <fieldset>
         <legend>Upstreams by priority</legend>
         <small id="routing-membership"></small>
         <div id="routing-assignments"></div>
       </fieldset>
       <fieldset id="profile-dns" hidden disabled>
-        <legend>VPN DNS</legend>
+        <legend>Profile DNS</legend>
         <small>All upstreams in this profile use this policy. If any profile blocks TCP 853, the block also covers hidden names.</small>
         <label for="dns-mode">Resolver policy</label>
         <select id="dns-mode">

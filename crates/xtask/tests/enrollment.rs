@@ -1411,6 +1411,114 @@ fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn profile_availability_domain_round_trips_and_rejects_non_domains() -> Result {
+    let browser = fixture()?;
+    check(
+        &browser,
+        "Default test domains stay implicit and edited domains are canonical",
+        r###"
+        const original = window.fetch;
+        const saves = [];
+        qa.routing = {enabled:false,profiles:[]};
+        window.fetch = async (path,opts) => {
+          if (path!=="/api/routing" || opts.method!=="POST") return original(path,opts);
+          qa.routing=JSON.parse(opts.body).routing;
+          saves.push(qa.routing.profiles[0]);
+          return Response.json({saved:true});
+        };
+        await refresh();
+        click("#routing-add");
+        const field = $("#routing-check-domain");
+        const save = async () => {
+          click("#routing-save");
+          return until(()=>!$("#panel").disabled && !$("#routing-dialog").open);
+        };
+        $("#routing-name").value="Work";
+        if (field.value!=="example.com" || !await save() || "check_domain" in saves[0]) return false;
+        click(".profile-edit");
+        for (const invalid of ["*.test.org","https://test.org","test.org:443","test.org/","ru","127.0.0.1",
+          "site.123","a..org","-a.org","a".repeat(64)+".org","тест.рф"]) {
+          field.value=invalid;
+          click("#routing-save");
+          if (!shown("#routing-error") || saves.length!==1) return false;
+        }
+        field.value="News.Test.";
+        if (!await save() || saves[1].check_domain!=="news.test") return false;
+        click(".profile-edit");
+        if (field.value!=="news.test") return false;
+        field.value="example.com";
+        return await save() && !("check_domain" in saves[2]);
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn profile_availability_checks_each_member_without_selecting_an_upstream() -> Result {
+    let browser = fixture()?;
+    browser.cdp(
+        "Emulation.setDeviceMetricsOverride",
+        json!({"width":360,"height":720,"deviceScaleFactor":1,"mobile":false}),
+    )?;
+    check(
+        &browser,
+        "Queue only this profile and render current member results with forwarding off",
+        r###"
+        const original = window.fetch;
+        upstreams = ["one","two","three"].map(name=>({name,host:name+".test",port:443}));
+        qa.generation="catalog";
+        qa.routing={enabled:true,profiles:[
+          {name:"Work",domains:[],upstreams:["two","one"],check_domain:"work.test"},
+          {name:"Other",domains:["*"],upstreams:["three"]},
+          {name:"Empty",domains:["org"],upstreams:[]}
+        ]};
+        qa.health=upstreams.map((upstream,i)=>({...upstream,profile:i<2?"Work":"Other",
+          check_domain:i<2?"work.test":"example.com",health:{connect:75,tcp:1,icmp:null},
+          rx_bytes:0,tx_bytes:0,checking:false,protocol:"HTTPS"}));
+        const sent=[];
+        window.fetch=async (path,opts)=>{
+          if (path!=="/api/routing/health") return original(path,opts);
+          if (opts.method!=="POST" || opts.headers["X-CSRF-Token"]!=="session") throw new Error();
+          sent.push(JSON.parse(opts.body));
+          if (sent.length>1) return Response.json({error:"stale"},{status:409});
+          for (const row of qa.health) row.checking = row.profile==="Work";
+          return Response.json({checking:true},{status:202});
+        };
+        await refresh();
+        const buttons=document.querySelectorAll(".profile-health-check");
+        const results=()=>$(".profile-health-results").innerText;
+        if (buttons.length!==3 || buttons[0].disabled || !buttons[2].disabled || sent.length
+            || !$("#routing-list").innerText.includes("work.test") || !$(".profile-check").disabled) return false;
+        buttons[0].click();
+        if (!await until(()=>!$("#panel").disabled && buttons[0].disabled) || !results().includes("Checking")
+            || buttons[1].disabled || results().includes("75") || sent[0].profile!=="Work"
+            || sent[0].generation!=="catalog" || Object.keys(sent[0]).length!==2) return false;
+        qa.health[0].checking=qa.health[1].checking=false;
+        qa.health[0].health.connect=108;
+        qa.health[1].health.connect="failed";
+        await refreshHealth();
+        if (buttons[0].disabled || !results().includes("108 ms") || !results().includes("Unavailable")
+            || results().includes("three") || results().indexOf("one")>results().indexOf("two")) return false;
+        qa.health[0].check_domain="old.test";
+        qa.health[1].profile="Other";
+        await refreshHealth();
+        if (results().includes("108") || results().includes("Unavailable")) return false;
+        buttons[0].click();
+        if (!await until(()=>!$("#panel").disabled) || !shown("#routing-notice")
+            || !$("#routing-notice").textContent.includes("Refresh")) return false;
+        $("#language").value="ru";
+        $("#language").dispatchEvent(new Event("change"));
+        if (!await until(()=>!$("#panel").disabled) || $(".profile-health-check").textContent!=="Проверить апстримы"
+            || !$(".profile-target").textContent.includes("Домен для проверки") || document.documentElement.scrollWidth>innerWidth) return false;
+        qa.routing.enabled=false;
+        await routingPanel.refresh();
+        return $(".profile-health-check").disabled && !checks.length && !posts.length && sent.length===2;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn custom_resolver_keeps_saved_smart_settings() -> Result {
     let browser = fixture()?;
     check(
