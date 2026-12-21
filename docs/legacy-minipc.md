@@ -55,6 +55,8 @@ If baseline probes fail, defer the change.
 ## Operate the WireGuard deployment
 
 The site uses the existing `minipc-outbound` project. Run ordinary Compose from the site directory as the deployment owner.
+Before returning to v0.8.0, [reset custom profile test domains](operations.md#check-profile-upstream-availability) with the newer version. Verify both catalog readers on a copy.
+
 Before an upgrade, verify both readers against the current catalog. During the rollback window keep the prior DNS policy unchanged.
 Before returning to an older image after any DNS edits, follow the [catalog compatibility procedure](container-install.md#recover-or-roll-back-offline).
 A downgrade that needs a DNS reset requires operator approval. Preserve current keys and revocations.

@@ -1,7 +1,7 @@
 //! Local administration of the optional WireGuard service.
 
 use crate::{
-    internet::Failure,
+    internet::{bounded_check, check_result, Failure},
     operations::{Action, Owner},
     vpn::CheckRoute,
 };
@@ -133,27 +133,6 @@ pub(crate) struct InternetCheck {
     pub revision: u64,
 }
 
-async fn bounded_check(
-    slot: &Semaphore,
-    expiry: Instant,
-    work: impl Future<Output = (u16, Value)>,
-) -> (u16, Value) {
-    let start = Instant::now();
-    if expiry <= start {
-        return (403, json!({"error":"Request rejected."}));
-    }
-    let Ok(_permit) = slot.try_acquire() else {
-        return (429, json!({"error":"Internet check already running."}));
-    };
-    let deadline = expiry.min(start + Duration::from_secs(15));
-    // Tokio polls the work first, including when the timer is already ready.
-    match timeout_at(deadline, work).await {
-        Ok(reply) if Instant::now() < deadline => reply,
-        _ if deadline == expiry => (403, json!({"error":"Request rejected."})),
-        _ => (504, json!({"error":"Internet check timed out."})),
-    }
-}
-
 const STATUS: Control = Control::Status { instance: None };
 
 pub(crate) async fn check(
@@ -234,30 +213,13 @@ where
     if !matches!(retired.has_changed(), Ok(false)) {
         return changed();
     }
-    let mut body = json!({
-        "route_id": command.route_id,
-        "revision": command.revision,
-        "upstream": upstream,
-        "elapsed_ms": start.elapsed().as_millis(),
-    });
-    if split {
-        let (ordinary, smart) = match &outcome {
-            Err(Failure::Groups { ordinary, smart }) => (*ordinary, *smart),
-            Err(Failure::Dns) => (false, false),
-            _ => (true, true),
-        };
-        body["groups"] = json!({"ordinary":ordinary, "smart":smart});
-    }
-    body["result"] = match outcome {
-        Ok(ip) => {
-            body["exit_ip"] = json!(ip);
-            json!("passed")
-        }
-        Err(Failure::Dns | Failure::Groups { .. }) => json!("dns"),
-        Err(Failure::Https) => json!("https"),
-        Err(Failure::ExitIp) => json!("exit_ip"),
-    };
-    (200, body)
+    check_result(
+        json!({"route_id": command.route_id, "revision": command.revision}),
+        upstream,
+        start,
+        split,
+        outcome,
+    )
 }
 
 pub(crate) async fn gateway_enabled() -> Result<bool, crate::Error> {

@@ -69,8 +69,17 @@
               <div><h3></h3><small class="domains"></small><small class="profile-dns" hidden></small></div>
               <div><strong class="preferred"></strong><small class="backup"></small><div class="priority"></div></div>
               <div class="routing-actions">
+                <button type="button" class="profile-check" disabled>Check internet</button>
                 <button type="button" class="profile-edit">Edit</button>
                 <button type="button" class="profile-remove">Remove</button>
+              </div>
+              <small class="profile-result" role="status" aria-live="polite"></small>
+              <div class="profile-health">
+                <div>
+                  <small class="profile-target"></small>
+                  <div class="profile-health-results" role="status"></div>
+                </div>
+                <button type="button" class="profile-health-check" disabled>Check upstreams</button>
               </div>
             </article>
           </template>
@@ -123,13 +132,6 @@
           <dl class="summary">
             <div><dt>Public endpoint</dt><dd id="wg-endpoint"></dd></div>
             <div><dt>Proxy forwarding</dt><dd id="wg-forwarding"></dd></div>
-            <div>
-              <dt id="wg-scope">Tests server DNS and Cloudflare HTTPS through the global selection. Check each VPN device separately.</dt>
-              <dd class="wg-check">
-                <button type="button" id="wg-check" aria-describedby="wg-scope" disabled>Check internet</button>
-                <small id="wg-result" role="status" aria-live="polite"></small>
-              </dd>
-            </div>
           </dl>
           <p id="wg-profile-required" class="warning" hidden>Enable domain rules and configure a profile with a domain and an upstream first.
             <a href="#routing">Routing profiles</a>
@@ -217,22 +219,25 @@
       <textarea id="routing-domains" rows="4" spellcheck="false" autocapitalize="off" placeholder="*.com, *.ai" aria-describedby="routing-help"></textarea>
       <small id="routing-help">Separate domains with commas or new lines. Both <code>example.org</code> and <code>*.example.org</code> include the domain and its subdomains.
         Use <code>*</code> for all remaining traffic, including IPs. Up to 128 ASCII or Punycode domains. No overlaps.</small>
+      <label for="routing-check-domain">Test domain</label>
+      <input id="routing-check-domain" required maxlength="254" autocapitalize="off" spellcheck="false" aria-describedby="routing-check-help">
+      <small id="routing-check-help">Each upstream checks this site using the profile DNS. HTTPS requires a valid certificate and a 2xx or 3xx response. Redirects are not followed.</small>
       <fieldset>
         <legend>Upstreams by priority</legend>
         <small id="routing-membership"></small>
         <div id="routing-assignments"></div>
       </fieldset>
       <fieldset id="profile-dns" hidden disabled>
-        <legend>VPN DNS</legend>
+        <legend>Profile DNS</legend>
         <small>All upstreams in this profile use this policy. If any profile blocks TCP 853, the block also covers hidden names.</small>
         <label for="dns-mode">Resolver policy</label>
         <select id="dns-mode">
           <option value="default">Default · Cloudflare DoH</option>
           <option value="custom">Custom · All domains</option>
-          <option value="smart">Smart DNS · All domains</option>
           <option value="split">Split · Listed domains</option>
         </select>
         <div id="dns-provider" hidden>
+          <small>Smart DNS uses the same fields. Your provider may require the exit IP of each upstream.</small>
           <label for="dns-protocol">Encrypted transport</label>
           <select id="dns-protocol">
             <option value="doh">HTTPS · 443 · /dns-query</option>
@@ -243,7 +248,7 @@
           <label for="dns-ips">Public IPv4 addresses · 1 to 3</label>
           <input id="dns-ips" placeholder="Comma-separated addresses" spellcheck="false" maxlength="64">
           <div id="dns-split" hidden>
-            <label for="dns-domains">Smart domains · Include subdomains</label>
+            <label for="dns-domains">Provider domains · Include subdomains</label>
             <textarea id="dns-domains" rows="4" placeholder="One domain per line, up to 128" autocapitalize="off" spellcheck="false"></textarea>
             <small>Other names use Cloudflare. A failed group never falls back to the other group.</small>
           </div>

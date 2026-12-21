@@ -1,4 +1,4 @@
-//! Manual DNS group and HTTPS checks through a single committed VPN route.
+//! Manual DNS group and HTTPS checks through a single committed route.
 use crate::{
     doh::{uses_provider, Resolver},
     forward, transport,
@@ -12,7 +12,16 @@ use hyper::{
     Request, StatusCode,
 };
 use hyper_util::rt::TokioIo;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use serde_json::{json, Value};
+use std::{
+    future::Future,
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Duration,
+};
+use tokio::{
+    sync::Semaphore,
+    time::{timeout_at, Instant},
+};
 
 const QUERY: &[u8] = b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x03one\x03one\x03one\x03one\0\0\x01\0\x01";
 const TARGET: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443);
@@ -64,6 +73,102 @@ async fn lookup(route: &CheckRoute, question: &[u8]) -> bool {
     }
     // A matched, complete reply with an answer. This is not a DNS leak test.
     reply[2] & 2 == 0 && reply[3] & 15 == 0 && reply[6..8] != [0, 0]
+}
+
+pub(crate) async fn bounded_check(
+    slot: &Semaphore,
+    expiry: Instant,
+    work: impl Future<Output = (u16, Value)>,
+) -> (u16, Value) {
+    let start = Instant::now();
+    if expiry <= start {
+        return (403, json!({"error":"Request rejected."}));
+    }
+    let Ok(_permit) = slot.try_acquire() else {
+        return (429, json!({"error":"Internet check already running."}));
+    };
+    let deadline = expiry.min(start + Duration::from_secs(15));
+    // Tokio polls the work first, including when the timer is already ready.
+    match timeout_at(deadline, work).await {
+        Ok(reply) if Instant::now() < deadline => reply,
+        _ if deadline == expiry => (403, json!({"error":"Request rejected."})),
+        _ => (504, json!({"error":"Internet check timed out."})),
+    }
+}
+
+pub(crate) fn check_result(
+    mut body: Value,
+    upstream: String,
+    start: Instant,
+    split: bool,
+    outcome: Result<Ipv4Addr, Failure>,
+) -> (u16, Value) {
+    body["upstream"] = json!(upstream);
+    body["elapsed_ms"] = json!(start.elapsed().as_millis());
+    if split {
+        let (ordinary, smart) = match &outcome {
+            Err(Failure::Groups { ordinary, smart }) => (*ordinary, *smart),
+            Err(Failure::Dns) => (false, false),
+            _ => (true, true),
+        };
+        body["groups"] = json!({"ordinary":ordinary, "smart":smart});
+    }
+    body["result"] = match outcome {
+        Ok(ip) => {
+            body["exit_ip"] = json!(ip);
+            json!("passed")
+        }
+        Err(Failure::Dns | Failure::Groups { .. }) => json!("dns"),
+        Err(Failure::Https) => json!("https"),
+        Err(Failure::ExitIp) => json!("exit_ip"),
+    };
+    (200, body)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProfileCheck {
+    pub generation: String,
+    pub profile: String,
+}
+
+pub(crate) async fn check_profile(
+    owner: &crate::operations::Owner,
+    command: ProfileCheck,
+    expiry: Instant,
+) -> (u16, Value) {
+    let start = Instant::now();
+    let changed = || (409, json!({"error":"Route changed."}));
+    let current = || owner.profile_check(command.generation.clone(), command.profile.clone());
+    let route = match current().await {
+        Ok(route) => route,
+        Err(crate::Error::InvalidGeneration) => return changed(),
+        Err(_) => return (503, json!({"error":"Profile unavailable."})),
+    };
+    let mut retired = route.paused.clone();
+    let outcome = tokio::select! {
+        biased;
+        _ = retired.changed() => return changed(),
+        outcome = probe(&route) => outcome,
+    };
+    // A health update may have changed the first choice without a catalog write.
+    let Ok(latest) = current().await else {
+        return changed();
+    };
+    if latest.entry != route.entry || !matches!(retired.has_changed(), Ok(false)) {
+        return changed();
+    }
+    check_result(
+        json!({
+            "generation": route.id,
+            "profile": command.profile,
+            "session_remaining_secs": expiry.saturating_duration_since(start).as_secs()
+        }),
+        route.entry.name.clone(),
+        start,
+        route.entry.dns.mode == DnsMode::Split,
+        outcome,
+    )
 }
 
 pub(crate) async fn probe(route: &CheckRoute) -> Result<Ipv4Addr, Failure> {

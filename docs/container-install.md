@@ -113,6 +113,8 @@ A verified automatic failover can change the selection.
 
 ## Recover or roll back offline
 
+Before returning to v0.8.0, [reset custom profile test domains](operations.md#check-profile-upstream-availability) with the newer version. Verify both catalog readers on a copy.
+
 Keep the same operator, Docker endpoint and private state directory for every action.
 
 **Before returning to an HTTPS-only build**, make a private catalog backup. Use the current version to select a working HTTPS route and remove all VLESS entries with the operator's approval. An older reader rejects a catalog containing even an inactive VLESS entry. If you cannot verify compatibility, keep the current version.

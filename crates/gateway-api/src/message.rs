@@ -171,10 +171,43 @@ fn word(wire: &[u8], at: usize) -> Option<usize> {
 /// Require a successful, complete IN A answer for the reply's own question.
 /// The caller matches that question against its original request.
 pub fn has_ipv4_answer(reply: &[u8], ip: Ipv4Addr) -> bool {
-    question(reply, true, Some(ip)).is_some()
+    question(reply, true, Some(Ipv4Check::Exact(ip))).is_some()
 }
 
-fn question(wire: &[u8], reply: bool, expected_ip: Option<Ipv4Addr>) -> Option<&[u8]> {
+#[derive(Default)]
+struct Addresses {
+    alias: Option<Vec<u8>>,
+    ips: Vec<Ipv4Addr>,
+}
+
+enum Ipv4Check<'a> {
+    Exact(Ipv4Addr),
+    Collect(&'a mut std::collections::HashMap<Vec<u8>, Addresses>),
+}
+
+/// Extract IN A answers for a matched question, following up to 16 CNAMEs
+/// within this response. The caller must authorize each address before use.
+pub fn ipv4_answers(reply: &[u8]) -> Vec<Ipv4Addr> {
+    let mut records = std::collections::HashMap::new();
+    let Some(query) = question(reply, true, Some(Ipv4Check::Collect(&mut records))) else {
+        return Vec::new();
+    };
+    let mut owner = query[..query.len() - 4].to_ascii_lowercase();
+    // Removing the owner also terminates cycles. Answers can arrive in any order.
+    for _ in 0..=16 {
+        let Some(record) = records.remove(&owner) else {
+            break;
+        };
+        match record.alias {
+            Some(next) if record.ips.is_empty() => owner = next,
+            Some(_) => break,
+            None => return record.ips,
+        }
+    }
+    Vec::new()
+}
+
+fn question<'a>(wire: &'a [u8], reply: bool, mut check: Option<Ipv4Check<'_>>) -> Option<&'a [u8]> {
     if !(12..=65535).contains(&wire.len()) || word(wire, 4)? != 1 {
         return None;
     }
@@ -199,10 +232,10 @@ fn question(wire: &[u8], reply: bool, expected_ip: Option<Ipv4Addr>) -> Option<&
     }
     let mut at = fields + 4;
     let question = wire.get(12..at)?;
-    if expected_ip.is_some() && (flags & 0x020f != 0 || &wire[fields..at] != b"\0\x01\0\x01") {
+    if check.is_some() && (flags & 0x020f != 0 || &wire[fields..at] != b"\0\x01\0\x01") {
         return None;
     }
-    let mut found = false;
+    let mut found = !matches!(check, Some(Ipv4Check::Exact(_)));
     let mut opt = false;
     for index in 0..answers + word(wire, 10)? {
         let header = names.end(at)?;
@@ -211,16 +244,6 @@ fn question(wire: &[u8], reply: bool, expected_ip: Option<Ipv4Addr>) -> Option<&
         let start = header + 10;
         let end = start + size;
         let data = wire.get(start..end)?;
-        if let Some(ip) = expected_ip {
-            if index < answer_count
-                && kind == 1
-                && word(wire, header + 2)? == 1
-                && data == ip.octets()
-                && names.matches(at, &wire[12..fields])
-            {
-                found = true;
-            }
-        }
         // Validate common address and name-bearing records. Unknown RDATA is opaque.
         let expected = match kind {
             0 => return None,
@@ -238,7 +261,7 @@ fn question(wire: &[u8], reply: bool, expected_ip: Option<Ipv4Addr>) -> Option<&
                     return None;
                 }
                 // The high byte of an OPT TTL extends the response code.
-                if expected_ip.is_some() && wire[header + 4] != 0 {
+                if check.is_some() && wire[header + 4] != 0 {
                     return None;
                 }
                 opt = true;
@@ -253,9 +276,33 @@ fn question(wire: &[u8], reply: bool, expected_ip: Option<Ipv4Addr>) -> Option<&
         if expected != end {
             return None;
         }
+        if let Some(check) = check.as_mut().filter(|_| {
+            index < answer_count && matches!(kind, 1 | 5) && word(wire, header + 2) == Some(1)
+        }) {
+            match check {
+                Ipv4Check::Exact(ip) => {
+                    found |=
+                        kind == 1 && data == ip.octets() && names.matches(at, &wire[12..fields]);
+                }
+                Ipv4Check::Collect(records) => {
+                    let record = records.entry(names.expanded(at)?).or_default();
+                    if kind == 1 {
+                        record
+                            .ips
+                            .push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+                    } else {
+                        let target = names.expanded(start)?;
+                        if record.alias.as_ref().is_some_and(|old| old != &target) {
+                            return None;
+                        }
+                        record.alias = Some(target);
+                    }
+                }
+            }
+        }
         at = end;
     }
-    (at == wire.len() && (expected_ip.is_none() || found)).then_some(question)
+    (at == wire.len() && found).then_some(question)
 }
 
 struct Names<'a> {
@@ -264,6 +311,28 @@ struct Names<'a> {
 }
 
 impl Names<'_> {
+    // After end() validates the name, retain label lengths in the comparison
+    // key. Bound pointer hops too, since pointers consume no expanded bytes.
+    fn expanded(&self, mut at: usize) -> Option<Vec<u8>> {
+        let mut name = Vec::new();
+        for _ in 0..255 {
+            match self.wire[at] {
+                0 => {
+                    name.push(0);
+                    name.make_ascii_lowercase();
+                    return Some(name);
+                }
+                n @ 1..=63 => {
+                    let end = at + 1 + usize::from(n);
+                    name.extend_from_slice(&self.wire[at..end]);
+                    at = end;
+                }
+                _ => at = word(self.wire, at)? & 0x3fff,
+            }
+        }
+        None
+    }
+
     // Call after end() validates the owner. Every pointer leads to an earlier
     // complete name. The first question has no compression references.
     fn matches(&self, mut at: usize, mut name: &[u8]) -> bool {
@@ -314,5 +383,82 @@ impl Names<'_> {
             label += 1 + usize::from(self.wire[label]);
         }
         Some(end)
+    }
+}
+
+#[cfg(test)]
+mod ipv4_answers_tests {
+    use super::*;
+
+    const QUERY: &[u8] = b"\0\0\x81\x80\0\x01\0\0\0\0\0\0\x01A\x04test\0\0\x01\0\x01";
+    const A: &[u8] = b"\xc0\x0c";
+    const B: &[u8] = b"\x01b\xc0\x0e";
+    const C: &[u8] = b"\x01c\xc0\x0e";
+
+    fn response(records: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+        let mut reply = QUERY.to_vec();
+        reply[7] = records.len() as u8;
+        for &(owner, kind, data) in records {
+            reply.extend_from_slice(owner);
+            reply.extend_from_slice(&[0, kind, 0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
+            reply.extend_from_slice(data);
+        }
+        reply
+    }
+
+    #[test]
+    fn only_the_answer_section_and_matching_owner_supply_addresses() {
+        let mut reply = response(&[
+            (B, 1, &[2; 4]),
+            (A, 1, &[1; 4]),
+            (A, 1, &[3; 4]),
+            (A, 1, &[4; 4]),
+        ]);
+        reply[7] = 2;
+        reply[9] = 1;
+        reply[11] = 1;
+        assert_eq!(ipv4_answers(&reply), [Ipv4Addr::from([1; 4])]);
+    }
+
+    #[test]
+    fn follow_case_insensitive_compressed_aliases_in_any_order() {
+        let reply = response(&[
+            (C, 1, &[1; 4]),
+            (B, 5, C),
+            (b"\x01a\xc0\x0e", 5, B),
+            (C, 1, &[2; 4]),
+        ]);
+        let first = Ipv4Addr::from([1; 4]);
+        assert_eq!(ipv4_answers(&reply), [first, Ipv4Addr::from([2; 4])]);
+        assert!(!has_ipv4_answer(&reply, first));
+    }
+
+    #[test]
+    fn reject_loops_conflicting_owners_and_invalid_pointers() {
+        for reply in [
+            response(&[(A, 5, B), (B, 5, A), (C, 1, &[1; 4])]),
+            response(&[(A, 5, B), (A, 5, C), (B, 1, &[1; 4])]),
+            response(&[(A, 5, B), (A, 1, &[1; 4])]),
+            response(&[(A, 1, &[1; 4]), (B, 5, b"\xc0\x01")]),
+        ] {
+            assert!(ipv4_answers(&reply).is_empty());
+        }
+    }
+
+    #[test]
+    fn require_complete_successful_in_a_response() {
+        let good = response(&[(A, 1, &[1; 4])]);
+        for end in 0..good.len() {
+            assert!(ipv4_answers(&good[..end]).is_empty());
+        }
+        for (offset, value) in [(2, 0x83), (3, 3), (21, 28), (23, 3)] {
+            let mut bad = good.clone();
+            bad[offset] = value;
+            assert!(ipv4_answers(&bad).is_empty());
+        }
+        let mut extended = good;
+        extended[11] = 1;
+        extended.extend_from_slice(b"\0\0\x29\x04\xd0\x01\0\0\0\0\0");
+        assert!(ipv4_answers(&extended).is_empty());
     }
 }

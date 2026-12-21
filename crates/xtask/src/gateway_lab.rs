@@ -1,6 +1,6 @@
 //! Synthetic destinations. Never dial an address supplied by a client.
 use crate::{
-    gateway::{dns_reply, secret_free, DIAGNOSTIC_QUERY},
+    gateway::{dns_reply, secret_free, AVAILABILITY_QUERY, DIAGNOSTIC_QUERY},
     load::{self, head, Fixture},
     smoke::*,
 };
@@ -89,12 +89,23 @@ impl Origins {
                 outer.flush()?;
                 Ok(())
             }
+            "11.22.33.45:443" => {
+                established(&mut outer)?;
+                let mut stream = StreamOwned::new(ServerConnection::new(config)?, outer);
+                let request = head(&mut stream)?.to_ascii_lowercase();
+                require(
+                    stream.conn.server_name() == Some("example.com")
+                        && request.starts_with("get / http/1.1\r\n")
+                        && request.contains("\r\nhost: example.com\r\n")
+                        && !request.contains("authorization:"),
+                    "Unexpected availability request",
+                )?;
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+                stream.flush()?;
+                Ok(())
+            }
             "1.1.1.1:443" => {
                 established(&mut outer)?;
-                self.cloudflare
-                    .lock()
-                    .unwrap()
-                    .push(Cloudflare::Connect(port));
                 let invalid = self.invalid_resolver.load(SeqCst);
                 let config = if invalid {
                     self.bad_tls.fetch_add(1, SeqCst);
@@ -106,10 +117,10 @@ impl Origins {
                 let request = head(&mut stream);
                 let resolver = stream.conn.server_name() == Some("cloudflare-dns.com");
                 if invalid && resolver && request.is_err() && stream.conn.is_handshaking() {
-                    self.cloudflare
-                        .lock()
-                        .unwrap()
-                        .push(Cloudflare::RejectedResolver(port));
+                    self.cloudflare.lock().unwrap().extend([
+                        Cloudflare::Connect(port),
+                        Cloudflare::RejectedResolver(port),
+                    ]);
                 }
                 let request = request?;
                 let req = request.to_ascii_lowercase();
@@ -130,6 +141,7 @@ impl Origins {
                     )?;
                     {
                         let mut events = self.cloudflare.lock().unwrap();
+                        events.push(Cloudflare::Connect(port));
                         require(
                             events.as_slice()
                                 == [
@@ -163,8 +175,11 @@ impl Origins {
                 stream.read_exact(&mut wire)?;
                 let answer = dns_reply(&wire).ok_or("Unexpected DNS name")?;
                 if wire == DIAGNOSTIC_QUERY {
-                    self.cloudflare.lock().unwrap().push(Cloudflare::Dns(port));
-                } else {
+                    self.cloudflare
+                        .lock()
+                        .unwrap()
+                        .extend([Cloudflare::Connect(port), Cloudflare::Dns(port)]);
+                } else if wire != AVAILABILITY_QUERY {
                     self.questions.lock().unwrap().push(port);
                 }
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",answer.len())?;
@@ -511,6 +526,10 @@ fn blocked_dns(peer: &Peer, fixture: &Fixture, p: &mut Value, label: &str) -> Re
 fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
     use Cloudflare::*;
     let view = || browser.execute("return request('/api/wireguard')", json!([]));
+    browser.until(
+        "initial profile checks",
+        "request('/api/health').then(({rows}) => rows.some(r => r.profile === 'VPN' && typeof r.health?.connect === 'number') && rows.every(r => r.health && !r.checking))",
+    )?;
     let before = view()?;
     require(
         before["selected"] == "first"
@@ -519,14 +538,23 @@ fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
             && lab.cloudflare.lock().unwrap().is_empty(),
         "Missing initial route or unsolicited check",
     )?;
-    browser.until("manual check ready", "!el('wg-check').disabled")?;
-    let click = || browser.execute("el('wg-check').click()", json!([]));
+    browser.execute("return routingPanel.refresh()", json!([]))?;
+    browser.until(
+        "manual check ready",
+        "!document.querySelector('.profile-check').disabled",
+    )?;
+    let click = || {
+        browser.execute(
+            "document.querySelector('.profile-check').click()",
+            json!([]),
+        )
+    };
     click()?;
     browser.until(
         "verified exit",
-        r#"!el('wg-check').disabled
-            && el('wg-result').classList.contains('passed')
-            && el('wg-result').textContent.endsWith('first · Exit IP 11.22.33.44')"#,
+        r#"!document.querySelector('.profile-check').disabled
+            && document.querySelector('.profile-result').classList.contains('passed')
+            && document.querySelector('.profile-result').textContent.endsWith('first · Exit IP 11.22.33.44')"#,
     )?;
     let success = [Connect(26443), Dns(26443), Connect(26443), Trace(26443)];
     require(
@@ -539,9 +567,9 @@ fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
     let failed = click().and_then(|_| {
         browser.until(
             "rejected resolver",
-            r#"!el('wg-check').disabled && !el('wg-result').classList.contains('passed')
-                && el('wg-result').textContent.endsWith('first · DNS lookup failed')
-                && !/\d+\.\d+\.\d+\.\d+/.test(el('wg-result').textContent)"#,
+            r#"!document.querySelector('.profile-check').disabled && !document.querySelector('.profile-result').classList.contains('passed')
+                && document.querySelector('.profile-result').textContent.endsWith('first · DNS lookup failed')
+                && !/\d+\.\d+\.\d+\.\d+/.test(document.querySelector('.profile-result').textContent)"#,
         )
     });
     lab.invalid_resolver.store(false, SeqCst);
@@ -551,16 +579,18 @@ fn internet_check(browser: &crate::browser::Browser, lab: &Origins) -> Result {
     })?;
     let after = view()?;
     let checks = browser.execute(
-        r#"const checks = qaApi.filter(([path]) => path === '/api/wireguard/check');
+        r#"const checks = qaApi.filter(([path]) => path === '/api/routing/check');
         return checks.length === 2 && checks.every(([, options, status, , body], i) => {
             if (options.method !== 'POST' || status !== 200) return false;
             const reply = JSON.parse(body);
-            return reply.route_id === arguments[0] && reply.revision === arguments[1]
+            const sent = JSON.parse(options.body);
+            return sent.profile === 'VPN' && reply.profile === sent.profile
+                && !!sent.generation && reply.generation === sent.generation
                 && reply.upstream === 'first' && (i === 0
                     ? reply.result === 'passed' && reply.exit_ip === '11.22.33.44'
                     : reply.result === 'dns' && !('exit_ip' in reply));
         });"#,
-        json!([before["route_id"], before["status"]["revision"]]),
+        json!([]),
     )?;
     require(
         checks == true,
@@ -1106,7 +1136,7 @@ pub(crate) fn connect(image: &str, report: &mut Value) -> Result {
         one.observed(&browser, &first)?,
         two.observed(&browser, &second)?
     ]);
-    eprintln!("Checking the manual WireGuard internet check and resolver rejection");
+    eprintln!("Checking the manual profile internet check and resolver rejection");
     internet_check(&browser, &fixture.1)?;
     transfer(Some(&one), "https", "one-after-check", 26443)?;
     transfer(Some(&two), "https", "two-after-check", 26443)?;
