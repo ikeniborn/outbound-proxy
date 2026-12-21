@@ -2,7 +2,7 @@
 
 use crate::{
     catalog::{parse_uri, Entry, State},
-    transport::{bounded, Transport},
+    transport::{Transport, SETUP},
     Error,
 };
 use serde::Serialize;
@@ -207,7 +207,7 @@ impl Target {
         match &self.profile {
             Some(p) => {
                 transport
-                    .probe_domain(&self.entry, &p.domain, &p.policy, frontend)
+                    .probe_domain(&self.entry, &p.domain, &p.policy, frontend, SETUP)
                     .await
             }
             None => match frontend {
@@ -224,13 +224,21 @@ async fn measure(transport: &Transport, target: &Target, host: &str, port: u16) 
         tcp,
         host,
         |socket| async move {
-            if target.profile.is_none() {
+            let Some(profile) = &target.profile else {
                 return transport.measure_connect(&target.entry, socket).await;
-            }
+            };
             // TCP timing is independent of the DNS and HTTPS round trip.
             drop(socket);
             let start = Instant::now();
-            bounded(PROFILE_PROBE_TIMEOUT, target.probe(transport, None)).await?;
+            transport
+                .probe_domain(
+                    &target.entry,
+                    &profile.domain,
+                    &profile.policy,
+                    None,
+                    PROFILE_PROBE_TIMEOUT,
+                )
+                .await?;
             Ok(start.elapsed())
         },
         Command::new("/bin/ping"),

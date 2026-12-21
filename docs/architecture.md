@@ -111,7 +111,7 @@ Authenticated POST `/api/routing/health` accepts the saved generation and profil
 
 The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with the profile DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
 
-For an active profile the health worker limits each DNS and HTTPS probe to five seconds. On the first failure it schedules one retry for the same target after three seconds. Other targets can run during the delay. Only the final result updates the measurement and member priority. Replacing or removing the target discards the pending retry.
+For an active profile the health worker limits each DNS and HTTPS probe to five seconds. The resolver divides this budget equally among the configured DNS addresses. The outer deadline also covers HTTPS. On the first failure the worker schedules one retry for the same target after three seconds. Other targets can run during the delay. Only the final result updates the measurement and member priority. Replacing or removing the target discards the pending retry.
 
 | Signal | Producer | Effect |
 | --- | --- | --- |

@@ -1731,6 +1731,38 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
+    async fn profile_health_reaches_the_second_resolver_before_the_probe_deadline() {
+        let f = Fixture::new().await;
+        f.profile_site().await;
+        let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+        let dns = edit.routing.profiles[0].dns.as_mut().unwrap();
+        let provider = dns.provider.as_mut().unwrap();
+        provider.addresses.insert(0, [8, 8, 4, 4].into());
+        f.owner
+            .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        let monitor = crate::health::Monitor::new(f.owner.entries(), f.owner.0.transport.clone());
+        let worker = tokio::spawn(monitor.clone().run());
+        drop(within(f.upstream.accept()).await.unwrap());
+        let _stalled = within(f.upstream_connect(&f.upstream, "8.8.4.4:853")).await;
+        // The first of two addresses may spend at most half the five-second budget.
+        advance(3).await;
+        timeout(Duration::from_secs(1), f.site_reply(&f.upstream, 302))
+            .await
+            .expect("second resolver did not receive a query within the first probe");
+        within(async {
+            while serde_json::json!(monitor.snapshot())[0]["health"].is_null() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(serde_json::json!(monitor.snapshot())[0]["health"]["connect"].is_number());
+        worker.abort();
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn profile_health_retries_a_stalled_probe_without_lowering_priority() {
         let f = Fixture::new().await;
         f.profile_site().await;
