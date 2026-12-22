@@ -1229,19 +1229,72 @@ const domainAnalytics = (() => {
   const toggle = el("analytics-toggle");
   const details = el("analytics-details");
   const filter = el("analytics-filter");
+  const view = el("analytics-view");
   const clear = el("analytics-clear");
   const refresh = el("analytics-refresh");
   const error = el("analytics-error");
   let rows = [];
   let timer, revision = 0;
 
+  const reasons = {
+    complete: "Normal end", client_io: "Client I/O", exit_io: "Exit I/O", interrupted: "Unknown side",
+    client_closed: "Client closed", idle: "Idle expiry", cancelled: "Cancelled", admission: "Admission denied",
+    invalid_request: "Invalid request", timeout: "Timeout", refused: "Refused", setup_error: "Setup error"
+  };
+  function renderQuality(body) {
+    const headers = [...el("quality-columns").cells].map(cell => cell.textContent);
+    const total = counts => Object.values(counts).reduce((sum, n) => sum + n, 0);
+    const breakdown = counts => Object.entries(counts).map(([key, n]) => t(reasons[key]) + " × " + n);
+    const percent = new Intl.NumberFormat(document.documentElement.lang, {style:"percent", maximumFractionDigits:2});
+    let failed = 0, ended = 0, errors = 0;
+    for (const row of rows) {
+      const relay = row.relay;
+      const count = total(relay);
+      const lost = (relay.client_io || 0) + (relay.exit_io || 0) + (relay.interrupted || 0);
+      failed += total(row.setup_errors);
+      ended += count;
+      errors += lost;
+      const exit = row.upstream ? t("Via {0}", row.upstream) : row.direct ? "DIRECT" : t("No upstream");
+      const results = breakdown(relay);
+      if (row.http_errors) results.push(t("Including HTTP errors") + " × " + row.http_errors);
+      const values = [t(row.source), exit, breakdown(row.setup_errors).join(" · ") || "—",
+        t("Retried elsewhere {0} · Opened on retry {1}", row.retry_failures, row.recovered),
+        results.join(" · ") || "—", count ? lost + " / " + count + " (" + percent.format(lost / count) + ")" : "—",
+        count ? t("{0} ms", Math.round(row.relay_ms / count)) : "—"];
+      const tr = body.insertRow();
+      for (const [i, value] of values.entries()) {
+        const cell = tr.insertCell();
+        cell.dataset.label = headers[i];
+        cell.textContent = value;
+      }
+      tr.cells[5].classList.toggle("failed", lost > 0);
+    }
+    el("quality-failed").textContent = failed;
+    el("quality-ended").textContent = ended;
+    el("quality-errors").textContent = errors;
+  }
+
   function render() {
     toggle.textContent = details.hidden ? t("Show") : t("Hide");
     toggle.setAttribute("aria-expanded", String(!details.hidden));
-    const query = filter.value.trim().toLowerCase();
-    const headers = [...el("analytics-table").querySelectorAll("th")].map(cell => cell.textContent);
+    const quality = view.value === "quality";
+    for (const part of ["columns", "summary", "help"]) {
+      el("quality-" + part).hidden = !quality;
+      el("attempt-" + part).hidden = quality;
+    }
+    filter.hidden = quality;
     const body = el("analytics-rows");
     body.replaceChildren();
+    if (quality) renderQuality(body);
+    else renderAttempts(body);
+    el("analytics-table").hidden = !body.rows.length;
+    el("analytics-empty").hidden = body.rows.length > 0;
+    el("analytics-empty").textContent = rows.length ? t("No matching routes.") : t("No traffic recorded yet.");
+  }
+
+  function renderAttempts(body) {
+    const query = filter.value.trim().toLowerCase();
+    const headers = [...el("attempt-columns").cells].map(cell => cell.textContent);
     const domains = new Set();
     let successes = 0, failures = 0;
     const date = new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle:"short", timeStyle:"medium"});
@@ -1269,9 +1322,6 @@ const domainAnalytics = (() => {
     el("analytics-domains").textContent = domains.size;
     el("analytics-success").textContent = successes;
     el("analytics-failed").textContent = failures;
-    el("analytics-table").hidden = !body.rows.length;
-    el("analytics-empty").hidden = body.rows.length > 0;
-    el("analytics-empty").textContent = rows.length ? t("No matching routes.") : t("No traffic recorded yet.");
   }
 
   async function load(reset = false) {
@@ -1279,9 +1329,11 @@ const domainAnalytics = (() => {
     if (!csrf || document.hidden || details.hidden) return;
     const token = ++revision;
     refresh.disabled = clear.disabled = true;
+    view.disabled = reset;
     error.hidden = true;
     try {
-      const result = await request("/api/analytics", reset ? {clear: true} : undefined);
+      const path = !reset && view.value === "quality" ? "/api/quality" : "/api/analytics";
+      const result = await request(path, reset ? {clear: true} : undefined);
       if (token !== revision) return;
       rows = reset || document.hidden ? [] : result;
       render();
@@ -1295,7 +1347,7 @@ const domainAnalytics = (() => {
       error.textContent = t(failure.message);
     } finally {
       if (token === revision) {
-        refresh.disabled = false;
+        refresh.disabled = view.disabled = false;
         clear.disabled = !rows.length;
         timer = setTimeout(() => load(), 15000);
       }
@@ -1306,6 +1358,7 @@ const domainAnalytics = (() => {
     revision++;
     clearTimeout(timer);
     filter.value = "";
+    view.value = "attempts";
     rows = [];
     details.hidden = true;
     error.hidden = true;
@@ -1318,10 +1371,15 @@ const domainAnalytics = (() => {
     render();
     load();
   };
+  view.onchange = () => {
+    rows = [];
+    render();
+    load();
+  };
   filter.oninput = render;
   refresh.onclick = () => load();
   clear.onclick = () => {
-    if (window.confirm(t("Clear all domain analytics, including routes hidden by the filter?"))) load(true);
+    if (window.confirm(t("Clear domain attempts and connection quality, including hidden rows?"))) load(true);
   };
   el("language").addEventListener("change", render);
   document.addEventListener("visibilitychange", () => {

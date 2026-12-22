@@ -118,6 +118,7 @@ impl Transport {
         &self,
         entries: &'a [Entry],
         route: &mut crate::analytics::Attempt<'a>,
+        observation: &crate::quality::Observation,
         target: Option<&str>,
         budget: Duration,
     ) -> Result<Prepared, Error> {
@@ -137,6 +138,7 @@ impl Transport {
                 self.analytics.record(route, false);
             }
             route.upstream = Some(&entry.name);
+            observation.select(route.upstream);
             let attempt = async {
                 let (stream, auth) = self.authenticated(entry).await?;
                 let Some(target) = target else {
@@ -467,7 +469,13 @@ mod tests {
                     upstream: None,
                 };
                 let result = transport
-                    .prepare_profile(&entries, &mut route, Some("example.com:443"), SETUP)
+                    .prepare_profile(
+                        &entries,
+                        &mut route,
+                        &crate::quality::Observation::new(&transport.analytics, "Docker"),
+                        Some("example.com:443"),
+                        SETUP,
+                    )
                     .await;
                 transport.analytics.record(
                     &route,

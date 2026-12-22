@@ -1157,6 +1157,12 @@ async fn analytics_requires_a_session_and_an_explicit_clear() {
     let server = Fixture::new(None).await;
     let auth = server.session().await;
     let path = "/api/analytics";
+    server.get("/api/quality", "", 403).await;
+    assert_eq!(
+        server.get("/api/quality", &auth, 200).await.json(),
+        json!([])
+    );
+    server.post("/api/quality", "{}", &auth, 404).await;
     server.get(path, "", 403).await;
     server.post(path, r#"{"clear":true}"#, "", 403).await;
     server.post(path, "{}", &auth, 400).await;
@@ -1169,6 +1175,7 @@ async fn analytics_requires_a_session_and_an_explicit_clear() {
     time::pause();
     time::advance(Duration::from_secs(1801)).await;
     server.get(path, &auth, 403).await;
+    server.get("/api/quality", &auth, 403).await;
 }
 
 #[tokio::test]
