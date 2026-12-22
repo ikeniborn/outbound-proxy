@@ -466,6 +466,7 @@ mod tests {
             };
             let open = async || {
                 let mut route = crate::analytics::Attempt {
+                    client: None,
                     source: "Docker",
                     host: "example.com",
                     profile: Some(&profile),

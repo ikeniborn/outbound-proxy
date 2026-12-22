@@ -279,7 +279,7 @@ impl Gateway {
                 event.clear_ready_matching(Ready::WRITABLE);
             }
         };
-        let dst = match request {
+        let (dst, client) = match request {
             Data::Dns { wire, .. } => {
                 let resolver = tokio::select! {
                     biased;
@@ -295,7 +295,7 @@ impl Gateway {
                 route.dns.park(resolver).await;
                 return Ok(());
             }
-            Data::Tcp { dst, .. } => dst,
+            Data::Tcp { dst, peer } => (dst, Some(crate::analytics::Client::Vpn(peer.id))),
         };
         let observation = tcp.get_or_init(|| Observation::new(&self.transport.analytics, "VPN"));
         let rules = &route.routing.rules;
@@ -336,6 +336,7 @@ impl Gateway {
             // Reserve time for inspection and error reporting within the session deadline.
             let budget = SETUP - Duration::from_secs(2);
             let mut attempt = crate::analytics::Attempt {
+                client,
                 source: "VPN",
                 host: host.as_deref().unwrap_or_default(),
                 profile,
@@ -399,6 +400,7 @@ impl Gateway {
             // Disabled rules never inspect the TCP payload for a hostname.
             self.transport.analytics.record(
                 &crate::analytics::Attempt {
+                    client,
                     source: "VPN",
                     host: "",
                     profile: None,
@@ -771,6 +773,9 @@ pub(crate) mod tests {
             assert_eq!(stats[0]["failures"], 1);
             assert!(!stats.to_string().contains("private"));
             assert!(!stats.to_string().contains("secret"));
+            let clients = serde_json::to_value(transport.analytics.clients()).unwrap();
+            assert_eq!(clients[0]["client"], serde_json::json!({"vpn": PEER.id}));
+            assert!(!clients.to_string().contains("nonce"));
             let quality = serde_json::to_value(transport.analytics.quality.rows()).unwrap();
             assert_eq!(quality[0]["setup_errors"]["setup_error"], 1);
             assert_eq!(quality[0]["upstream"], f.entry.name);
