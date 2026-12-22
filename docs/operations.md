@@ -384,6 +384,8 @@ A successful server check cannot establish which resolver a phone used. A resolv
 Apps using their own encrypted DNS can bypass the VPN resolver inside the tunnel. Blocking port 853 cannot identify DNS over HTTPS on port 443.
 For ordinary HTTP and CONNECT clients the upstream normally resolves hostnames it receives.
 Local resolution by clients and system resolution of the upstream's own hostname are separate from VPN DNS.
+On Linux with only loopback IPv6 or an empty IPv6 address list, the proxy [looks up IPv4 addresses](../crates/proxy/src/upstream_dns.rs) for HTTPS upstream connections and TCP health checks.
+The host IPv6 settings, client DNS questions and VLESS connections stay unchanged.
 
 ### Traffic through the profile
 
@@ -398,6 +400,11 @@ The built-in resolver verifies TLS for `cloudflare-dns.com` at `1.1.1.1:443`. Th
 New TCP connections follow the [shared domain rules](#configure-routing-profiles) when enabled. Route changes can close existing streams. Keep the same WireGuard configuration.
 If forwarding or its verified route is unavailable, tunneled requests fail without a direct fallback.
 The gateway cannot enforce policy on a disconnected client or traffic the client OS excludes from the tunnel.
+
+After an interrupted transfer, the client must reconnect. The proxy does not replay a request or resume a stream.
+To check video recovery, record the stall time and playback position. Check whether playback resumes without a manual retry.
+Compare **Recent routing errors** with **Domain attempts** and **Connection quality** for VPN before restarting the service.
+A successful new connection alone cannot confirm that playback resumed.
 
 ## Read upstream availability
 

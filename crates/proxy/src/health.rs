@@ -222,7 +222,11 @@ impl Target {
 }
 
 async fn measure(transport: &Transport, target: &Target, host: &str, port: u16) -> Health {
-    let tcp = dial(lookup_host((host, port)), TcpStream::connect).await;
+    let tcp = if target.entry.uri.starts_with("vless://") {
+        dial(lookup_host((host, port)), TcpStream::connect).await
+    } else {
+        dial(crate::upstream_dns::resolve(host, port), TcpStream::connect).await
+    };
     observe(
         tcp,
         host,

@@ -838,6 +838,64 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn vpn_client_can_resume_an_interrupted_tls_transfer_without_proxy_replay() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone(), profiles(&f, "example.org"));
+            let transport = f.ca.transport();
+            let mut received = Vec::new();
+            let replies = [
+                ("", "200 OK\r\nContent-Length: 6", "abc"),
+                (
+                    "Range: bytes=3-\r\n",
+                    "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3",
+                    "def",
+                ),
+            ];
+            for (range, headers, body) in replies {
+                let mut socket = authorized(&routes, transport.clone(), "93.184.216.34:443");
+                assert_eq!(read_frame::<Ack>(&mut socket).await.unwrap(), Ack::Tcp);
+                let (client, server) =
+                    tokio::join!(transport.tls("video.example.org", socket), async {
+                        let mut proxy = f.proxy().await;
+                        let headers = head(&mut proxy).await;
+                        assert!(headers.starts_with("CONNECT 93.184.216.34:443 "));
+                        assert!(authenticated(&headers));
+                        proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                        proxy.flush().await.unwrap();
+                        f.ca.server("video.example.org").accept(proxy).await
+                    });
+                let (mut client, mut server) = (client.unwrap(), server.unwrap());
+                let request =
+                    format!("GET /clip HTTP/1.1\r\nHost: video.example.org\r\n{range}\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+                client.flush().await.unwrap();
+                assert_eq!(head(&mut server).await, request);
+                let header = format!("HTTP/1.1 {headers}\r\n\r\n");
+                server
+                    .write_all(format!("{header}{body}").as_bytes())
+                    .await
+                    .unwrap();
+                server.flush().await.unwrap();
+                assert_eq!(head(&mut client).await, header);
+                let mut bytes = vec![0; body.len()];
+                client.read_exact(&mut bytes).await.unwrap();
+                received.extend_from_slice(&bytes);
+                if range.is_empty() {
+                    // Drop both TLS layers mid-body. Only the application can request the rest.
+                    drop(server);
+                    assert!(client.read_u8().await.is_err());
+                    f.no_extra_connections().await;
+                }
+            }
+            assert_eq!(received, b"abcdef");
+            f.no_extra_connections().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_vpn_proxy_exception_replays_the_request_only_through_the_upstream() {
         within(async {
             let f = Fixture::new().await;

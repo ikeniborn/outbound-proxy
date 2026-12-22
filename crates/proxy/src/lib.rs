@@ -17,6 +17,7 @@ pub mod runtime;
 pub mod store;
 pub mod transport;
 mod upstream;
+mod upstream_dns;
 pub mod vpn;
 mod wireguard;
 
