@@ -147,9 +147,9 @@ To return published endpoints and Docker clients to the selected upstream, click
 ## Read domain analytics
 
 1. Open **Domain analytics** and choose **Show**. The panel refreshes every 15 seconds while visible.
-2. Enter a domain, input, profile or upstream in the filter. The totals reflect the visible rows. Unknown names do not increase the domain count.
+2. In **Domain attempts**, enter a domain, input, profile or upstream in the filter. The totals reflect the visible rows. Unknown names do not increase the domain count.
 3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The time uses the browser's local clock settings.
-4. To discard all rows, choose **Clear analytics** and confirm. This also clears hidden rows. The separate routing error log remains available.
+4. To discard all rows, choose **Clear analytics** and confirm. This clears both views, including hidden rows. The separate routing error log remains available.
 
 Each row groups a destination name, input (VPN, Published or Docker), profile and actual exit.
 If setup fails through one upstream and succeeds through a backup, the first row records an error and the backup records a success.
@@ -164,6 +164,29 @@ DNS, health checks and internal probes are excluded. Hidden or missing VPN names
 The service collects data even when the block is closed. It keeps up to 500 recently used routes in memory for a rolling 24 hours.
 Counts expire by minute, including on active routes. New routes can evict older ones sooner. A service restart clears all rows.
 Analytics excludes request paths, query strings, credentials, headers, payloads and device identifiers.
+
+## Compare connection quality
+
+Open **Domain analytics → Show → Connection quality**. Compare exits for the same input and similar traffic volumes.
+Switch back to **Domain attempts** to inspect individual destinations. The domain filter applies only to that view.
+
+| Signal | Interpretation |
+|---|---|
+| Setup failures | The connection ended before a tunnel opened or HTTP response headers arrived. Check refusals, timeouts, admission limits and client events separately. |
+| Retry details | The previous exit counts a failed attempt when another member is tried. The final exit counts a recovered setup when that connection ends. |
+| Transfer results | Each established connection has one outcome. HTTP 403, 407 and 5xx are an overlapping subset. A complete error response can have a normal end. |
+| Transfer errors | The numerator includes client I/O errors, exit I/O errors and interrupted transfers with an unknown side. The denominator includes all ended transfers. |
+| Mean duration | The elapsed time from setup success to termination, averaged over ended transfers. It includes idle time. |
+
+A timeout on the first member followed by a working backup contributes one retry and one transfer.
+Idle expiry, observed VPN client closure and cancellation during route changes are separate from transfer errors.
+The observed side identifies where the proxy saw a failure. The network, the destination or another peer can be responsible.
+A normal stream end cannot prove that the application received the complete document.
+
+The proxy holds up to 500 recently updated input and exit pairs since restart or **Clear analytics**.
+The counters use upstream names. Renaming a link can split rows. Reusing a name can combine observations.
+**No upstream** includes connections that ended before exit selection. **DIRECT** requires an actual direct attempt.
+A connection still open at clear time contributes its result when it ends. Compare similar observation windows before changing priorities.
 
 ## Read upstream traffic
 

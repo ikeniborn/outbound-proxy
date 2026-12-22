@@ -5,6 +5,7 @@ use crate::{
     catalog::Entry,
     doh::{Pool, Resolver},
     forward,
+    quality::{End, Observation},
     transport::{self, bounded, Transport, SETUP},
     Error,
 };
@@ -18,7 +19,7 @@ use std::{
     net::SocketAddrV4,
     os::fd::AsFd,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -143,6 +144,11 @@ enum Established {
     IdleDns,
 }
 
+struct Setup {
+    ready: oneshot::Sender<Established>,
+    tcp: Arc<OnceLock<Observation>>,
+}
+
 struct Gateway {
     transport: Transport,
     policy: Policy,
@@ -255,8 +261,9 @@ impl Gateway {
         route: Arc<Route>,
         mut stream: UnixStream,
         request: Data,
-        ready: oneshot::Sender<Established>,
+        setup: Setup,
     ) -> io::Result<()> {
+        let Setup { ready, tcp } = setup;
         // Linux reports HUP on full disconnect, while SHUT_WR still allows a reply.
         // Monitor a separate registration so relay writes keep their readiness.
         let fd = stream.as_fd().try_clone_to_owned()?;
@@ -288,22 +295,31 @@ impl Gateway {
                 route.dns.park(resolver).await;
                 return Ok(());
             }
-            Data::Tcp { dst, .. }
-                if dst.port() == 853
-                    && !route.routing.rules.enabled
-                    && route.entry.dns.block_dot =>
-            {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
             Data::Tcp { dst, .. } => dst,
         };
+        let observation = tcp.get_or_init(|| Observation::new(&self.transport.analytics, "VPN"));
         let rules = &route.routing.rules;
+        if dst.port() == 853 && !rules.enabled && route.entry.dns.block_dot {
+            observation.end(End::Refused);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let setup_error = |error: &Error| {
+            observation.end(match error {
+                Error::Timeout => End::Timeout,
+                Error::Refused => End::Refused,
+                _ => End::SetupError,
+            })
+        };
         let mut prefix = Vec::new();
         tokio::pin!(disconnected);
         let tunnel = if rules.enabled {
             // The gateway waits for this grant before sending the first application bytes.
-            write_frame(&mut stream, &Ack::Tcp).await?;
-            let host = crate::hostname::read(&mut stream, &mut prefix).await?;
+            write_frame(&mut stream, &Ack::Tcp)
+                .await
+                .inspect_err(|_| observation.end(End::ClientIo))?;
+            let host = crate::hostname::read(&mut stream, &mut prefix)
+                .await
+                .inspect_err(|_| observation.end(End::ClientIo))?;
             let profile = rules.matching(host.as_deref().unwrap_or_default());
             // A hidden name must not let a client bypass an external DoT ban.
             if dst.port() == 853 {
@@ -313,6 +329,7 @@ impl Gateway {
                 if profile.is_some_and(blocks)
                     || (host.is_none() && rules.profiles.iter().any(blocks))
                 {
+                    observation.end(End::Refused);
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
             }
@@ -331,29 +348,37 @@ impl Gateway {
                         .prepare_profile(
                             &route.routing.entries,
                             &mut attempt,
+                            observation,
                             Some(&dst.to_string()),
                             budget,
                         )
                         .await
+                        .inspect_err(setup_error)
                         .map_err(io::Error::other)?;
                     return match result {
                         transport::Prepared::Tunnel(status, io, prefix) if status.is_success() => {
                             Ok(TunnelIo { io, prefix })
                         }
                         transport::Prepared::Tunnel(status, ..) => {
+                            observation.end(End::Refused);
                             Err(io::Error::other(status.to_string()))
                         }
                         transport::Prepared::Http(..) => unreachable!("CONNECT requested"),
                     };
                 }
                 // The gateway and admit() already authorized this exact numeric destination.
+                observation.select(None);
                 bounded(budget, TunnelIo::direct(dst))
                     .await
+                    .inspect_err(setup_error)
                     .map_err(io::Error::other)
             };
             let result = tokio::select! {
                 biased;
-                _ = &mut disconnected => return Err(io::ErrorKind::ConnectionAborted.into()),
+                result = &mut disconnected => {
+                    observation.end(if result.is_ok() { End::ClientClosed } else { End::Interrupted });
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                },
                 result = connect => result,
             };
             self.transport.analytics.record(&attempt, result.is_ok());
@@ -362,10 +387,14 @@ impl Gateway {
                     .record_failure("VPN", attempt.host, profile, &error.to_string());
             })?
         } else {
+            observation.select(Some(&route.entry.name));
             let tunnel = tokio::select! {
                 biased;
-                _ = stream.read_u8() => return Err(io::ErrorKind::InvalidData.into()),
-                result = open(&self.transport, &route.entry, dst) => result,
+                result = stream.read_u8() => {
+                    observation.end(if result.is_ok() { End::InvalidRequest } else { End::ClientIo });
+                    return Err(io::ErrorKind::InvalidData.into());
+                },
+                result = open_checked(&self.transport, &route.entry, dst) => result,
             };
             // Disabled rules never inspect the TCP payload for a hostname.
             self.transport.analytics.record(
@@ -377,12 +406,16 @@ impl Gateway {
                 },
                 tunnel.is_ok(),
             );
-            let tunnel = tunnel.map_err(io::Error::other)?;
-            write_frame(&mut stream, &Ack::Tcp).await?;
+            let tunnel = tunnel.inspect_err(setup_error).map_err(io::Error::other)?;
+            write_frame(&mut stream, &Ack::Tcp)
+                .await
+                .inspect_err(|_| observation.end(End::ClientIo))?;
             tunnel
         };
+        observation.established(false);
         let _ = ready.send(Established::Tcp);
-        forward::bridge(stream, tunnel, prefix.into(), disconnected).await;
+        observation
+            .end(forward::bridge(stream, tunnel, prefix.into(), disconnected, observation).await);
         Ok(())
     }
 }
@@ -391,10 +424,14 @@ impl Gateway {
 // Keep the same guarded future alive through relay. Do not detach its upstream.
 async fn session<F: Future<Output = io::Result<()>>>(
     mut paused: watch::Receiver<()>,
-    start: impl FnOnce(oneshot::Sender<Established>) -> F,
+    start: impl FnOnce(Setup) -> F,
 ) {
     let (ready, established) = oneshot::channel();
-    let mut work = std::pin::pin!(start(ready));
+    let tcp = Arc::new(OnceLock::new());
+    let mut work = std::pin::pin!(start(Setup {
+        ready,
+        tcp: tcp.clone()
+    }));
     let setup = bounded(SETUP, async {
         tokio::select! {
             biased;
@@ -404,6 +441,11 @@ async fn session<F: Future<Output = io::Result<()>>>(
         }
     });
     match setup.await {
+        Err(Error::Timeout) => {
+            if let Some(observation) = tcp.get() {
+                observation.end(End::Timeout);
+            }
+        }
         Ok(Some(Established::Tcp)) => {
             let _ = work.await;
         }
@@ -471,7 +513,16 @@ async fn listen(admission: Arc<Mutex<Admission>>, gateway: Arc<Gateway>) {
             .tasks
             .spawn(session(paused, move |ready| async move {
                 let request = read_request::<Data>(&mut stream).await?;
-                let (peer, _permit) = gateway.admit(&request)?;
+                if matches!(request, Data::Tcp { .. }) {
+                    ready
+                        .tcp
+                        .get_or_init(|| Observation::new(&gateway.transport.analytics, "VPN"));
+                }
+                let (peer, _permit) = gateway.admit(&request).inspect_err(|_| {
+                    if let Some(observation) = ready.tcp.get() {
+                        observation.end(End::Admission);
+                    }
+                })?;
                 guarded(peer, gateway.forward(entry, stream, request, ready)).await
             }));
     }
@@ -720,6 +771,9 @@ pub(crate) mod tests {
             assert_eq!(stats[0]["failures"], 1);
             assert!(!stats.to_string().contains("private"));
             assert!(!stats.to_string().contains("secret"));
+            let quality = serde_json::to_value(transport.analytics.quality.rows()).unwrap();
+            assert_eq!(quality[0]["setup_errors"]["setup_error"], 1);
+            assert_eq!(quality[0]["upstream"], f.entry.name);
             f.no_extra_connections().await;
         })
         .await;
@@ -908,6 +962,9 @@ pub(crate) mod tests {
             routes.drain().await;
             assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
             assert!(upstream.read_u8().await.is_err());
+            let rows = serde_json::to_value(transport.analytics.quality.rows()).unwrap();
+            assert_eq!(rows[0]["setup_errors"]["cancelled"], 1);
+            assert_eq!(rows[0]["relay"]["cancelled"], 1);
             routes.resume(next.entry.clone(), Default::default());
             let mut second = authorized(&routes, next.ca.transport(), "8.8.8.8:443");
             let mut new = connect(&next, &mut second, "8.8.8.8:443").await;
@@ -983,6 +1040,8 @@ pub(crate) mod tests {
                 .expect("full disconnect left the upstream and grant active")
                 .unwrap();
             assert_eq!(gate.tcp.available_permits(), 256);
+            let rows = serde_json::to_value(gate.transport.analytics.quality.rows()).unwrap();
+            assert_eq!(rows[0]["relay"]["client_closed"], 1);
             let mut raw = upstream.into_inner().0;
             let _ = within(raw.read_to_end(&mut vec![])).await;
         }
@@ -996,7 +1055,7 @@ pub(crate) mod tests {
         routes.resume(f.entry.clone(), Default::default());
         let mut first = authorized(&routes, transport.clone(), "1.1.1.1:443");
         let mut upstream = within(connect(&f, &mut first, "1.1.1.1:443")).await;
-        let mut pending = authorized(&routes, transport, "8.8.8.8:443");
+        let mut pending = authorized(&routes, transport.clone(), "8.8.8.8:443");
         let mut stalled = within(f.proxy()).await;
         within(head(&mut stalled)).await;
         async fn elapse(seconds: u64) {
@@ -1021,6 +1080,9 @@ pub(crate) mod tests {
         assert_eq!(within(first.read(&mut [0])).await.unwrap(), 0);
         routes.pause();
         routes.drain().await;
+        let rows = serde_json::to_value(transport.analytics.quality.rows()).unwrap();
+        assert_eq!(rows[0]["setup_errors"]["timeout"], 1);
+        assert_eq!(rows[0]["relay"]["idle"], 1);
     }
 
     const QUERY: &[u8] =
@@ -1490,9 +1552,17 @@ pub(crate) mod tests {
             dns: Pool::default(),
         });
         let (ready, _rx) = oneshot::channel();
-        let error = within(gate.forward(route, stream, tcp("8.8.8.8:853"), ready))
-            .await
-            .unwrap_err();
+        let error = within(gate.forward(
+            route,
+            stream,
+            tcp("8.8.8.8:853"),
+            Setup {
+                ready,
+                tcp: Default::default(),
+            },
+        ))
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         f.no_extra_connections().await;
     }

@@ -90,6 +90,7 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Save one routing profile | Use **Routing profiles → Add profile** or **Edit**. Enter domains separated by commas or new lines, select upstreams and choose **Save profile**. |
 | Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. VPN DNS follows the same profile order. Compare DNS or enter a provider for each upstream in **Routing profiles → Edit → Profile DNS**. |
 | Trace a domain | Open [**Domain analytics**](docs/operations.md#read-domain-analytics). Filter by domain to see attempts through each upstream or DIRECT in the last 24 hours. |
+| Investigate interruptions | Open [**Connection quality**](docs/operations.md#compare-connection-quality) in **Domain analytics**. Compare setup failures, retries and transfer outcomes by input and exit. |
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
 | Change the global selection | Choose **Select**. A route change can close existing connections. |
 | Switch the global selection after an outage | Enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
