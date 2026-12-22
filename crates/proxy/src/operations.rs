@@ -162,6 +162,7 @@ impl View {
                         .routing
                         .profiles
                         .iter()
+                        .filter(|p| !p.disabled)
                         .map(|p| DnsEdit {
                             generation: generation.clone(),
                             upstream: None,
@@ -277,6 +278,7 @@ impl Owner {
                 .rules
                 .profiles
                 .iter()
+                .filter(|profile| !profile.disabled)
                 .map(|profile| {
                     let candidates = self
                         .0
@@ -358,7 +360,10 @@ impl Owner {
             let id = store.current()?;
             current(store, &id)?;
             let mut state = store.read(&id)?;
-            if state.routing.vpn_ready() || state.upstreams.is_empty() {
+            if state.routing.vpn_ready()
+                || state.upstreams.is_empty()
+                || state.routing.profiles.iter().any(|p| p.disabled)
+            {
                 return Ok(None);
             }
             if !state.routing.profiles.is_empty() {
@@ -521,21 +526,36 @@ impl Owner {
         .map(|_| ())
     }
 
-    // Read one committed URI under the catalog lock. Never attach credentials to View.
+    pub(crate) async fn compare_dns(
+        &self,
+        generation: String,
+        name: String,
+    ) -> Result<Vec<crate::internet::Timing>, Error> {
+        let entry = self.saved_member(generation.clone(), name).await?;
+        crate::internet::compare_dns(&self.0.transport, &entry, &self.0.policy, || {
+            self.ensure_current(&generation)
+        })
+        .await
+    }
+
     pub(crate) async fn saved_uri(
         &self,
         generation: String,
         name: String,
     ) -> Result<zeroize::Zeroizing<String>, Error> {
+        let mut entry = self.saved_member(generation, name).await?;
+        Ok(zeroize::Zeroizing::new(std::mem::take(&mut entry.uri)))
+    }
+
+    // Read one committed member under the catalog lock. Never attach credentials to View.
+    async fn saved_member(&self, generation: String, name: String) -> Result<Entry, Error> {
         let inner = self.0.clone();
         spawn_blocking(move || {
             let store = Store::open(&inner.root)?;
             current(&store, &generation)?;
             let mut state = store.read(&generation)?;
             let i = index(&state, &name)?;
-            Ok(zeroize::Zeroizing::new(std::mem::take(
-                &mut state.upstreams[i].uri,
-            )))
+            Ok(state.upstreams.swap_remove(i))
         })
         .await
         .map_err(|_| Error::RecoveryFailed)?
@@ -585,10 +605,16 @@ impl Owner {
                             }
                         });
                 }
+                let policy = routes.network.destination_policy();
+                if profile
+                    .member_dns
+                    .keys()
+                    .any(|member| !crate::doh::allowed(&profile.dns_for(member), &policy))
+                {
+                    return Err(Error::InvalidDns);
+                }
                 if let Some(dns) = &profile.dns {
-                    if !dns.is_default()
-                        && !crate::doh::allowed(dns, &routes.network.destination_policy())
-                    {
+                    if !dns.is_default() && !crate::doh::allowed(dns, &policy) {
                         return Err(Error::InvalidDns);
                     }
                 }
@@ -644,7 +670,7 @@ impl Owner {
                         .iter_mut()
                         .find(|p| p.name == name)
                         .ok_or(Error::InvalidGeneration)?;
-                    (profile.dns.get_or_insert_default(), true)
+                    (profile.dns.get_or_insert_default(), !profile.disabled)
                 }
                 (false, None, Some(name)) => {
                     let item = index(&state, &name).map_err(|_| Error::InvalidGeneration)?;
@@ -859,6 +885,9 @@ fn begin(
                 for profile in &mut state.routing.profiles {
                     if let Some(member) = profile.upstreams.iter_mut().find(|n| **n == entry.name) {
                         *member = next.clone();
+                        if let Some(provider) = profile.member_dns.remove(&entry.name) {
+                            profile.member_dns.insert(next.clone(), provider);
+                        }
                     }
                 }
                 entry.name = next;
@@ -873,6 +902,7 @@ fn begin(
             let before = state.routing.clone();
             for profile in &mut state.routing.profiles {
                 profile.upstreams.retain(|n| n != &name);
+                profile.member_dns.remove(&name);
             }
             check_profile_loss(&before, &state.routing, gateway_enabled)?;
         }
@@ -1135,6 +1165,8 @@ mod tests {
             let f = Fixture::with_vpn().await;
             let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
             edit.routing.profiles.push(gateway_api::Profile {
+                disabled: false,
+                member_dns: Default::default(),
                 check_domain: "example.com".into(),
                 dns: None,
                 name: "draft".into(),
@@ -1240,6 +1272,8 @@ mod tests {
                 enabled: true,
                 profiles: vec![
                     gateway_api::Profile {
+                disabled: false,
+                member_dns: Default::default(),
 check_domain: "example.com".into(),
                         dns: None,
                         name: "office".into(),
@@ -1247,6 +1281,8 @@ check_domain: "example.com".into(),
                         domains: vec!["example.org".into()],
                     },
                     gateway_api::Profile {
+                disabled: false,
+                member_dns: Default::default(),
 check_domain: "example.com".into(),
                         dns: None,
                         name: "empty".into(),
@@ -1461,6 +1497,88 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
+    async fn profile_switch_protects_vpn_and_never_reactivates_disabled_rules_on_restart() {
+        let f = Fixture::with_vpn().await;
+        let mut edit = *f.owner.run(Action::Boot).await.unwrap().routing.unwrap();
+        edit.routing = gateway_api::Routing::legacy_vpn(vec!["selected".into()]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        f.owner.configure_routing(edit, deadline).await.unwrap();
+        let read = || async { *f.owner.run(Action::Status).await.unwrap().routing.unwrap() };
+        let mut disable = read().await;
+        disable.routing.profiles[0].disabled = true;
+        assert_eq!(
+            f.owner
+                .save_profiles(disable, deadline, async { Ok(true) })
+                .await,
+            Err(Error::VpnMustStop)
+        );
+        let mut disable = read().await;
+        assert!(disable.routing.vpn_ready());
+        disable.routing.profiles[0].disabled = true;
+        f.owner
+            .save_profiles(disable, deadline, async { Ok(false) })
+            .await
+            .unwrap();
+        f.owner
+            .restore_vpn_profile(async { Ok(true) })
+            .await
+            .unwrap();
+        let mut saved = read().await;
+        assert!(saved.routing.enabled && saved.routing.profiles[0].disabled);
+        assert!(f.profile_choices().unwrap().is_empty());
+        assert!(f
+            .owner
+            .profile_check(saved.generation.clone(), "Default".into())
+            .await
+            .is_err());
+        saved.routing.profiles[0].disabled = false;
+        f.owner.configure_routing(saved, deadline).await.unwrap();
+        assert_eq!(f.profile_choices().unwrap()[0]["upstream"], "selected");
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn individual_resolver_follows_a_rename_and_is_removed_with_its_member() {
+        let f = Fixture::new().await;
+        f.owner
+            .run(Action::Add(Entry {
+                name: "spare".into(),
+                uri: "https://test:fixture@spare.example:443".into(),
+                dns: Default::default(),
+            }))
+            .await
+            .unwrap();
+        let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+        edit.routing = serde_json::from_value(serde_json::json!({
+            "enabled":true, "profiles":[
+                {"name":"devices","domains":["*"],"upstreams":["selected","spare"],
+                 "member_dns":{"spare":{"protocol":"dot","addresses":["8.8.8.8"],"tls_name":"resolver.test"}}}
+            ]
+        })).unwrap();
+        f.owner
+            .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        let view = f
+            .owner
+            .run(Action::Update {
+                name: "spare".into(),
+                new_name: Some("reserve".into()),
+                uri: None,
+            })
+            .await
+            .unwrap();
+        let profile = &view.routing.unwrap().routing.profiles[0];
+        assert_eq!(profile.member_dns["reserve"].tls_name, "resolver.test");
+        assert!(!profile.member_dns.contains_key("spare"));
+        let view = f.owner.run(Action::Remove("reserve".into())).await.unwrap();
+        assert!(view.routing.unwrap().routing.profiles[0]
+            .member_dns
+            .is_empty());
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn removing_the_only_member_with_domains_requires_a_stopped_gateway() {
         let f = Fixture::with_vpn().await;
         f.owner
@@ -1661,6 +1779,30 @@ check_domain: "example.com".into(),
             .await
             .unwrap();
         (f, standby)
+    }
+
+    #[tokio::test]
+    async fn dns_comparison_stops_before_reusing_a_removed_upstream() {
+        within(async {
+            let (f, standby) = profile_with_standby().await;
+            let edit = f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            let compare = f.owner.compare_dns(edit.generation, "standby".into());
+            let remove = async {
+                let mut first_batch = Vec::new();
+                for _ in 0..3 {
+                    first_batch.push(standby.accept().await.unwrap().0);
+                }
+                f.owner.run(Action::Remove("standby".into())).await.unwrap();
+                drop(first_batch);
+                standby.accept().await.unwrap();
+            };
+            tokio::select! {
+                result = compare => assert!(matches!(result, Err(Error::InvalidGeneration))),
+                () = remove => panic!("opened a new DNS connection after removal"),
+            }
+            f.owner.shutdown().await;
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1913,6 +2055,7 @@ check_domain: "example.com".into(),
                 "enabled":true, "profiles":[
                     {"name":"global","upstreams":["selected"],"domains":["*"]},
                     {"name":"ru","upstreams":["backup","primary"],"domains":["ru"],
+                     "member_dns":{"primary":{"protocol":"dot","tls_name":"member.test","addresses":["8.8.4.4"]}},
                      "dns":{"mode":"custom","provider":{"protocol":"doh","tls_name":"resolver.test","addresses":["8.8.8.8"]},"domains":[],"block_dot":false}}
                 ]
             })).unwrap();
@@ -1922,6 +2065,10 @@ check_domain: "example.com".into(),
             let generation = view.routing.unwrap().generation;
             let route = f.owner.profile_check(generation.clone(),"ru".into()).await.unwrap();
             assert_eq!(route.entry.name,"primary");
+            assert_eq!(route.entry.dns.provider.as_ref().unwrap().tls_name, "member.test");
+            let probes = f.owner.entries();
+            let probe = probes.borrow().iter().find(|t| t.entry.name == "primary").unwrap().clone();
+            assert!(probe.entry.dns == route.entry.dns);
             f.owner.0.transport.channels.get(&route.entry).observed(false);
             let check = || crate::internet::check_profile(&f.owner,crate::internet::ProfileCheck {
                 generation:generation.clone(),profile:"ru".into(),

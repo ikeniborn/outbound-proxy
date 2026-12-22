@@ -88,7 +88,7 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Rename a link | Choose **Edit** and change only the name. The masked URI, priority and VPN DNS policy stay in place. |
 | Inspect a saved link | Choose **Edit** and **Show**. The complete link includes credentials. **Hide** clears the preview. |
 | Save one routing profile | Use **Routing profiles → Add profile** or **Edit**. Enter domains separated by commas or new lines, select upstreams and choose **Save profile**. |
-| Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. VPN DNS follows the same profile order. Choose its provider in **Routing profiles → Edit → VPN DNS**. |
+| Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. VPN DNS follows the same profile order. Compare DNS or enter a provider for each upstream in **Routing profiles → Edit → Profile DNS**. |
 | Trace a domain | Open [**Domain analytics**](docs/operations.md#read-domain-analytics). Filter by domain to see attempts through each upstream or DIRECT in the last 24 hours. |
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
 | Change the global selection | Choose **Select**. A route change can close existing connections. |
@@ -96,7 +96,7 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
 
 For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. When `office` recovers, choose **Select** to return.
-With WireGuard installed, [automatic failover](docs/operations.md#automatic-failover) skips entries with different per-upstream DNS settings for the global selection. Profile members share one resolver policy.
+With WireGuard installed, [automatic failover](docs/operations.md#automatic-failover) skips entries with different per-upstream DNS settings for the global selection. Each profile member can use a separate resolver.
 
 ## Connect other clients
 
@@ -109,7 +109,7 @@ WireGuard carries permitted public IPv4 TCP and protected DNS. IPv6, ICMP and ot
 
 ## How a request reaches its destination
 
-By default, every request uses the selected provider. Enable [routing profiles](docs/operations.md#configure-routing-profiles) to send matching domains through specific groups of upstreams. Add `*` to one profile to proxy all remaining destinations. Without it, those connections use DIRECT from the service. VPN, published endpoints and Docker clients share these rules. WireGuard devices still use the tunnel to reach the service.
+By default, every request uses the selected provider. Enable [routing profiles](docs/operations.md#configure-routing-profiles) to send matching domains through specific groups of upstreams. Add `*` to one profile to proxy all remaining destinations. Without it, those connections use DIRECT from the service. Switch a profile off to send its visible domains DIRECT even with an active wildcard. VPN, published endpoints and Docker clients share these rules. WireGuard devices still use the tunnel to reach the service.
 
 A failed PROXY request never retries directly. A later request can use a new provider after failover.
 

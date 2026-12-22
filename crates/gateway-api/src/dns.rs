@@ -66,6 +66,18 @@ pub(crate) fn domain_suffix(name: &str) -> bool {
         })
 }
 
+impl Provider {
+    pub(crate) fn valid(&self) -> bool {
+        domain(&self.tls_name)
+            && (1..=3).contains(&self.addresses.len())
+            && self
+                .addresses
+                .iter()
+                .enumerate()
+                .all(|(i, ip)| Policy::is_public(*ip) && !self.addresses[..i].contains(ip))
+    }
+}
+
 impl DnsRules {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
@@ -78,13 +90,7 @@ impl DnsRules {
         let Some(p) = &self.provider else {
             return false;
         };
-        if !domain(&p.tls_name)
-            || !(1..=3).contains(&p.addresses.len())
-            || p.addresses
-                .iter()
-                .enumerate()
-                .any(|(i, ip)| !Policy::is_public(*ip) || p.addresses[..i].contains(ip))
-        {
+        if !p.valid() {
             return false;
         }
         if self.mode != DnsMode::Split {

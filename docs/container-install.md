@@ -119,6 +119,8 @@ Keep the same operator, Docker endpoint and private state directory for every ac
 
 **Before returning to an HTTPS-only build**, make a private catalog backup. Use the current version to select a working HTTPS route and remove all VLESS entries with the operator's approval. An older reader rejects a catalog containing even an inactive VLESS entry. If you cannot verify compatibility, keep the current version.
 
+**Before returning to v0.10.0 or earlier**, check for disabled profiles and per-member DNS overrides. Older readers reject these fields. Preserve a compatible backup and reconcile later catalog edits before a rollback.
+
 **Before returning to v0.7.0 or earlier**, check [profile DNS compatibility](operations.md#configure-routing-profiles). Older builds reject the new profile DNS fields. Keep a compatible private catalog backup and reconcile subsequent edits. Preserve current gateway keys and device revocations.
 
 **Before a downgrade to v0.3.0 or earlier**, check legacy per-upstream DNS settings with a compatible reader.

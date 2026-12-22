@@ -69,6 +69,7 @@
               <div><h3></h3><small class="domains"></small><small class="profile-dns" hidden></small></div>
               <div><strong class="preferred"></strong><small class="backup"></small><div class="priority"></div></div>
               <div class="routing-actions">
+                <button type="button" role="switch" class="profile-toggle"></button>
                 <button type="button" class="profile-check" disabled>Check internet</button>
                 <button type="button" class="profile-edit">Edit</button>
                 <button type="button" class="profile-remove">Remove</button>
@@ -229,28 +230,32 @@
       </fieldset>
       <fieldset id="profile-dns" hidden disabled>
         <legend>Profile DNS</legend>
-        <small>All upstreams in this profile use this policy. If any profile blocks TCP 853, the block also covers hidden names.</small>
-        <label for="dns-mode">Resolver policy</label>
-        <select id="dns-mode">
-          <option value="default">Default · Cloudflare DoH</option>
-          <option value="custom">Custom · All domains</option>
-          <option value="split">Split · Listed domains</option>
-        </select>
-        <div id="dns-provider" hidden>
-          <small>Smart DNS uses the same fields. Your provider may require the exit IP of each upstream.</small>
-          <label for="dns-protocol">Encrypted transport</label>
-          <select id="dns-protocol">
-            <option value="doh">HTTPS · 443 · /dns-query</option>
-            <option value="dot">TLS · 853</option>
+        <small id="dns-empty">Select an upstream above to configure its DNS.</small>
+        <div id="dns-member-settings">
+          <label for="dns-member">Upstream</label>
+          <select id="dns-member"></select>
+          <small id="dns-current"></small>
+          <label for="dns-mode">DNS setup</label>
+          <select id="dns-mode">
+            <option value="compare">Compare and choose</option>
+            <option value="custom">Enter manually</option>
           </select>
-          <label for="dns-host">Provider TLS hostname</label>
-          <input id="dns-host" placeholder="resolver.example.org" maxlength="253" spellcheck="false" autocapitalize="off">
-          <label for="dns-ips">Public IPv4 addresses · 1 to 3</label>
-          <input id="dns-ips" placeholder="Comma-separated addresses" spellcheck="false" maxlength="64">
-          <div id="dns-split" hidden>
-            <label for="dns-domains">Provider domains · Include subdomains</label>
-            <textarea id="dns-domains" rows="4" placeholder="One domain per line, up to 128" autocapitalize="off" spellcheck="false"></textarea>
-            <small>Other names use Cloudflare. A failed group never falls back to the other group.</small>
+          <div id="dns-compare">
+            <small>Test example.com through this upstream using Yandex, Cloudflare and Google. Select a result and save the profile to apply it.</small>
+            <button type="button" id="dns-test">Compare DNS</button>
+            <div id="dns-results" role="status" aria-live="polite"></div>
+          </div>
+          <div id="dns-provider" hidden>
+            <small>For Smart DNS, register this upstream’s exit IP with your provider if required.</small>
+            <label for="dns-protocol">Encrypted transport</label>
+            <select id="dns-protocol">
+              <option value="doh">HTTPS · 443 · /dns-query</option>
+              <option value="dot">TLS · 853</option>
+            </select>
+            <label for="dns-host">Provider TLS hostname</label>
+            <input id="dns-host" placeholder="resolver.example.org" maxlength="253" spellcheck="false" autocapitalize="off">
+            <label for="dns-ips">Public IPv4 addresses · 1 to 3</label>
+            <input id="dns-ips" placeholder="Comma-separated addresses" spellcheck="false" maxlength="64">
           </div>
         </div>
         <label class="dns-block"><input id="dns-block" type="checkbox">Block device connections to TCP port 853</label>

@@ -66,7 +66,7 @@ pub struct Panel {
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct RevealUri {
+struct MemberRequest {
     name: String,
     generation: String,
 }
@@ -79,7 +79,8 @@ struct ClearAnalytics {
 
 enum Request {
     Analytics { clear: bool, expiry: Instant },
-    RevealUri(RevealUri, Instant),
+    RevealUri(MemberRequest, Instant),
+    CompareDns(MemberRequest, Instant),
     Asset(&'static str, String),
     Session,
     Health,
@@ -299,6 +300,7 @@ impl Panel {
         match path {
             "/api/session" => {}
             "/api/routing"
+            | "/api/routing/dns"
             | "/api/routing/check"
             | "/api/routing/health"
             | "/api/analytics"
@@ -348,6 +350,12 @@ impl Panel {
                 clear: true,
                 expiry,
             });
+        }
+        if path == "/api/routing/dns" {
+            return Ok(Request::CompareDns(
+                crate::strict_json(&body).ok_or(400u16)?,
+                expiry,
+            ));
         }
         if path == "/api/upstream/uri" {
             return Ok(Request::RevealUri(
@@ -511,6 +519,33 @@ impl Panel {
                     }
                     Err(_) => Reply::error(503, "Upstream measurements unavailable."),
                 }
+            }
+            Request::CompareDns(query, expiry) => {
+                let work = async {
+                    let result = self
+                        .service
+                        .owner
+                        .compare_dns(query.generation.clone(), query.name.clone())
+                        .await;
+                    match result {
+                        Ok(results) => (
+                            200,
+                            json!({
+                                "name": query.name,
+                                "generation": query.generation,
+                                "results": results,
+                            }),
+                        ),
+                        Err(crate::Error::InvalidGeneration | crate::Error::UnknownUpstream) => (
+                            409,
+                            json!({"error":"Settings changed. Refresh status and try again."}),
+                        ),
+                        Err(_) => (503, json!({"error":"DNS check unavailable."})),
+                    }
+                };
+                let (code, body) =
+                    Box::pin(crate::internet::bounded_check(&self.internet, expiry, work)).await;
+                Reply::json(code, body)
             }
             Request::ProfileCheck(check, expiry) => {
                 let (code, body) = Box::pin(crate::internet::bounded_check(

@@ -88,10 +88,10 @@ Keep a private pre-change catalog backup. Older builds reject catalogs containin
 
 ## Configure routing profiles
 
-New installations start with domain rules off. Published endpoints and Docker clients use the selected upstream until you enable rules. All inputs then use the same profiles. WireGuard requires enabled rules and at least one profile with both a domain or `*` and an upstream. A temporary outage does not remove a configured member.
+New installations start with domain rules off. Published endpoints and Docker clients use the selected upstream until you enable rules. All inputs then use the same profiles. WireGuard requires enabled rules and at least one enabled profile with both a domain or `*` and an upstream. A temporary outage does not remove a configured member.
 
 1. In **Routing profiles**, select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
-2. Separate domains with commas or new lines. For example, enter `example.org` in **Work**. Select one or more upstreams. With WireGuard installed, set [VPN DNS](#configure-vpn-dns) in the same editor. Choose **Save profile**.
+2. Separate domains with commas or new lines. For example, enter `example.org` in **Work**. Select one or more upstreams. Set [Profile DNS](#configure-vpn-dns) in the same editor. Choose **Save profile**.
 3. Save **Regional** separately with `*.ru`. Assign every remaining upstream to a profile. To transfer an upstream, edit its destination profile, select the upstream and confirm the move. A profile without members retains its rules and fails matching requests.
 4. Click **Domain rules off** to turn the rules on. Confirm the change. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Drafts saved while rules are off keep connections open. After a conflict, cancel the edit and select **Refresh profiles** before retrying.
 5. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
@@ -101,6 +101,8 @@ New installations start with domain rules off. Published endpoints and Docker cl
 | `example.org`, `api.example.org` | An available member of Work |
 | `home.ru` | An available member of Regional |
 | `badexample.org`, an IP address or an unreadable VPN name | DIRECT from the service |
+
+Use the switch on a profile card to pause its rules. Its domains, DNS choices and upstream assignments remain reserved. With domain rules on, a visible suffix of a disabled profile goes DIRECT from the server, even if an enabled profile has `*`. A disabled `*` leaves unmatched traffic DIRECT. If the last usable profile would disappear, confirm stopping WireGuard or cancel the change. Switching a profile while routing is active closes current forwarding sessions.
 
 To proxy all remaining traffic, add `*` on its own line to one profile. Use `*` as the only rule to send all permitted forwarding traffic through that profile. Do not enter `*.*`.
 
@@ -136,7 +138,7 @@ Open **Recent routing errors** in **Routing profiles**. The authenticated panel 
 
 DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. An unmatched VPN DNS query goes directly to Cloudflare over HTTPS unless a profile includes `*`. The HTTP proxy resolves DIRECT names from the service network.
 
-**Before upgrading**, back up the private catalog. Versions through v0.7.0 reject saved profile DNS fields. Disabling domain rules preserves these fields. Before a downgrade, check catalog compatibility and preserve current credentials and device data. Restore a compatible snapshot only after reconciling later changes.
+**Before upgrading**, back up the private catalog. Versions through v0.7.0 reject saved profile DNS fields. Disabling domain rules preserves these fields. Versions through v0.10.0 reject the new disabled flag and individual DNS selections. Before a downgrade, check catalog compatibility and preserve current credentials and device data. Restore a compatible snapshot only after reconciling later changes.
 
 If an older installation has WireGuard on without a usable profile, startup creates **Default** with `*` and every upstream in catalog order. It keeps existing usable profiles unchanged. Before replacing inactive profiles it saves their rules in the private catalog as `routing-before-generation-<id>.json`. Keep that file private. If the catalog is empty, device traffic stays blocked. Add an upstream, save a profile and enable the rules.
 
@@ -249,42 +251,37 @@ Each direction uses its own vertical scale. Compare the numbers when comparing s
 
 ### Configure VPN DNS
 
-Open **Routing profiles → Edit → Profile DNS**. Each profile has one encrypted DNS policy shared by all its members. It applies to VPN DNS and the profile checks. The editor also works on proxy-only installations.
+Use **Routing profiles → Edit → Profile DNS**. Select a member under **Upstream**. Each member can use a different encrypted resolver for VPN DNS, availability checks and **Check internet**. The editor also works without WireGuard.
+
+1. Choose **Compare and choose** and click **Compare DNS**. Check the results for this upstream. Click a successful row to select it.
+2. Alternatively choose **Enter manually**. Enter the TLS hostname and one to three distinct public IPv4 addresses for the provider. Select DNS over HTTPS on port 443 at `/dns-query` or DNS over TLS on port 853. Use no URL, token or password. A Smart DNS provider may require registration of this member’s exit IP.
+3. Repeat for other members. Click **Save profile** to apply the choices together. Cancel to discard them. After a catalog conflict, reopen the editor and repeat the comparison.
+4. Optionally block device TCP connections to port 853 for the whole profile. Hidden names inherit a block from any enabled profile. The proxy can still contact its own DoT provider.
+
+The comparison sends one A query for `example.com` to each address through the selected upstream. The time includes the upstream connection, TLS and a validated DNS reply. Results reflect this request only. An unavailable address cannot be selected from the results. The service never automatically applies a recommendation or changes member priority during comparison.
+
+| Provider | Protocol | TLS name | Tested addresses |
+|---|---|---|---|
+| [Yandex Basic](https://dns.yandex.ru/) | DoT | `common.dot.dns.yandex.net` | `77.88.8.8`, `77.88.8.1` |
+| [Cloudflare](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/) | DoH | `cloudflare-dns.com` | `1.1.1.1`, `1.0.0.1` |
+| [Google](https://developers.google.com/speed/public-dns/docs/doh) | DoH | `dns.google` | `8.8.8.8`, `8.8.4.4` |
+
+The upstream must permit CONNECT to the provider address and port. The service verifies the provider certificate. The DoH client uses HTTP/1.1. A provider requiring HTTP/2 can fail despite a successful TCP connection.
+
+Existing members without an individual selection keep the saved profile policy, including legacy Smart or Split settings. New profiles start with the inherited resolver, typically Cloudflare. The editor offers no new Split option. An explicit selection replaces the inherited policy for all names on that member. An individual choice follows a rename or a transfer in the editor. Removing the member removes its choice.
 
 | Domain rules | Query | Resolver path |
 |---|---|---|
-| `ru` contains `*.ru`, `notru` contains `*` | `home.ru` | Use the provider and members of `ru`. |
-| Same profiles | `example.com` | Use the provider and members of `notru`. |
-| No matching suffix and no `*` | Any unmatched name | Use Cloudflare DoH directly from the service. Cloudflare sees the service address. |
-| Disabled | Any name | WireGuard cannot start. |
+| `ru` contains `*.ru`, `notru` contains `*` | `home.ru` | Use the selected member of `ru` and its DNS. |
+| Same profiles | `example.com` | Use the selected member of `notru` and its DNS. |
+| `ru` switched off, `notru` contains `*` | `home.ru` | Use Cloudflare DoH directly from the service. |
+| No matching suffix and no enabled `*` | Any unmatched name | Use Cloudflare DoH directly from the service. |
+| Domain rules off | Any name | WireGuard cannot start. |
 
-The proxy matches the DNS question first. Split DNS then chooses a provider within the matching profile. The DNS query and the later TCP connection make separate decisions. A change in availability can select a different member. Hidden or different TLS names can also select a different profile.
+VPN DNS and the later TCP connection make separate decisions. Availability changes can select different members. A hidden or different TLS name can select a different profile.
 
-An empty or exhausted profile fails the query. A refused CONNECT stops the attempt. Check **Recent routing errors** for the VPN DNS failure. The domain analytics table excludes DNS queries.
-
-On upgrade, existing active profiles inherit a copy of the previously selected DNS policy. A profile or upstream edit can save these copies. Startup normalization and Docker access changes preserve the legacy profile format. Newly enabled profiles without a saved policy also start with the selected policy. Changing the global selection later preserves the profile policies.
-
-Existing profiles continue to use `10.83.0.1`. No new key, QR code, host resolver or router rule is required.
-
-| Policy | Queries sent to the configured provider | Other queries |
-|---|---|---|
-| Default | None | Cloudflare over HTTPS |
-| Custom | All, including when using a Smart DNS service | None |
-| Split | Listed names and their subdomains | Cloudflare over HTTPS |
-
-1. Edit the profile whose domains need this policy. Check its domains and upstreams.
-2. Choose **Custom** for a DNS provider or a Smart DNS subscription. The provider controls special answers. Register each possible exit IP if required. The panel displays saved `smart` policies as **Custom** and preserves that mode on save.
-3. For a provider, choose [DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) on port 443 at `/dns-query` or [DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858.html) on port 853.
-   Enter its TLS hostname and one to three distinct public IPv4 addresses for that name. Use no URL, token or password.
-   The upstream must allow authenticated CONNECT to each address. TLS verifies the provider name inside that connection.
-4. For Split, enter up to 128 distinct ASCII or Punycode domains, one per line, up to 8,192 name bytes in total.
-   For example, `example.org` matches `www.example.org` and excludes `otherexample.org`. Omit wildcards.
-   The proxy matches the original question by whole labels. Add separate domains used by the app as needed.
-5. Optionally block device TCP connections to port 853. This also blocks unrelated services on that port.
-   With rules on, a block applies to the matched profile. If any profile blocks port 853, the proxy also blocks that port for hidden names. The proxy can still contact the configured DNS over TLS provider.
-6. Choose **Save profile** and check its summary. Changing only active DNS settings closes VPN streams and pooled DNS connections.
-   Applications must reconnect. Saving an inactive draft keeps current sessions open. Ordinary proxy connections continue.
-   If another tab changes the catalog, reopen the dialog. After an uncertain save, reload before retrying.
+An empty or exhausted active profile fails the query. A refused CONNECT stops the attempt. Check **Recent routing errors** for VPN DNS failures. Domain analytics excludes DNS queries.
+Changing active DNS settings closes VPN streams and pooled DNS connections. Ordinary HTTP proxy connections stay open. Devices keep their existing keys and VPN DNS address.
 
 Provider requests use fresh encrypted connections. On transport or verification failure the proxy can try another listed address in order.
 A matching DNS reply, including a negative answer, ends the attempt. Neither group retries through the other or connects directly.
@@ -300,7 +297,7 @@ With WireGuard installed, [automatic failover](#automatic-failover) requires ide
 
 If another tab edits the catalog, the next health poll discards outdated profile results and exit IPs. Choose **Refresh profiles** to reload the settings, upstreams and measurements together.
 
-The test domain does not add a routing rule. Each check uses just that member for both DNS and HTTPS, even if the name matches another profile. Split DNS applies to the test name. The service requests an A record and selects the first permitted public IPv4 address. The proxy host itself still uses the system resolver.
+The test domain does not add a routing rule. Each check uses just that member for both DNS and HTTPS, even if the name matches another profile. A saved legacy Split policy still applies to the test name until the member receives its own provider. The service requests an A record and selects the first permitted public IPv4 address. The proxy host itself still uses the system resolver.
 
 The service requests a tunnel to that IP on port 443, validates the site's certificate against the test name and sends an HTTPS GET for `/` with that host. A 2xx or 3xx response passes. The check stops at the headers and never follows a redirect. A DNS error, excluded destination, refused tunnel, invalid certificate, 4xx, 5xx or timeout fails the attempt.
 
@@ -308,7 +305,7 @@ For active profiles, each automatic or manual availability attempt allows five s
 
 This retry applies only to availability measurements. Client connections, selection, automatic failover and **Check internet** keep their existing deadlines. A real traffic failure can still affect the next connection immediately.
 
-A site outage or a block on automated requests can mark every member unavailable. Check the site's response and DNS before replacing upstreams. The same site and DNS apply to individual, bulk and scheduled checks, candidate validation, selection and automatic failover. Each alternate uses its own profile. A failed member cannot borrow another member's result.
+A site outage or a block on automated requests can mark every member unavailable. Check the site's response and DNS before replacing upstreams. The same site and each member’s own DNS apply to individual, bulk and scheduled checks, candidate validation, selection and automatic failover. Each alternate uses its own profile. A failed member cannot borrow another member's result.
 
 **Before downgrading to v0.8.0**, back up the current catalog. Use the newer panel to reset every custom test domain to `example.com`, including drafts. Save and verify the catalog with both versions on a copy. The default is omitted on disk. The old service and backup reader reject the new `check_domain` field.
 
@@ -323,10 +320,10 @@ The server tests the profile directly, even when the diagnostic name would norma
 
 The browser contacts only the local panel. The server resolves `one.one.one.one` with the active rules and requires an A record for `1.1.1.1`.
 A provider that rewrites this name can fail the test. The HTTPS step separately verifies [Cloudflare Trace](https://developers.cloudflare.com/fundamentals/reference/cdn-cgi-endpoint/) at `1.1.1.1:443`.
-Both steps use the same profile member and the profile’s DNS settings. The service uses the same priority order as new connections.
+Both steps use the same profile member and its DNS settings. The service uses the same priority order as new connections.
 The diagnostic stops on failure. It never switches to a reserve, a different profile or DIRECT during the test.
 
-Split tests both groups concurrently with up to eight seconds for each within the overall deadline.
+A saved legacy Split policy tests both groups concurrently with up to eight seconds for each within the overall deadline.
 The second question requests an A record for the first listed domain. If the list covers `one.one.one.one`, the ordinary question requests root name servers instead.
 The panel reports each group separately. An empty, truncated or failed reply fails the extra check.
 An apex without an answer may fail even when a subdomain works. A DNS failure skips the HTTPS step.

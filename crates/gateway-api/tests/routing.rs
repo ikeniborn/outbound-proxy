@@ -112,3 +112,60 @@ fn vpn_requires_domains_and_upstreams_in_the_same_enabled_profile() {
     rules.profiles.clear();
     assert!(!rules.vpn_ready());
 }
+
+#[test]
+fn disabled_suffixes_are_direct_even_with_an_enabled_wildcard() {
+    let mut rules = profiles();
+    rules.profiles[1].domains.push("*".into());
+    let original = rules.clone();
+    assert!(!serde_json::to_string(&rules).unwrap().contains("disabled"));
+    rules.profiles[0].disabled = true;
+    assert!(!original.same_routes(&rules));
+    rules = serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
+    for _ in 0..2 {
+        assert!(valid(&rules) && rules.vpn_ready());
+        assert!(rules.matching("A.HOME.RU.").is_none());
+        assert_eq!(rules.matching("other.com").unwrap().name, "travel");
+        rules.profiles.reverse();
+    }
+    rules.profiles[1].domains.push("nested.ru".into());
+    assert!(!valid(&rules));
+    rules.profiles[1].domains.pop();
+    rules.profiles[1].upstreams.push("first".into());
+    assert!(!valid(&rules));
+    rules.profiles[1].upstreams.pop();
+    rules.profiles[1].disabled = true;
+    assert!(valid(&rules) && !rules.vpn_ready());
+    rules.profiles[0].disabled = false;
+    assert!(rules.vpn_ready());
+    for name in ["", "8.8.8.8", "example.org", "other.com"] {
+        assert!(rules.matching(name).is_none());
+    }
+    assert_eq!(rules.matching("home.ru").unwrap().name, "home");
+}
+
+#[test]
+fn only_owned_members_can_override_a_profile_resolver() {
+    let mut rules = profiles();
+    let provider: gateway_api::Provider = serde_json::from_value(json!({
+        "protocol":"dot","tls_name":"resolver.example","addresses":["8.8.4.4"]
+    }))
+    .unwrap();
+    rules.profiles[0]
+        .member_dns
+        .insert("second".into(), provider.clone());
+    assert!(valid(&rules));
+    assert!(rules.profiles[0].dns_for("first").is_default());
+    assert!(rules.profiles[0].dns_for("second").provider == Some(provider.clone()));
+    rules.profiles[0]
+        .member_dns
+        .insert("third".into(), provider);
+    assert!(!valid(&rules));
+    rules.profiles[0].member_dns.remove("third");
+    rules.profiles[0]
+        .member_dns
+        .get_mut("second")
+        .unwrap()
+        .addresses[0] = "127.0.0.1".parse().unwrap();
+    assert!(!valid(&rules));
+}
