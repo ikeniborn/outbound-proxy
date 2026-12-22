@@ -226,7 +226,7 @@ impl Gateway {
                 return Err(Error::Timeout);
             }
             let mut endpoint = entry.clone();
-            endpoint.dns = profile.dns.clone().unwrap_or_default();
+            endpoint.dns = profile.dns_for(&entry.name);
             let mut resolver =
                 Resolver::new(self.transport.clone(), Arc::new(endpoint), &self.policy)?;
             let budget = remaining / (count - index) as u32;
@@ -307,8 +307,9 @@ impl Gateway {
             let profile = rules.matching(host.as_deref().unwrap_or_default());
             // A hidden name must not let a client bypass an external DoT ban.
             if dst.port() == 853 {
-                let blocks =
-                    |p: &gateway_api::Profile| p.dns.as_ref().is_some_and(|dns| dns.block_dot);
+                let blocks = |p: &gateway_api::Profile| {
+                    !p.disabled && p.dns.as_ref().is_some_and(|dns| dns.block_dot)
+                };
                 if profile.is_some_and(blocks)
                     || (host.is_none() && rules.profiles.iter().any(blocks))
                 {
@@ -1200,17 +1201,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn vpn_dns_uses_profile_provider_on_backup_and_accepts_negative_reply() {
-        within(async {
+        for override_dns in [false, true] {
+            within(async {
             let f = Fixture::new().await;
             let gate = gateway(f.ca.transport());
             let mut routes = VpnRoutes::default();
-            let rules = serde_json::from_value(serde_json::json!({
+            let mut rules:gateway_api::Routing = serde_json::from_value(serde_json::json!({
                 "enabled":true, "profiles":[
                     {"name":"some", "domains":["test"], "upstreams":["test","down"],
                      "dns":{"mode":"split","provider":{"protocol":"dot","addresses":["8.8.8.8"],"tls_name":"resolver.test"},
                             "domains":["a.test"],"block_dot":true}}
                 ]
             })).unwrap();
+            if override_dns {
+                let profile = &mut rules.profiles[0];
+                let provider = profile.dns.take().unwrap().provider.unwrap();
+                profile.member_dns.insert("test".into(), provider);
+            }
             let mut down=(*f.entry).clone();
             down.name="down".into();
             down.uri="https://unavailable:fixture@127.0.0.1:1".into();
@@ -1238,6 +1245,7 @@ pub(crate) mod tests {
             routes.pause();
             routes.drain().await;
         }).await;
+        }
     }
 
     #[tokio::test]

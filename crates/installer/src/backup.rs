@@ -239,7 +239,10 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
     let inherited_dns = (inherited != state.routing)
         .then(|| fingerprint(&inherited, &state.upstreams))
         .transpose()?;
-    let default_profile = if !state.routing.vpn_ready() && !state.upstreams.is_empty() {
+    let default_profile = if !state.routing.vpn_ready()
+        && !state.routing.profiles.iter().any(|p| p.disabled)
+        && !state.upstreams.is_empty()
+    {
         let rules = gateway_api::Routing::legacy_vpn(
             state.upstreams.iter().map(|e| e.name.clone()).collect(),
         );

@@ -451,6 +451,8 @@ mod tests {
             ];
             transport.channels.sync(&entries);
             let profile = gateway_api::Profile {
+                disabled: false,
+                member_dns: Default::default(),
                 check_domain: "example.com".into(),
                 dns: None,
                 name: "example".into(),

@@ -208,6 +208,8 @@ mod tests {
     fn separate_actual_paths_and_evict_least_recently_used_without_retaining_private_input() {
         let stats = Analytics::default();
         let profile = gateway_api::Profile {
+            disabled: false,
+            member_dns: Default::default(),
             check_domain: "example.com".into(),
             dns: None,
             name: "work".into(),

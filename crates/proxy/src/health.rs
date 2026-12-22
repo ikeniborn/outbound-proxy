@@ -164,7 +164,14 @@ impl Target {
             .routing
             .profiles
             .iter()
-            .find(|p| p.upstreams.contains(&entry.name))
+            .find(|p| !p.disabled && p.upstreams.contains(&entry.name))
+    }
+
+    fn resolver(state: &State, p: &gateway_api::Profile, entry: &Entry) -> gateway_api::DnsRules {
+        if p.dns.is_none() && !p.member_dns.contains_key(&entry.name) {
+            return state.selected_dns().unwrap_or_default();
+        }
+        p.dns_for(&entry.name)
     }
 
     pub(crate) fn matches(&self, state: &State, entry: &Entry) -> bool {
@@ -175,7 +182,7 @@ impl Target {
                 (Some(old), Some(p)) => {
                     old.name == p.name
                         && old.domain == p.check_domain
-                        && p.dns.as_ref().unwrap_or(&entry.dns) == &self.entry.dns
+                        && Self::resolver(state, p, entry) == self.entry.dns
                 }
                 _ => false,
             }
@@ -185,11 +192,7 @@ impl Target {
         let mut target = Self::from(entry.clone());
         if let Some(p) = Self::profile(state, entry) {
             // A legacy catalog can still omit the inherited profile policy.
-            target.entry.dns = p
-                .dns
-                .clone()
-                .or_else(|| state.selected_dns())
-                .unwrap_or_default();
+            target.entry.dns = Self::resolver(state, p, entry);
             target.profile = Some(ProbeProfile {
                 name: p.name.clone(),
                 domain: p.check_domain.clone(),
