@@ -253,6 +253,7 @@ pub(crate) fn panel() -> Result<Browser> {
         };"#}),
     )?;
     browser.navigate()?;
+    browser.screen("vpn")?;
     browser.until(
         "available gateway",
         "!el('wireguard').hidden && !el('wg-add').disabled && !el('wg-details').hidden",

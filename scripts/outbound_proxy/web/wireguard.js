@@ -305,6 +305,7 @@ window.wireguard = (() => {
     profileReady = false;
     revalidating = false;
     clearProfile();
+    if (text) el("wg-absent").hidden = true;
     el("wireguard").hidden = !text;
     el("wg-details").hidden = true;
     el("wg-devices").replaceChildren();
@@ -319,6 +320,7 @@ window.wireguard = (() => {
   }
 
   function show(view, started) {
+    el("wg-absent").hidden = view.installed !== false;
     if (view.installed === false) return unavailable("");
     if (!view.available || !Number.isSafeInteger(view.status?.revision)
         || !Number.isSafeInteger(view.session_remaining_secs)) throw new Error("Missing status");
@@ -364,7 +366,7 @@ window.wireguard = (() => {
 
   function schedule() {
     clearTimeout(poll);
-    if (csrf && !suspended && !document.hidden && !el("wireguard").hidden) poll = setTimeout(refresh, pollMs);
+    if (activeScreen === "vpn" && csrf && !suspended && !document.hidden && !el("wireguard").hidden) poll = setTimeout(refresh, pollMs);
   }
 
   async function refresh(state, replaced) {
@@ -450,12 +452,16 @@ window.wireguard = (() => {
     }
   }
 
-  function reset() {
+  function leave() {
     reading++;
-    recovery = "";
     clearTimeout(poll);
     clearTimeout(expiry);
     unavailable("");
+  }
+
+  function reset() {
+    recovery = "";
+    leave();
   }
 
   el("wg-add").addEventListener("click", () => edit("add"));
@@ -505,7 +511,7 @@ window.wireguard = (() => {
       clearTraffic();
     } else {
       if (Date.now() >= deadline) clearProfile();
-      refresh();
+      if (activeScreen === "vpn") refresh();
     }
   });
   window.addEventListener("pagehide", () => {
@@ -514,7 +520,7 @@ window.wireguard = (() => {
   });
   window.addEventListener("pageshow", event => {
     suspended = false;
-    if (event.persisted) refresh();
+    if (event.persisted && activeScreen === "vpn") refresh();
   });
-  return {refresh, reset};
+  return {refresh, reset, leave};
 })();
