@@ -100,14 +100,24 @@
           <button type="button" id="analytics-toggle" aria-expanded="false" aria-controls="analytics-details">Show</button>
         </div>
         <div id="analytics-details" hidden>
-          <small>Last 24 hours, up to 500 routes. Retries count separately. Restarting clears the data.</small>
+          <small id="attempt-help">Last 24 hours, up to 500 routes. Retries count separately. Restarting clears the data.</small>
+          <small id="quality-help" hidden>Since restart or clear, up to 500 input and exit pairs. Includes ended connections only. I/O errors identify the observed side, not the cause.</small>
           <div class="routing-actions">
+            <select id="analytics-view" aria-label="Analytics view">
+              <option value="attempts">Domain attempts</option>
+              <option value="quality">Connection quality</option>
+            </select>
             <input id="analytics-filter" type="search" autocomplete="off" spellcheck="false" aria-label="Filter routes" placeholder="Domain, input, profile or upstream">
             <button type="button" id="analytics-refresh">Refresh</button>
             <button type="button" id="analytics-clear">Clear analytics</button>
           </div>
           <p id="analytics-error" role="alert" class="warning" hidden></p>
-          <dl class="summary">
+          <dl class="summary" id="quality-summary" hidden>
+            <div><dt>Setup failures</dt><dd id="quality-failed"></dd></div>
+            <div><dt>Ended transfers</dt><dd id="quality-ended"></dd></div>
+            <div><dt>Transfer errors</dt><dd id="quality-errors"></dd></div>
+          </dl>
+          <dl class="summary" id="attempt-summary">
             <div><dt>Domains</dt><dd id="analytics-domains"></dd></div>
             <div><dt>Successful attempts</dt><dd id="analytics-success"></dd></div>
             <div><dt>Errors</dt><dd id="analytics-failed"></dd></div>
@@ -115,7 +125,11 @@
           <p id="analytics-empty" role="status"></p>
           <div class="table-scroll" id="analytics-table">
             <table aria-labelledby="analytics-title">
-              <thead><tr><th scope="col">Domain</th><th scope="col">Input</th><th scope="col">Routing profile</th>
+              <thead><tr id="quality-columns" hidden>
+                <th scope="col">Input</th><th scope="col">Actual exit</th><th scope="col">Setup failures</th>
+                <th scope="col">Retry details</th><th scope="col">Transfer results</th>
+                <th scope="col">Transfer errors</th><th scope="col">Mean duration</th>
+              </tr><tr id="attempt-columns"><th scope="col">Domain</th><th scope="col">Input</th><th scope="col">Routing profile</th>
                 <th scope="col">Actual exit</th><th scope="col">Success</th><th scope="col">Errors</th><th scope="col">Last seen</th></tr></thead>
               <tbody id="analytics-rows"></tbody>
             </table>

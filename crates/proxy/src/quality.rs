@@ -1,0 +1,204 @@
+//! One terminal result per observed connection. Never retain client or destination data.
+use crate::analytics::Analytics;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+use tokio::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum End {
+    Complete,
+    ClientIo,
+    ClientClosed,
+    ExitIo,
+    Interrupted,
+    Idle,
+    Cancelled,
+    Admission,
+    InvalidRequest,
+    Timeout,
+    Refused,
+    SetupError,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct Row {
+    source: &'static str,
+    upstream: Option<String>,
+    direct: bool,
+    retry_failures: u64,
+    recovered: u64,
+    http_errors: u64,
+    setup_errors: BTreeMap<End, u64>,
+    relay: BTreeMap<End, u64>,
+    relay_ms: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Quality(Mutex<VecDeque<Row>>);
+
+impl Quality {
+    pub fn rows(&self) -> Vec<Row> {
+        self.0.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    fn update(&self, source: &'static str, state: &State, update: impl FnOnce(&mut Row)) {
+        let mut rows = self.0.lock().unwrap();
+        let mut row = rows
+            .iter()
+            .position(|r| {
+                r.source == source && r.upstream == state.upstream && r.direct == state.direct
+            })
+            .and_then(|i| rows.remove(i))
+            .unwrap_or_else(|| Row {
+                source,
+                upstream: state.upstream.clone(),
+                direct: state.direct,
+                ..Row::default()
+            });
+        update(&mut row);
+        rows.push_front(row);
+        rows.truncate(500);
+    }
+}
+
+#[derive(Default)]
+struct State {
+    upstream: Option<String>,
+    direct: bool,
+    retried: bool,
+    started: Option<Instant>,
+    http_error: bool,
+    end: Option<End>,
+}
+
+// The HTTP service and its enclosing timer share this state. No lock spans an await.
+pub(crate) struct Observation {
+    analytics: Arc<Analytics>,
+    source: &'static str,
+    state: Mutex<State>,
+}
+
+impl Observation {
+    pub fn new(analytics: &Arc<Analytics>, source: &'static str) -> Self {
+        Self {
+            analytics: analytics.clone(),
+            source,
+            state: Mutex::default(),
+        }
+    }
+
+    pub fn select(&self, upstream: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
+        if state.upstream.is_some() {
+            self.analytics
+                .quality
+                .update(self.source, &state, |row| row.retry_failures += 1);
+            state.retried = true;
+        }
+        state.direct = upstream.is_none();
+        state.upstream = upstream.map(str::to_owned);
+    }
+
+    pub fn established(&self, http_error: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.started = Some(Instant::now());
+        state.http_error = http_error;
+    }
+
+    // Record the failing client operation before a bidirectional copy loses its side.
+    pub fn client_result<T>(
+        &self,
+        result: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        if matches!(result, std::task::Poll::Ready(Err(_))) {
+            self.end(End::ClientIo);
+        }
+        result
+    }
+
+    pub fn end(&self, reason: End) {
+        self.state.lock().unwrap().end.get_or_insert(reason);
+    }
+}
+
+impl Drop for Observation {
+    fn drop(&mut self) {
+        if self.source.is_empty() {
+            return; // Private probe.
+        }
+        let state = self.state.get_mut().unwrap();
+        let end = state.end.unwrap_or(End::Cancelled);
+        self.analytics.quality.update(self.source, state, |row| {
+            if let Some(started) = state.started {
+                *row.relay.entry(end).or_default() += 1;
+                row.recovered += u64::from(state.retried);
+                row.http_errors += u64::from(state.http_error);
+                row.relay_ms += started.elapsed().as_millis() as u64;
+            } else {
+                let end = if end == End::Complete {
+                    End::InvalidRequest
+                } else {
+                    end
+                };
+                *row.setup_errors.entry(end).or_default() += 1;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_bounds_exits_and_keeps_unassigned_direct_and_probes_separate() {
+        let analytics = Arc::new(Analytics::default());
+        for i in 0..501 {
+            let session = Observation::new(&analytics, "Published");
+            session.select(Some(&i.to_string()));
+            session.end(End::SetupError);
+        }
+        let direct = Observation::new(&analytics, "Published");
+        direct.select(None);
+        direct.established(true);
+        direct.end(End::Complete);
+        drop(direct);
+        Observation::new(&analytics, "Published").end(End::Admission);
+        Observation::new(&analytics, "").end(End::Timeout);
+        let rows = analytics.quality.rows();
+        assert_eq!(rows.len(), 500);
+        assert!(rows[0].upstream.is_none() && !rows[0].direct);
+        assert_eq!(rows[0].setup_errors[&End::Admission], 1);
+        assert!(rows[1].direct);
+        assert_eq!(rows[1].http_errors, 1);
+        assert_eq!(rows[1].relay[&End::Complete], 1);
+        assert_eq!(rows.last().unwrap().upstream.as_deref(), Some("3"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_final_result_after_retry_and_cancellation() {
+        let analytics = Arc::new(Analytics::default());
+        let session = Observation::new(&analytics, "VPN");
+        session.select(Some("a"));
+        session.select(Some("b"));
+        session.established(false);
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        drop(session);
+        let rows = serde_json::to_value(analytics.quality.rows()).unwrap();
+        assert_eq!(rows[1]["retry_failures"], 1);
+        assert_eq!(rows[1]["setup_errors"], serde_json::json!({}));
+        assert_eq!(rows[0]["recovered"], 1);
+        assert_eq!(rows[0]["relay"]["cancelled"], 1);
+        assert_eq!(rows[0]["relay_ms"], 3000);
+        analytics.clear();
+        assert!(analytics.quality.rows().is_empty());
+    }
+}

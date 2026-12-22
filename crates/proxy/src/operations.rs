@@ -1247,6 +1247,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quality_distinguishes_truncated_http_and_abrupt_tunnel_from_setup() {
+        within(async {
+            let f = Fixture::with_listeners("127.0.0.2", false).await;
+            let (mut client, peer) = f.tunnel().await;
+            assert!(f.owner.analytics().quality.rows().is_empty());
+            // Close TLS without close_notify after the successful CONNECT.
+            drop(peer);
+            let _ = client.read_to_end(&mut vec![]).await;
+            let mut http = TcpStream::connect(f.address).await.unwrap();
+            http.write_all(b"GET http://example.org/private HTTP/1.1\r\nHost: example.org\r\n\r\n")
+                .await
+                .unwrap();
+            let mut peer =
+                f.ca.server("127.0.0.1")
+                    .accept(f.upstream.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+            head(&mut peer).await;
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\nx")
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+            assert!(head(&mut http).await.starts_with("HTTP/1.1 200"));
+            drop(peer);
+            let _ = http.read_to_end(&mut vec![]).await;
+            let attempts = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(attempts[0]["successes"], 1);
+            assert_eq!(attempts[1]["successes"], 1);
+            let rows = serde_json::to_value(f.owner.analytics().quality.rows()).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["source"], "Published");
+            assert_eq!(rows[0]["upstream"], "selected");
+            assert_eq!(
+                rows[0]["relay"],
+                serde_json::json!({"exit_io":1,"interrupted":1})
+            );
+            assert_eq!(rows[0]["setup_errors"], serde_json::json!({}));
+            assert!(!rows.to_string().contains("example"));
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn analytics_tracks_the_actual_http_backup_and_direct_without_paths_or_probes() {
         within(async {
             let f = Fixture::with_listeners("127.0.0.2", true).await;
@@ -1343,6 +1387,14 @@ check_domain: "example.com".into(),
             assert_eq!(rows[1]["successes"], 1);
             assert_eq!(rows[2]["upstream"], "selected");
             assert_eq!(rows[2]["failures"], 1);
+            let quality = serde_json::to_value(f.owner.analytics().quality.rows()).unwrap();
+            let outcomes = quality.as_array().unwrap();
+            let backup_row = outcomes.iter().find(|r| r["upstream"] == "backup").unwrap();
+            assert_eq!(backup_row["relay"]["complete"], 1);
+            assert_eq!(backup_row["recovered"], 1);
+            let first = outcomes.iter().find(|r| r["upstream"] == "selected").unwrap();
+            assert_eq!(first["retry_failures"], 1);
+            assert_eq!(first["setup_errors"], serde_json::json!({}));
             for excluded in ["token", "private", "synthetic", "unused.org", "probe.test"] {
                 assert!(!rows.to_string().contains(excluded));
             }
@@ -1442,7 +1494,12 @@ check_domain: "example.com".into(),
             assert_eq!(stats[0]["profile"], "office");
             assert_eq!(stats[0]["failures"], 1);
             assert_eq!(stats[0]["successes"], 0);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            let quality = serde_json::to_value(f.owner.analytics().quality.rows()).unwrap();
+            assert_eq!(quality[0]["setup_errors"]["refused"], 1);
+            assert_eq!(quality[0]["relay"], serde_json::json!({}));
             f.owner.analytics().clear();
+            assert!(f.owner.analytics().quality.rows().is_empty());
             assert!(f.owner.analytics().rows().is_empty());
             assert_eq!(f.owner.routing_errors().len(), 1);
             f.owner.shutdown().await;

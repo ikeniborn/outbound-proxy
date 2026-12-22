@@ -12,6 +12,7 @@ mod internet;
 pub mod network;
 pub mod operations;
 pub mod panel;
+mod quality;
 pub mod runtime;
 pub mod store;
 pub mod transport;

@@ -123,15 +123,18 @@ fn now() -> u64 {
 }
 
 #[derive(Default)]
-pub(crate) struct Analytics(Mutex<History>);
+pub(crate) struct Analytics {
+    history: Mutex<History>,
+    pub quality: crate::quality::Quality,
+}
 
 impl Analytics {
     pub fn record(&self, attempt: &Attempt<'_>, success: bool) {
-        self.0.lock().unwrap().record(attempt, success, now());
+        self.history.lock().unwrap().record(attempt, success, now());
     }
 
     pub fn rows(&self) -> Vec<Row> {
-        let mut history = self.0.lock().unwrap();
+        let mut history = self.history.lock().unwrap();
         history.advance(now());
         history
             .rows
@@ -141,13 +144,14 @@ impl Analytics {
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap().rows.clear();
+        self.history.lock().unwrap().rows.clear();
+        self.quality.clear();
     }
 
     pub async fn expire_idle(&self) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60 - now() % 60)).await;
-            self.0.lock().unwrap().advance(now());
+            self.history.lock().unwrap().advance(now());
         }
     }
 }

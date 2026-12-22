@@ -1162,7 +1162,11 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
         {...item,source:"Published",host:"empty.test",profile:"<img src=x>",upstream:null},
         {...item,host:"",profile:null,upstream:"ft6",successes:2,failures:0}
       ];
+      const quality = [{source:"Published",upstream:"<img src=x>",retry_failures:1,recovered:2,
+        setup_errors:{timeout:2},relay:{complete:6,client_io:1,exit_io:1,idle:1,cancelled:1},relay_ms:5000,http_errors:1}];
       window.fetch = async (path,opts) => {
+        if (path === "/api/quality" && opts.method === "GET" && opts.headers["X-CSRF-Token"] === "session")
+          return Response.json(cleared ? [] : quality);
         if (path !== "/api/analytics") return original(path,opts);
         if (opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
         calls++;
@@ -1192,6 +1196,20 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
       $("#language").dispatchEvent(new Event("change"));
       if (!await until(()=>!$("#panel").disabled) || $("#analytics-filter").value !== "ft1" ||
           !$("#analytics-title").innerText.includes("Аналитика") || rows().length !== 1) return false;
+      const switchTo = value => {
+        $("#analytics-view").value = value;
+        $("#analytics-view").dispatchEvent(new Event("change"));
+      };
+      switchTo("quality");
+      if (!await until(()=>$("#quality-ended").textContent === "10") || shown("#analytics-filter")
+          || $("#quality-failed").textContent !== "2" || $("#quality-errors").textContent !== "2"
+          || $("#analytics-rows img") || !rows()[0].innerText.includes("500 мс")
+          || !rows()[0].innerText.includes("Тайм-аут") || !rows()[0].innerText.includes("2 / 10")) return false;
+      switchTo("attempts");
+      if (!await until(()=>rows().length === 1 && rows()[0].innerText.includes("ft1")) ||
+          $("#analytics-filter").value !== "ft1") return false;
+      switchTo("quality");
+      if (!await until(()=>$("#quality-ended").textContent === "10")) return false;
       window.confirm = () => false;
       click("#analytics-clear");
       if (cleared) return false;

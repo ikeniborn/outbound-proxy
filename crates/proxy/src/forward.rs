@@ -3,6 +3,7 @@
 use crate::upstream::Stream;
 use crate::{
     catalog::Entry,
+    quality::{End, Observation},
     transport::{self, bounded, Transport, HEAD_LIMIT, SETUP},
     Error,
 };
@@ -116,30 +117,44 @@ impl Frontend {
         entry: Arc<Entry>,
         transport: Transport,
     ) -> Result<impl Future<Output = ()> + Send + 'static, TcpStream> {
+        let observation = Observation::new(
+            &transport.analytics,
+            self.routing.as_ref().map_or("", |r| r.source),
+        );
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+            observation.end(End::Admission);
             return Err(stream);
         };
         let routing = self.routing.clone();
         Ok(async move {
             let _permit = permit;
             let last = Mutex::new(Instant::now());
-            until_idle(
+            let reason = until_idle(
                 &last,
-                serve(stream, &entry, &transport, &last, routing.as_deref()),
+                serve(
+                    stream,
+                    &entry,
+                    &transport,
+                    &last,
+                    routing.as_deref(),
+                    &observation,
+                ),
             )
             .await;
+            observation.end(reason);
         })
     }
 }
 
-async fn until_idle(last: &Mutex<Instant>, session: impl Future<Output = ()>) {
+async fn until_idle(last: &Mutex<Instant>, session: impl Future<Output = End>) -> End {
     tokio::pin!(session);
     loop {
         let deadline = *last.lock().unwrap() + IDLE;
-        if timeout_at(deadline, &mut session).await.is_ok()
-            || Instant::now() >= *last.lock().unwrap() + IDLE
-        {
-            break;
+        if let Ok(reason) = timeout_at(deadline, &mut session).await {
+            return reason;
+        }
+        if Instant::now() >= *last.lock().unwrap() + IDLE {
+            return End::Idle;
         }
     }
 }
@@ -149,12 +164,14 @@ pub(crate) async fn bridge(
     upstream: impl AsyncRead + AsyncWrite + Unpin,
     buffered: Bytes,
     disconnected: impl Future<Output = io::Result<()>>,
-) {
+    observation: &Observation,
+) -> End {
     let last = Mutex::new(Instant::now());
     let client = Client {
         stream,
         buffered,
         last: &last,
+        observation,
     };
     let (mut client_rx, mut client_tx) = tokio::io::split(client);
     let (mut upstream_rx, mut upstream_tx) = tokio::io::split(upstream);
@@ -166,15 +183,21 @@ pub(crate) async fn bridge(
         // After our write half closes, the peer's final SHUT_WR can also
         // signal HUP. Let the upload drain its remaining bytes in that case.
         tokio::select! {
-            _ = disconnected => return Err(io::ErrorKind::ConnectionAborted.into()),
+            result = disconnected => {
+                observation.end(if result.is_ok() { End::ClientClosed } else { End::Interrupted });
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            },
             result = tokio::io::copy(&mut upstream_rx, &mut client_tx) => { result?; }
         }
         client_tx.shutdown().await
     };
     until_idle(&last, async {
-        let _ = tokio::try_join!(upload, download);
+        match tokio::try_join!(upload, download) {
+            Ok(_) => End::Complete,
+            Err(_) => End::ExitIo,
+        }
     })
-    .await;
+    .await
 }
 
 // Hyper removes Content-Length when Transfer-Encoding is present in either
@@ -234,22 +257,28 @@ impl HeadCheck {
     }
 }
 
-async fn read_head(stream: &mut TcpStream) -> Option<Bytes> {
+async fn read_head(stream: &mut TcpStream) -> Result<Bytes, End> {
     let mut bytes = vec![0; HEAD_LIMIT];
     let mut check = HeadCheck::default();
     let mut offset = 0;
     while offset < HEAD_LIMIT {
-        let read = stream.read(&mut bytes[offset..]).await.ok()?;
+        let read = stream
+            .read(&mut bytes[offset..])
+            .await
+            .map_err(|_| End::ClientIo)?;
         if read == 0 {
-            return None;
+            return Err(End::ClientClosed);
         }
-        if check.complete(&bytes[offset..offset + read], false).ok()? {
+        if check
+            .complete(&bytes[offset..offset + read], false)
+            .map_err(|_| End::InvalidRequest)?
+        {
             bytes.truncate(offset + read);
-            return Some(bytes.into());
+            return Ok(bytes.into());
         }
         offset += read;
     }
-    None
+    Err(End::InvalidRequest)
 }
 
 struct Upload {
@@ -353,6 +382,7 @@ struct Client<'a, S> {
     stream: S,
     buffered: Bytes,
     last: &'a Mutex<Instant>,
+    observation: &'a Observation,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Client<'_, S> {
@@ -372,7 +402,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Client<'_, S> {
         if buf.filled().len() > before {
             *self.last.lock().unwrap() = Instant::now();
         }
-        result
+        self.observation.client_result(result)
     }
 }
 
@@ -386,14 +416,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Client<'_, S> {
         if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
             *self.last.lock().unwrap() = Instant::now();
         }
-        result
+        self.observation.client_result(result)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        self.observation.client_result(result)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.observation.client_result(result)
     }
+}
+
+struct Exchange {
+    tunnel: OnceLock<Tunnel>,
+    driver: mpsc::Sender<Driver>,
 }
 
 async fn serve(
@@ -402,23 +439,34 @@ async fn serve(
     transport: &Transport,
     last: &Mutex<Instant>,
     routing: Option<&Routing>,
-) {
-    let Ok(Some(buffered)) = timeout(SETUP, read_head(&mut tcp)).await else {
-        let _ = tcp
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            )
-            .await;
-        return;
+    observation: &Observation,
+) -> End {
+    let head = timeout(SETUP, read_head(&mut tcp))
+        .await
+        .unwrap_or(Err(End::Timeout));
+    let buffered = match head {
+        Ok(buffered) => buffered,
+        Err(reason) => {
+            let _ = tcp
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            return reason;
+        }
     };
     *last.lock().unwrap() = Instant::now();
     let stream = Client {
         stream: tcp,
         buffered,
         last,
+        observation,
     };
-    let tunnel = OnceLock::new();
     let (driver, mut drivers) = mpsc::channel(1);
+    let exchange = Exchange {
+        tunnel: OnceLock::new(),
+        driver,
+    };
     let service = service_fn(|request: Request<Incoming>| async {
         let connect = request.method() == Method::CONNECT;
         let host = request.uri().host().unwrap_or_default().to_owned();
@@ -433,21 +481,31 @@ async fn serve(
             profile,
             upstream: selected.as_deref(),
         };
-        let reply = match relay(
+        let result = relay(
             request,
             entry,
             transport,
-            &tunnel,
-            &driver,
+            &exchange,
+            observation,
             enabled,
             &mut attempt,
         )
-        .await
-        {
+        .await;
+        let received = result.is_ok();
+        let reply = match result {
             Ok(reply) => reply,
-            Err(Error::Timeout) => empty(StatusCode::GATEWAY_TIMEOUT),
-            Err(Error::InvalidUri) => return Ok(empty(StatusCode::BAD_REQUEST)),
-            Err(_) => empty(StatusCode::BAD_GATEWAY),
+            Err(Error::Timeout) => {
+                observation.end(End::Timeout);
+                empty(StatusCode::GATEWAY_TIMEOUT)
+            }
+            Err(Error::InvalidUri) => {
+                observation.end(End::InvalidRequest);
+                return Ok(empty(StatusCode::BAD_REQUEST));
+            }
+            Err(_) => {
+                observation.end(End::SetupError);
+                empty(StatusCode::BAD_GATEWAY)
+            }
         };
         // The private failover probe has no external listener context.
         if let Some(route) = routing {
@@ -456,6 +514,13 @@ async fn serve(
                 || status.is_server_error()
                 || status == StatusCode::FORBIDDEN
                 || status == StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+            if received {
+                if connect && failed {
+                    observation.end(End::Refused);
+                } else {
+                    observation.established(failed);
+                }
+            }
             transport.analytics.record(&attempt, !failed);
             if failed && enabled.is_some() {
                 transport.record_failure(route.source, &host, profile, &status.to_string());
@@ -483,16 +548,20 @@ async fn serve(
         }
     };
     let Ok(http1::Parts { io, read_buf, .. }) = serve_http.await else {
-        return;
+        return End::Interrupted;
     };
-    if let Some((mut upstream, prefix)) = tunnel.into_inner() {
+    if let Some((mut upstream, prefix)) = exchange.tunnel.into_inner() {
         let mut client = io.into_inner();
-        if tokio::try_join!(upstream.write_all(&read_buf), client.write_all(&prefix)).is_ok()
-            && upstream.flush().await.is_ok()
+        if tokio::try_join!(upstream.write_all(&read_buf), client.write_all(&prefix)).is_err()
+            || upstream.flush().await.is_err()
+            || copy_bidirectional(&mut client, &mut upstream)
+                .await
+                .is_err()
         {
-            let _ = copy_bidirectional(&mut client, &mut upstream).await;
+            return End::ExitIo;
         }
     }
+    End::Complete
 }
 
 fn empty(status: StatusCode) -> Reply {
@@ -610,12 +679,16 @@ async fn relay<'a>(
     mut request: Request<Incoming>,
     entry: &Entry,
     transport: &Transport,
-    tunnel: &OnceLock<Tunnel>,
-    driver: &mpsc::Sender<Driver>,
+    exchange: &Exchange,
+    observation: &Observation,
     routing: Option<&'a Routing>,
     attempt: &mut crate::analytics::Attempt<'a>,
 ) -> Result<Reply, Error> {
     prepare(&mut request)?;
+    let tunnel = &exchange.tunnel;
+    if attempt.profile.is_none() {
+        observation.select(attempt.upstream);
+    }
     let target = request.uri().authority().ok_or(Error::InvalidUri)?;
     let connect = request.method() == Method::CONNECT;
     let mut member = None;
@@ -625,6 +698,7 @@ async fn relay<'a>(
                 .prepare_profile(
                     &route.routes.entries,
                     attempt,
+                    observation,
                     connect.then_some(target.as_str()),
                     SETUP,
                 )
@@ -693,7 +767,10 @@ async fn relay<'a>(
         .handshake(TokioIo::new(stream))
         .await
         .map_err(|_| Error::Upstream)?;
-    driver.try_send(connection).map_err(|_| Error::Upstream)?;
+    exchange
+        .driver
+        .try_send(connection)
+        .map_err(|_| Error::Upstream)?;
     let send = async {
         sender
             .send_request(request)

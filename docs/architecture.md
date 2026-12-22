@@ -121,6 +121,7 @@ For an active profile the health worker limits each DNS and HTTPS probe to five 
 | Route validation | Selection, activation and the failover scheduler check the member’s profile site or the legacy `example.com` target outside active profiles. | Can reject a candidate or commit a verified replacement. |
 | Profile choices | The authenticated health response uses the live routing snapshot and the same candidate ordering as forwarding. | Shows the first candidate for each active profile, including a retry warning if all members previously failed. |
 | [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes on the VPN, published and Docker paths. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
+| [Connection quality](operations.md#compare-connection-quality) | The proxy records retries and terminal outcomes by input and observed exit. | Reports setup and transfer failures independently of routing decisions. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
 | [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |
 
@@ -129,7 +130,16 @@ A rename keeps the same link counters. Restarting the process, removing an entry
 [Domain analytics](../crates/proxy/src/analytics.rs) uses a shared in-memory list of at most 500 routes ordered by last use.
 Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
 The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
-The browser fetches rows only when the block is open. It persists no analytics data.
+The browser fetches only the selected view while the block is open. It persists no analytics data.
+
+Authenticated GET `/api/quality` returns the [connection summary](../crates/proxy/src/quality.rs).
+The existing analytics clear action resets both views. The quality list holds the 500 most recently updated input and exit pairs in memory.
+Domain eviction and the rolling 24-hour window do not affect these counters.
+Each observed socket contributes one final setup error or one terminal relay result, even if its task is cancelled.
+The HTTP listener starts observation after its source check. VPN observation starts after the proxy identifies a TCP frame.
+Unclassified frames, earlier listener rejections, DNS requests and private failover probes are excluded.
+The proxy stores no client identity, destination, credentials, payload or raw error text in this summary.
+The summary never changes candidate order, deadlines or retry eligibility.
 
 ## Optional WireGuard gateway
 
