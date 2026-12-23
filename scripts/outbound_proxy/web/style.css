@@ -112,6 +112,7 @@ dialog h2 { margin-bottom: 1rem; }
 #analytics-rows .exit { font-weight: 600; color: var(--accent); }
 #analytics-rows .failed { color: #a33324; font-weight: 600; }
 #analytics-rows time { display: block; font-size: .83rem; }
+#analytics-rows select { display: block; grid-column: 2; margin-top: .35rem; }
 #routing, #routing-dialog { overflow-wrap: anywhere; }
 .routing-actions, .routing-mode { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 .routing-mode { margin: 1rem 0; gap: .75rem; }
@@ -152,11 +153,7 @@ dialog h2 { margin-bottom: 1rem; }
 #routing-assignments label { display: flex; align-items: center; gap: .5rem; padding: .35rem; margin: 0; cursor: pointer; }
 #routing-assignments label:hover { background: #ebf4f1; }
 #routing-assignments input { margin: 0; flex-shrink: 0; }
-#routing-log { margin-top: 1rem; }
-#routing-log summary { cursor: pointer; font-weight: 600; }
-#routing-errors { max-height: 15rem; overflow: auto; padding: 0; list-style: none; }
-#routing-errors li { padding: .5rem 0; border-top: 1px solid var(--border); }
-#editor-profile, #routing-log select, #routing-form textarea, #profile-dns select { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
+#editor-profile, #routing-form textarea, #profile-dns select { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
   border-radius: .4rem; margin-bottom: 1rem; color: inherit; background: white; }
 #routing-form textarea { resize: vertical; margin: 0; }
 #profile-dns .dns-block { display: flex; align-items: center; gap: .5rem; margin-top: .65rem; }
