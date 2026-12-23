@@ -1345,7 +1345,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
     let browser = fixture("overview")?;
     check(
         &browser,
-        "Show each current profile choice, retries, empty profiles and DIRECT",
+        "Show profile choices instead of a global upstream while domain rules are on",
         r###"
         const original = window.fetch;
         upstreams = ["first", "second", "third"].map(name=>({name,host:name+".test",port:443}));
@@ -1361,8 +1361,10 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
           {name:"Empty",upstream:null,retry:false}
         ];
         window.fetch = async (path,opts) => {
-          if (path === "/api/routing") return Response.json({generation:"demo",routing:{enabled,profiles},
+          if (path === "/api/routing" && enabled === null) return Response.json({}, {status:503});
+          if (path === "/api/routing") return Response.json({generation:enabled ? "demo" : "off",routing:{enabled,profiles},
             upstreams:upstreams.map(u=>u.name),errors:[]});
+          if (path === "/api/health" && !enabled) return Response.json({rows:[]});
           if (path === "/api/health") return Response.json({generation:"demo",rows:[],choices:enabled && qa.forwarding ? choices : null});
           return original(path,opts);
         };
@@ -1370,8 +1372,8 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         await refresh();
         const exits = () => [...document.querySelectorAll("#profile-choices dd")].map(x=>x.textContent);
         if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
-            || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || $("#selected").textContent !== "first"
-            || !$("#selection-label").textContent.includes("Service checks") || !$(".preferred").textContent.includes("second")) return false;
+            || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || shown("#selected")
+            || shown("#selection-label") || !$(".preferred").textContent.includes("second")) return false;
         choices[0].upstream="first";
         await refreshHealth();
         if (exits()[0] !== "first" || !$(".preferred").textContent.includes("first")) return false;
@@ -1380,10 +1382,38 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         if (exits().length !== 3 || exits().includes("DIRECT")) return false;
         qa.forwarding=false;
         await refresh();
-        if (shown("#profile-choices") || $(".preferred").textContent) return false;
+        if (shown("#profile-choices") || shown("#selected") || $(".preferred").textContent) return false;
         enabled=false;
         await refresh();
-        return !shown("#profile-choices") && $("#selection-label").textContent === "Selected upstream" && !posts.length;
+        if (shown("#profile-choices") || !shown("#selected") || $("#selected").textContent !== "first"
+            || $("#selection-label").textContent !== "Selected upstream") return false;
+        $("#language").value = "ru";
+        $("#language").dispatchEvent(new Event("change"));
+        if (!await until(()=>!$("#panel").disabled && $("#selection-label").textContent === "Выбранный апстрим")) return false;
+        // Another tab enables rules before this tab reloads its routing snapshot.
+        enabled = qa.forwarding = true;
+        await refreshHealth();
+        if (shown("#selected") || shown("#profile-choices")) return false;
+        enabled = false;
+        await refresh();
+        if (!shown("#selected")) return false;
+        // A busy catalog can return profile rows without a verified generation.
+        const savedFetch = window.fetch;
+        window.fetch = async () => Response.json({rows:[{...upstreams[1],profile:"Work",rx_bytes:0,tx_bytes:0}]});
+        await refreshHealth();
+        if (shown("#selected")) return false;
+        window.fetch = async () => Response.json({}, {status:503});
+        await refreshHealth();
+        window.fetch = savedFetch;
+        if (shown("#selected")) return false;
+        await refresh();
+        if (!shown("#selected")) return false;
+        enabled = null;
+        await routingPanel.refresh();
+        if (shown("#selected") || shown("#profile-choices")) return false;
+        enabled = qa.forwarding = true;
+        await refresh();
+        return shown("#profile-choices") && !shown("#selected") && !shown("#selection-label") && !posts.length;
     "###,
     )
 }
