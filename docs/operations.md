@@ -133,6 +133,7 @@ With one member, there is no backup. A failure cannot select another profile. Gl
 
 With rules and forwarding on, check **First choice for new connections** under **Forwarding** or on the profile itself.
 **Overview** shows **Selected upstream** only when domain rules are off.
+If another tab enables rules, the next profile health update hides the previous selection. Click **Refresh status** to load the new choices.
 The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
 **Retry** means that every member has a known failure. The service can still try those members in priority order.
 **No upstream** means the profile has no members. **No data** means a current choice is unavailable.

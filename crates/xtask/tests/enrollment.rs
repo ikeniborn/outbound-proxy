@@ -1362,8 +1362,9 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         ];
         window.fetch = async (path,opts) => {
           if (path === "/api/routing" && enabled === null) return Response.json({}, {status:503});
-          if (path === "/api/routing") return Response.json({generation:"demo",routing:{enabled,profiles},
+          if (path === "/api/routing") return Response.json({generation:enabled ? "demo" : "off",routing:{enabled,profiles},
             upstreams:upstreams.map(u=>u.name),errors:[]});
+          if (path === "/api/health" && !enabled) return Response.json({rows:[]});
           if (path === "/api/health") return Response.json({generation:"demo",rows:[],choices:enabled && qa.forwarding ? choices : null});
           return original(path,opts);
         };
@@ -1389,6 +1390,24 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         $("#language").value = "ru";
         $("#language").dispatchEvent(new Event("change"));
         if (!await until(()=>!$("#panel").disabled && $("#selection-label").textContent === "Выбранный апстрим")) return false;
+        // Another tab enables rules before this tab reloads its routing snapshot.
+        enabled = qa.forwarding = true;
+        await refreshHealth();
+        if (shown("#selected") || shown("#profile-choices")) return false;
+        enabled = false;
+        await refresh();
+        if (!shown("#selected")) return false;
+        // A busy catalog can return profile rows without a verified generation.
+        const savedFetch = window.fetch;
+        window.fetch = async () => Response.json({rows:[{...upstreams[1],profile:"Work",rx_bytes:0,tx_bytes:0}]});
+        await refreshHealth();
+        if (shown("#selected")) return false;
+        window.fetch = async () => Response.json({}, {status:503});
+        await refreshHealth();
+        window.fetch = savedFetch;
+        if (shown("#selected")) return false;
+        await refresh();
+        if (!shown("#selected")) return false;
         enabled = null;
         await routingPanel.refresh();
         if (shown("#selected") || shown("#profile-choices")) return false;

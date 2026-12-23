@@ -1021,6 +1021,7 @@ const routingPanel = (() => {
   }
 
   let choices, healthGeneration;
+  let profileHealthSeen = false;
   function showChoices() {
     const rules = snapshot?.routing;
     // Profiles and health arrive independently. Even if names are identical,
@@ -1031,7 +1032,7 @@ const routingPanel = (() => {
       discardChecks();
       message(notice, t("Settings changed. Refresh status and try again."));
     }
-    el("overview-selection").hidden = rules?.enabled !== false;
+    el("overview-selection").hidden = rules?.enabled !== false || profileHealthSeen;
     el("failover-note").hidden = !rules?.enabled;
     const active = rules?.enabled && el("service-dot").classList.contains("online");
     el("profile-status").hidden = !active;
@@ -1078,7 +1079,7 @@ const routingPanel = (() => {
 
   async function load() {
     snapshot = null;
-    showChoices();
+    profileHealthSeen = false;
     clearChecks();
     el("routing-add").disabled = true;
     el("routing-content").hidden = true;
@@ -1246,6 +1247,9 @@ const routingPanel = (() => {
     refresh: load,
     generation: () => snapshot?.generation,
     updateChoices(next, rows, generation) {
+      // Only a new routing read can restore the global selection after a poll
+      // reports a generation or profile rows, even if the next poll fails.
+      if (rows && generation !== null) profileHealthSeen = true;
       healthGeneration = generation;
       choices = generation ? next : null;
       measurements = generation ? rows : null;
