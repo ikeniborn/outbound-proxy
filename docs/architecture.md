@@ -143,7 +143,8 @@ Shared addresses and possible hash collisions make the alias unsuitable for auth
 The panel polls the selected analytics report only while visible. It persists no analytics data.
 
 Authenticated GET `/api/quality` returns the [connection summary](../crates/proxy/src/quality.rs).
-The existing analytics clear action resets all three reports. The quality list holds the 500 most recently updated input and exit pairs in memory.
+The analytics clear action resets the client, domain and quality reports. The **Errors** view reads the independent log from GET `/api/routing`. Its DIRECT shortcut opens the profile editor with the same profile order and generation as the displayed log.
+The quality list holds the 500 most recently updated input and exit pairs in memory.
 Domain eviction and the rolling 24-hour window do not affect these counters.
 Each observed socket contributes one final setup error or one terminal relay result, even if its task is cancelled.
 The HTTP listener starts observation after its source check. VPN observation starts after the proxy identifies a TCP frame.

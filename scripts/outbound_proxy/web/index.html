@@ -106,11 +106,6 @@
           <small id="routing-unassigned" hidden></small>
           <small id="routing-priority">For each new connection, upstreams without known failures come first, in Priority order.
             Setup failures can try the next member. No working member means an error, never DIRECT. Use the arrows in Upstreams to change priority.</small>
-          <details id="routing-log">
-            <summary>Recent routing errors</summary>
-            <small>Last 100 errors since restart. Refresh profiles to update. Choose a profile to add a failed DIRECT domain.</small>
-            <ol id="routing-errors"></ol>
-          </details>
         </div>
       </section>
       <section class="card" id="analytics" data-screen="analytics" hidden aria-labelledby="analytics-title">
@@ -120,6 +115,7 @@
             <option value="clients">By client</option>
             <option value="attempts">Domain attempts</option>
             <option value="quality">Connection quality</option>
+            <option value="errors">Errors</option>
           </select>
         </div>
         <div id="analytics-details">
@@ -129,6 +125,7 @@
           </details>
           <small id="attempt-help" hidden>Last 24 hours, up to 500 routes. Retries count separately. Restarting clears the data.</small>
           <small id="quality-help" hidden>Since restart or clear, up to 500 input and exit pairs. Includes ended connections only. I/O errors identify the observed side, not the cause.</small>
+          <small id="error-help" hidden>Last 100 routing errors since restart, including VPN DNS. Choose a profile to add a failed DIRECT domain. Clearing analytics keeps this log.</small>
           <div class="routing-actions">
             <select id="analytics-client" aria-label="Client" autocomplete="off"></select>
             <input id="analytics-filter" type="search" autocomplete="off" spellcheck="false" aria-label="Filter routes" placeholder="Domain, input, profile or upstream">
@@ -149,7 +146,10 @@
           <p id="analytics-empty" role="status"></p>
           <div class="table-scroll" id="analytics-table">
             <table aria-labelledby="analytics-title">
-              <thead><tr id="quality-columns" hidden>
+              <thead><tr id="error-columns" hidden>
+                <th scope="col">Time</th><th scope="col">Input</th><th scope="col">Domain</th>
+                <th scope="col">Routing profile</th><th scope="col">Reason</th>
+              </tr><tr id="quality-columns" hidden>
                 <th scope="col">Input</th><th scope="col">Actual exit</th><th scope="col">Setup failures</th>
                 <th scope="col">Retry details</th><th scope="col">Transfer results</th>
                 <th scope="col">Transfer errors</th><th scope="col">Mean duration</th>
@@ -158,7 +158,7 @@
               <tbody id="analytics-rows"></tbody>
             </table>
           </div>
-          <small>Updates every 15 seconds while visible. VPN names can be hidden. DNS and health checks are excluded.</small>
+          <small id="analytics-help">Updates every 15 seconds while visible. VPN names can be hidden. DNS and health checks are excluded.</small>
         </div>
       </section>
       <div data-screen="vpn" hidden>
