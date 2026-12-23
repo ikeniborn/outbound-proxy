@@ -167,6 +167,7 @@ Published labels group connections from the same source address until the proxy 
 An unavailable source appears as **Unknown client**. A label cannot identify a person.
 
 The panel refreshes the selected report every 15 seconds while visible. Choose **Refresh** for an immediate update. Screen changes preserve the filter within the session.
+In **Errors**, the panel keeps the focused DIRECT selector in place while the profile list is current. Move focus out of the selector to see new rows on the next refresh.
 The client and route lists can evict different rows. Use **Domain attempts** for the overall picture.
 
 Each row groups a destination name, input (VPN, Published or Docker), profile and actual exit.

@@ -1277,16 +1277,24 @@ fn analytics_shows_routing_errors_from_the_current_profile_snapshot() -> Result 
         "Keep the separate error history and edit DIRECT domains using the displayed profiles",
         r###"
       const original = window.fetch;
-      const profile = {name:"New profile",domains:["example.org"],upstreams:[]};
+      const profile = {name:"New profile",domains:["example.org"],upstreams:["second"]};
+      const dns = {mode:"default",provider:null,domains:[],block_dot:false};
+      const provider = {protocol:"doh",tls_name:"resolver.example",addresses:["192.0.2.1"]};
       const failure = {time:42,source:"VPN DNS",host:"failed.test",profile:null,reason:"timeout"};
       let errors = [{...failure,source:"Published",profile:"<img src=x>",reason:"429 Too Many Requests"}, failure];
-      let delayed, status = 200;
+      let delayed, status = 200, generation = "new", releaseDns;
       window.fetch = async (path,opts) => {
         if (path === "/api/analytics/clients") return Response.json([]);
+        if (path === "/api/routing/dns") {
+          const query = JSON.parse(opts.body);
+          if (query.generation !== generation || query.name !== "second") throw new Error();
+          if (block) await new Promise(resolve => releaseDns = resolve);
+          return Response.json({...query,results:[{provider,elapsed_ms:12}]});
+        }
         if (path !== "/api/routing") return original(path,opts);
         if (opts.method !== "GET" || opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
         if (block) await new Promise(resolve => delayed = resolve);
-        return Response.json({generation:"new",routing:{enabled:false,profiles:[profile]},upstreams:[],errors}, {status});
+        return Response.json({generation,routing:{enabled:true,profiles:[profile]},upstreams:["second"],dns_default:dns,errors}, {status});
       };
       const view = $("#analytics-view");
       const rows = $("#analytics-rows");
@@ -1299,11 +1307,31 @@ fn analytics_shows_routing_errors_from_the_current_profile_snapshot() -> Result 
           || shown("#analytics-clear") || shown("#analytics-filter") || shown("#attempt-summary")
           || shown("#quality-summary") || shown("#analytics-help")) return false;
       const picker = rows.querySelector("select");
-      picker.selectedIndex = 1;
-      picker.onchange();
+      picker.focus();
+      errors = [failure];
+      await domainAnalytics.load();
+      if (document.activeElement !== picker || rows.rows.length !== 2) return false;
+      picker.blur();
+      await domainAnalytics.load();
+      if (rows.rows.length !== 1) return false;
+      const current = rows.querySelector("select");
+      current.selectedIndex = 1;
+      current.onchange();
       if (!$("#routing-dialog").open || $("#routing-name").value !== profile.name ||
           !$("#routing-domains").value.includes(failure.host)) return false;
+      click("#dns-test");
+      if (!await until(()=>shown("#dns-results button"))) return false;
+      block = true;
+      click("#dns-test");
+      if (!await until(()=>releaseDns)) return false;
+      block = false;
+      generation = "later";
+      await domainAnalytics.load();
+      releaseDns();
+      if (!await until(()=>!$("#dns-test").disabled) || shown("#dns-results button")
+          || !$("#dns-results").textContent.includes("Settings changed")) return false;
       click("#routing-cancel");
+      errors = [{...failure,profile:"Office",reason:"429 Too Many Requests"}];
       $("#language").value = "ru";
       $("#language").dispatchEvent(new Event("change"));
       if (!await until(()=>!$("#panel").disabled && rows.innerText.includes("429 Слишком много запросов"))

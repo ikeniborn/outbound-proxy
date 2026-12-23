@@ -700,7 +700,7 @@ const routingPanel = (() => {
   }
 
   // Keep the comparison and unsaved provider specific to one dialog and member.
-  function editDns(rules, generation, routing) {
+  function editDns(rules, {generation, routing}, currentSnapshot) {
     dnsSection.hidden = dnsSection.disabled = !rules;
     if (!rules) return () => [];
     el("dns-block").checked = rules.block_dot;
@@ -778,7 +778,7 @@ const routingPanel = (() => {
       try {
         const response = await request("/api/routing/dns", {generation, name: member});
         if (!current()) return;
-        if (snapshot?.generation !== generation || response.generation !== generation || response.name !== member) {
+        if (currentSnapshot()?.generation !== generation || response.generation !== generation || response.name !== member) {
           throw new Error(t("Settings changed. Refresh status and try again."));
         }
         results.replaceChildren();
@@ -1139,8 +1139,9 @@ const routingPanel = (() => {
     }
   }
 
-  function edit(index, host, source = snapshot) {
+  function edit(index, host, currentSnapshot = () => snapshot) {
     // Keep the profile order and generation from the view that opened the editor.
+    const source = currentSnapshot();
     const {generation, routing, upstreams, dns_default} = source;
     const profile = routing.profiles[index];
     el("routing-title").textContent = profile ? t("Edit profile") : t("Add profile");
@@ -1169,7 +1170,7 @@ const routingPanel = (() => {
       label.append(check, (i + 1) + ". " + upstream + move);
       fields.append(label);
     }
-    const readProviders = editDns(previousDns, generation, routing);
+    const readProviders = editDns(previousDns, source, currentSnapshot);
     el("routing-form").onsubmit = event => {
       event.preventDefault();
       if (dialog.inert) return;
@@ -1305,7 +1306,7 @@ const domainAnalytics = (() => {
         select.onchange = () => {
           const index = select.selectedIndex - 1;
           select.selectedIndex = 0;
-          if (index >= 0) routingPanel.edit(index, host, snapshot);
+          if (index >= 0 && snapshot === errorSnapshot) routingPanel.edit(index, host, () => errorSnapshot);
         };
         tr.cells[3].append(select);
       }
@@ -1408,6 +1409,9 @@ const domainAnalytics = (() => {
       else if (view.value === "errors") result = await (routing || request("/api/routing"));
       else result = await request(paths[view.value]);
       if (token !== revision) return;
+      // Keep an active DIRECT picker intact unless its profile list is obsolete.
+      if (view.value === "errors" && result.generation === errorSnapshot?.generation
+          && document.activeElement?.matches("#analytics-rows select")) return;
       let names = [];
       if (!reset && view.value === "clients" && result.some(row => row.client?.vpn != null)) {
         try {
