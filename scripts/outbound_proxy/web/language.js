@@ -86,7 +86,6 @@ const russian = {
   "Proxy controls": "Управление прокси",
   "First choice for new connections": "Первый выбор для новых подключений",
   "Availability can change during setup. See Domain analytics for actual routes.": "Доступность может измениться при подключении. Фактические маршруты видны в аналитике по доменам.",
-  "Global selection · Service checks": "Общий апстрим · Служебные проверки",
   "Other destinations": "Остальные адреса",
   "Retry {0} (all failed)": "Повтор через {0} (у всех были сбои)",
   "First choice: {0}": "Первый выбор — {0}",
