@@ -8,6 +8,32 @@ let busy = false;
 let healthTimer;
 let healthRows = [];
 let dockerEnabled;
+let activeScreen = "overview";
+
+function showScreen(next) {
+  if (next === activeScreen || !csrf || busy) return;
+  if (activeScreen === "analytics") domainAnalytics.pause();
+  if (activeScreen === "vpn") window.wireguard.leave();
+  if (activeScreen === "routing") routingPanel.clearChecks();
+  if (activeScreen === "upstreams") hideUri();
+  el("nav-" + activeScreen).removeAttribute("aria-current");
+  activeScreen = next;
+  const selected = el("nav-" + next);
+  selected.setAttribute("aria-current", "page");
+  for (const section of document.querySelectorAll("[data-screen]")) {
+    section.hidden = section.dataset.screen !== next;
+  }
+  if (document.activeElement !== selected) selected.focus({preventScroll:true});
+  window.scrollTo(0, 0);
+  restartHealthPoll();
+  if (next === "vpn") window.wireguard.refresh();
+  if (next === "analytics") domainAnalytics.load();
+}
+
+for (const button of el("navigation").querySelectorAll("button")) {
+  button.onclick = () => showScreen(button.dataset.view);
+}
+el("go-routing").onclick = () => showScreen("routing");
 
 const historyMs = 5 * 60 * 1000;
 const upstreamTraffic = new Map();
@@ -168,7 +194,7 @@ function checking(active, all = false) {
 async function refreshHealth() {
   const rows = healthRows;
   clearTimeout(healthTimer);
-  if (!csrf || !rows.length) return;
+  if (!csrf || !rows.length || !["overview", "routing", "upstreams"].includes(activeScreen)) return;
   if (document.hidden || el("editor").open) {
     healthTimer = setTimeout(refreshHealth, healthInterval);
     return;
@@ -279,6 +305,8 @@ function rowFor(entry, index, entries) {
   showHealth(cell, null);
   healthRows.push({entry, cell, button, select, remove, traffic, protocol});
   row.append(priority, name, endpoint, cell, traffic, actions);
+  const headers = el("catalog").querySelectorAll("thead th");
+  for (const [i, field] of [...row.cells].entries()) field.dataset.label = headers[i].textContent;
   return row;
 }
 
@@ -353,7 +381,8 @@ function draw(state, updatedUpstream) {
   routingPanel.updateChoices(null);
   checking(false);
   refreshHealth();
-  window.wireguard?.refresh(state, replaced);
+  if (activeScreen === "vpn") window.wireguard?.refresh(state, replaced);
+  if (activeScreen === "analytics" && !el("analytics-view").disabled) domainAnalytics.load();
   return routingPanel.refresh();
 }
 
@@ -1226,8 +1255,9 @@ const routingPanel = (() => {
 })();
 
 const domainAnalytics = (() => {
-  const toggle = el("analytics-toggle");
-  const details = el("analytics-details");
+  const client = el("analytics-client");
+  let selectedClient = "";
+  let devices = new Map();
   const filter = el("analytics-filter");
   const view = el("analytics-view");
   const clear = el("analytics-clear");
@@ -1275,13 +1305,15 @@ const domainAnalytics = (() => {
   }
 
   function render() {
-    toggle.textContent = details.hidden ? t("Show") : t("Hide");
-    toggle.setAttribute("aria-expanded", String(!details.hidden));
+    const clients = view.value === "clients";
+    client.hidden = el("client-column").hidden = el("client-help").hidden = !clients;
     const quality = view.value === "quality";
-    for (const part of ["columns", "summary", "help"]) {
+    el("quality-help").hidden = !quality;
+    for (const part of ["columns", "summary"]) {
       el("quality-" + part).hidden = !quality;
       el("attempt-" + part).hidden = quality;
     }
+    el("attempt-help").hidden = view.value !== "attempts";
     filter.hidden = quality;
     const body = el("analytics-rows");
     body.replaceChildren();
@@ -1292,9 +1324,29 @@ const domainAnalytics = (() => {
     el("analytics-empty").textContent = rows.length ? t("No matching routes.") : t("No traffic recorded yet.");
   }
 
+  function clientKey(row) {
+    return row.client?.vpn != null ? "vpn-" + row.client.vpn : row.client?.published || "unknown";
+  }
+
+  function clientLabel(row) {
+    const id = row.client?.vpn;
+    if (id != null) return devices.has(id) ? devices.get(id) + " · VPN #" + id : t("VPN #{0} · unavailable", id);
+    return row.client?.published ? "Published · " + row.client.published : t("Unknown client");
+  }
+
+  function renderClients() {
+    const labels = new Map(rows.map(row => [clientKey(row), clientLabel(row)]));
+    if (selectedClient && !labels.has(selectedClient)) labels.set(selectedClient, t("Unavailable"));
+    client.replaceChildren(new Option(t("All clients"), ""));
+    for (const [key, label] of [...labels].sort((a,b) => a[1].localeCompare(b[1]))) {
+      client.add(new Option(label, key));
+    }
+    client.value = selectedClient;
+  }
+
   function renderAttempts(body) {
     const query = filter.value.trim().toLowerCase();
-    const headers = [...el("attempt-columns").cells].map(cell => cell.textContent);
+    const headers = [...el("attempt-columns").cells].filter(cell => !cell.hidden).map(cell => cell.textContent);
     const domains = new Set();
     let successes = 0, failures = 0;
     const date = new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle:"short", timeStyle:"medium"});
@@ -1302,6 +1354,10 @@ const domainAnalytics = (() => {
       const fields = [row.host || t("Unknown name"), t(row.source),
         row.profile || (row.upstream ? t("Global selection") : "—"),
         row.upstream ? t("Via {0}", row.upstream) : (row.profile ? t("No upstream") : "DIRECT")];
+      if (view.value === "clients") {
+        if (selectedClient && selectedClient !== clientKey(row)) continue;
+        fields.splice(1, 0, clientLabel(row));
+      }
       if (query && !fields.some(value => value.toLowerCase().includes(query))) continue;
       if (row.host) domains.add(row.host);
       successes += row.successes;
@@ -1312,11 +1368,12 @@ const domainAnalytics = (() => {
         cell.dataset.label = headers[i];
         cell.textContent = value;
       }
-      tr.cells[5].classList.toggle("failed", row.failures > 0);
+      tr.cells[fields.length - 1].className = "exit";
+      tr.cells[fields.length + 1].classList.toggle("failed", row.failures > 0);
       const time = document.createElement("time");
       time.textContent = date.format(row.last_seen * 1000);
       const last = tr.insertCell();
-      last.dataset.label = headers[6];
+      last.dataset.label = headers.at(-1);
       last.append(time);
     }
     el("analytics-domains").textContent = domains.size;
@@ -1326,21 +1383,37 @@ const domainAnalytics = (() => {
 
   async function load(reset = false) {
     clearTimeout(timer);
-    if (!csrf || document.hidden || details.hidden) return;
+    if (!csrf || document.hidden || activeScreen !== "analytics") return;
     const token = ++revision;
     refresh.disabled = clear.disabled = true;
     view.disabled = reset;
     error.hidden = true;
     try {
-      const path = !reset && view.value === "quality" ? "/api/quality" : "/api/analytics";
-      const result = await request(path, reset ? {clear: true} : undefined);
+      const paths = {clients:"/api/analytics/clients", attempts:"/api/analytics", quality:"/api/quality"};
+      const result = reset ? await request("/api/analytics", {clear:true}) : await request(paths[view.value]);
       if (token !== revision) return;
-      rows = reset || document.hidden ? [] : result;
+      let names = [];
+      if (!reset && view.value === "clients" && result.some(row => row.client?.vpn != null)) {
+        try {
+          const vpn = await request("/api/wireguard");
+          if (vpn.available) names = vpn.status.devices.map(device => [device.id, device.name]);
+        } catch (failure) {
+          if (!csrf) throw failure;
+          // Keep the device number if the gateway is offline.
+        }
+      }
+      if (token !== revision) return;
+      if (reset) selectedClient = filter.value = "";
+      rows = reset ? [] : result;
+      devices = new Map(names);
+      if (view.value === "clients") renderClients();
       render();
     } catch (failure) {
       if (!csrf) return notice(t(failure.message), true);
       if (token !== revision) return;
       rows = [];
+      devices.clear();
+      renderClients();
       render();
       el("analytics-empty").hidden = true;
       error.hidden = false;
@@ -1354,41 +1427,45 @@ const domainAnalytics = (() => {
     }
   }
 
-  function close() {
+  function pause() {
     revision++;
     clearTimeout(timer);
-    filter.value = "";
-    view.value = "attempts";
     rows = [];
-    details.hidden = true;
+    devices.clear();
+    client.replaceChildren();
     error.hidden = true;
+    refresh.disabled = view.disabled = false;
+    clear.disabled = true;
     render();
   }
 
-  toggle.onclick = () => {
-    if (!details.hidden) return close();
-    details.hidden = false;
-    render();
+  function close() {
+    selectedClient = filter.value = "";
+    view.value = "clients";
+    pause();
+  }
+
+  view.onchange = () => {
+    pause();
     load();
   };
-  view.onchange = () => {
-    rows = [];
+  client.onchange = () => {
+    selectedClient = client.value;
     render();
-    load();
   };
   filter.oninput = render;
   refresh.onclick = () => load();
   clear.onclick = () => {
-    if (window.confirm(t("Clear domain attempts and connection quality, including hidden rows?"))) load(true);
+    if (window.confirm(t("Clear client data, domain attempts and connection quality, including hidden rows?"))) load(true);
   };
-  el("language").addEventListener("change", render);
+  el("language").addEventListener("change", () => {
+    if (view.value === "clients" && activeScreen === "analytics") renderClients();
+    render();
+  });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      clearTimeout(timer);
-      rows = [];
-      render();
-    } else if (!refresh.disabled) load();
+    if (document.hidden) pause();
+    else load();
   });
   window.addEventListener("pagehide", close);
-  return {close};
+  return {close, pause, load};
 })();

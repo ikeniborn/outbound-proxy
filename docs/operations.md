@@ -48,6 +48,11 @@ The panel uses an HTTP-only cookie and a CSRF token. Sessions expire after 1,800
 A new session can evict an older one at the 256-session limit.
 The panel remains available when forwarding is disabled. The upstream list's **Check** buttons queue health measurements without selecting a route.
 
+Use **Overview** for forwarding controls and the first upstream choice per profile. Service status and **Refresh status** remain available across screens.
+Open **Routing** for profiles and DNS, **Upstreams** for the catalog, and **VPN** for WireGuard devices.
+Open **Settings** for listeners, automatic failover and the Docker bridge. Open **Analytics** for client routes, totals or connection quality.
+Use Tab and Enter or Space to switch screens. Changing screens does not apply settings.
+
 The separate [profile internet check](#check-internet-for-a-profile) uses the first choice of one active profile.
 
 Select **English** or **Русский** in the header. The browser stores only the language preference for this feature.
@@ -146,10 +151,18 @@ To return published endpoints and Docker clients to the selected upstream, click
 
 ## Read domain analytics
 
-1. Open **Domain analytics** and choose **Show**. The panel refreshes every 15 seconds while visible.
-2. In **Domain attempts**, enter a domain, input, profile or upstream in the filter. The totals reflect the visible rows. Unknown names do not increase the domain count.
-3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The time uses the browser's local clock settings.
-4. To discard all rows, choose **Clear analytics** and confirm. This clears both views, including hidden rows. The separate routing error log remains available.
+1. Open **Analytics**. **By client** shows VPN and Published attempts. Select a client or search by label and domain.
+2. Select **Domain attempts** for independent route totals across VPN, Published and Docker. Use the search field for a domain, input, profile or upstream.
+3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The totals reflect visible rows. Unknown names do not increase the domain count.
+4. To discard all three reports, choose **Clear analytics** and confirm. This includes hidden rows. The separate routing error log remains available.
+
+VPN labels show the current device name and its numeric ID. If the device was removed or the gateway is unavailable, use the number.
+Replacing a key on the same device preserves its ID. Recreating a device with the same name assigns a new ID.
+Published labels group connections from the same source address until the proxy restarts. A shared address can represent multiple devices.
+An unavailable source appears as **Unknown client**. A label cannot identify a person.
+
+The panel refreshes the selected report every 15 seconds while visible. Screen changes preserve the filter within the session.
+The client and route lists can evict different rows. Use **Domain attempts** for the overall picture.
 
 Each row groups a destination name, input (VPN, Published or Docker), profile and actual exit.
 If setup fails through one upstream and succeeds through a backup, the first row records an error and the backup records a success.
@@ -160,15 +173,15 @@ Counts cover completed setup attempts for VPN TCP and CONNECT, and responses or 
 A refused tunnel, a setup failure or HTTP 403, 407 or 5xx counts as an error. Success does not guarantee a completed download.
 DNS, health checks and internal probes are excluded. Hidden or missing VPN names appear as **Unknown name**.
 
-**Anyone with panel access can see recent destinations.** Keep access private.
-The service collects data even when the block is closed. It keeps up to 500 recently used routes in memory for a rolling 24 hours.
+**Anyone with panel access can see recent destinations and client labels.** Keep access private.
+Collection continues when the panel is closed. Each domain report holds up to 500 recently used combinations in memory for a rolling 24 hours.
 Counts expire by minute, including on active routes. New routes can evict older ones sooner. A service restart clears all rows.
-Analytics excludes request paths, query strings, credentials, headers, payloads and device identifiers.
+Analytics excludes request paths, query strings, credentials, headers, payloads, client IP addresses and WireGuard keys.
 
 ## Compare connection quality
 
-Open **Domain analytics → Show → Connection quality**. Compare exits for the same input and similar traffic volumes.
-Switch back to **Domain attempts** to inspect individual destinations. The domain filter applies only to that view.
+Open **Analytics → Connection quality**. Compare exits for the same input and similar traffic volumes.
+Switch back to **Domain attempts** to inspect individual destinations. Both domain views share the search field.
 
 | Signal | Interpretation |
 |---|---|

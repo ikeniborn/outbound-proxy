@@ -135,10 +135,15 @@ A rename keeps the same link counters. Restarting the process, removing an entry
 [Domain analytics](../crates/proxy/src/analytics.rs) uses a shared in-memory list of at most 500 routes ordered by last use.
 Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
 The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
-The browser fetches only the selected view while the block is open. It persists no analytics data.
+Authenticated GET `/api/analytics/clients` reads a separate list of up to 500 VPN and Published client routes with the same expiry rules.
+Both lists update under one lock. Eviction from one list leaves the other intact. Docker contributes only to the route totals.
+VPN uses the admitted device ID. The panel joins names by ID from the authenticated WireGuard status and falls back to numbers.
+Published uses a 64-bit alias from a process-local randomized hash of the TCP peer address. Ports and forwarding headers do not affect it.
+Shared addresses and possible hash collisions make the alias unsuitable for authentication or access control.
+The panel polls the selected analytics report only while visible. It persists no analytics data.
 
 Authenticated GET `/api/quality` returns the [connection summary](../crates/proxy/src/quality.rs).
-The existing analytics clear action resets both views. The quality list holds the 500 most recently updated input and exit pairs in memory.
+The existing analytics clear action resets all three reports. The quality list holds the 500 most recently updated input and exit pairs in memory.
 Domain eviction and the rolling 24-hour window do not affect these counters.
 Each observed socket contributes one final setup error or one terminal relay result, even if its task is cancelled.
 The HTTP listener starts observation after its source check. VPN observation starts after the proxy identifies a TCP frame.

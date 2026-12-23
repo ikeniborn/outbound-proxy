@@ -271,6 +271,14 @@ impl Browser {
         })
     }
 
+    pub(crate) fn screen(&self, screen: &str) -> Result {
+        // Upgrade tests also exercise a release with a single scrolling panel.
+        if self.execute("return !!document.querySelector('#navigation')", json!([]))? == true {
+            self.click(&format!("#nav-{screen}"))?;
+        }
+        Ok(())
+    }
+
     fn click(&self, selector: &str) -> Result {
         let clicked=self.execute("const el=document.querySelector(arguments[0]); if (!el || el.disabled) return false; el.click(); return true;",json!([selector]))?;
         require(clicked == true, "Missing or disabled panel action")?;
@@ -333,6 +341,7 @@ impl Browser {
 
     fn visit(&self) -> Result<Value> {
         self.navigate()?;
+        self.screen("settings")?;
         self.until("local panel","!document.querySelector('#panel').hidden && document.querySelector('#enabled').textContent==='Disabled' && document.querySelector('#empty').hidden===false")?;
         self.until(
             "published forwarding endpoint",
@@ -363,6 +372,7 @@ impl Browser {
         )?;
         self.click("#failover")?;
         self.check_reload()?;
+        self.screen("settings")?;
         self.click("#failover")?;
         for (header, route) in [
             ("Host: bad.invalid", "api/session"),
@@ -396,6 +406,7 @@ impl Browser {
             ])?;
             require(code == "403", "Invalid management origin or host accepted")?;
         }
+        self.screen("upstreams")?;
         let mut probes = fixture.probes();
         for (edit, name, uri, n) in [
             (false, "first", FIRST, 0),
@@ -432,6 +443,7 @@ impl Browser {
             "Measurement changed selection or CLI view",
         )?;
         self.click(r#"[aria-label="Select first"]"#)?;
+        self.screen("overview")?;
         self.click("#enable")?;
         let mut state = self.api("/api/state", None, true, 200)?;
         require(
@@ -722,7 +734,9 @@ pub(crate) fn site(id: &str, fixture: &Fixture) -> Result {
     browser.navigate()?;
     browser.until("active route and client","document.querySelector('#selected').textContent==='first' && document.querySelector('#members').textContent.includes('qa-client')")?;
     let prior = browser.api("/api/state", None, true, 200)?;
+    browser.screen("settings")?;
     browser.inventory_refresh(&prior["bridge"]["members"])?;
+    browser.screen("upstreams")?;
     browser.manual(fixture, fixture.probes())?;
     let after = browser.api("/api/state", None, true, 200)?;
     require(

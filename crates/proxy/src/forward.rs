@@ -456,6 +456,14 @@ async fn serve(
         }
     };
     *last.lock().unwrap() = Instant::now();
+    let source = routing.map_or("", |r| r.source);
+    let client = if source == "Published" {
+        tcp.peer_addr()
+            .ok()
+            .map(|addr| transport.analytics.published(addr.ip()))
+    } else {
+        None
+    };
     let stream = Client {
         stream: tcp,
         buffered,
@@ -476,7 +484,8 @@ async fn serve(
             .filter(|_| enabled.is_none())
             .map(|_| transport.channels.current_name(entry));
         let mut attempt = crate::analytics::Attempt {
-            source: routing.map_or("", |r| r.source),
+            source,
+            client,
             host: &host,
             profile,
             upstream: selected.as_deref(),
