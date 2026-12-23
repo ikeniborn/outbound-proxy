@@ -1031,8 +1031,7 @@ const routingPanel = (() => {
       discardChecks();
       message(notice, t("Settings changed. Refresh status and try again."));
     }
-    el("selection-label").textContent = rules?.enabled ? t("Global selection · Service checks")
-      : rules ? t("Selected upstream") : t("Global selection");
+    el("overview-selection").hidden = rules?.enabled !== false;
     el("failover-note").hidden = !rules?.enabled;
     const active = rules?.enabled && el("service-dot").classList.contains("online");
     el("profile-status").hidden = !active;
@@ -1079,6 +1078,7 @@ const routingPanel = (() => {
 
   async function load() {
     snapshot = null;
+    showChoices();
     clearChecks();
     el("routing-add").disabled = true;
     el("routing-content").hidden = true;
