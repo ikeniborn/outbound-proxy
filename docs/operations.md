@@ -139,7 +139,7 @@ The panel refreshes the choice with availability data. It uses the service's cur
 **No upstream** means the profile has no members. **No data** means a current choice is unavailable.
 VPN DNS uses this order for every matching question. Use **Check upstreams** for all members. Use **Check internet** for the first choice and its exit IP. The global selection still handles automatic failover probes. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
 
-Open **Recent routing errors** in **Routing profiles**. The authenticated panel shows up to 100 recent failures, including the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429. For a failed DIRECT domain, choose a profile in the log and save. Check the existing members and their availability for a failed profile. Choose **Refresh profiles** to update the log. A service restart clears it. It excludes request paths, bodies, headers and credentials.
+To investigate a failed route or add a failed DIRECT domain to a profile, open [**Analytics → Errors**](#read-domain-analytics).
 
 **DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
 
@@ -156,14 +156,17 @@ To return published endpoints and Docker clients to the selected upstream, click
 1. Open **Analytics**. **By client** shows VPN and Published attempts. Select a client or search by label and domain.
 2. Select **Domain attempts** for independent route totals across VPN, Published and Docker. Use the search field for a domain, input, profile or upstream.
 3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The totals reflect visible rows. Unknown names do not increase the domain count.
-4. To discard all three reports, choose **Clear analytics** and confirm. This includes hidden rows. The separate routing error log remains available.
+4. Select **Errors** to inspect up to 100 recent routing failures since restart, including VPN DNS failures. Each entry shows the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429.
+5. For a failed DIRECT domain, choose a profile in the row, review the domain in the editor and save. For a failed profile, check its members and their availability in **Routing**.
+
+**Clear analytics** is available in the three statistical reports. It clears client data, domain attempts and connection quality, including hidden rows, after confirmation. The separate error log survives this action. A service restart clears the log.
 
 VPN labels show the current device name and its numeric ID. If the device was removed or the gateway is unavailable, use the number.
 Replacing a key on the same device preserves its ID. Recreating a device with the same name assigns a new ID.
 Published labels group connections from the same source address until the proxy restarts. A shared address can represent multiple devices.
 An unavailable source appears as **Unknown client**. A label cannot identify a person.
 
-The panel refreshes the selected report every 15 seconds while visible. Screen changes preserve the filter within the session.
+The panel refreshes the selected report every 15 seconds while visible. Choose **Refresh** for an immediate update. Screen changes preserve the filter within the session.
 The client and route lists can evict different rows. Use **Domain attempts** for the overall picture.
 
 Each row groups a destination name, input (VPN, Published or Docker), profile and actual exit.
@@ -173,7 +176,7 @@ If setup fails through one upstream and succeeds through a backup, the first row
 
 Counts cover completed setup attempts for VPN TCP and CONNECT, and responses or forwarding errors for ordinary HTTP.
 A refused tunnel, a setup failure or HTTP 403, 407 or 5xx counts as an error. Success does not guarantee a completed download.
-DNS, health checks and internal probes are excluded. Hidden or missing VPN names appear as **Unknown name**.
+Attempt counts exclude DNS, health checks and internal probes. Hidden or missing VPN names appear as **Unknown name**.
 
 **Anyone with panel access can see recent destinations and client labels.** Keep access private.
 Collection continues when the panel is closed. Each domain report holds up to 500 recently used combinations in memory for a rolling 24 hours.
@@ -318,7 +321,7 @@ Existing members without an individual selection keep the saved profile policy, 
 
 VPN DNS and the later TCP connection make separate decisions. Availability changes can select different members. A hidden or different TLS name can select a different profile.
 
-An empty or exhausted active profile fails the query. A refused CONNECT stops the attempt. Check **Recent routing errors** for VPN DNS failures. Domain analytics excludes DNS queries.
+An empty or exhausted active profile fails the query. A refused CONNECT stops the attempt. Check **Analytics → Errors** for VPN DNS failures. Domain attempts exclude DNS queries.
 Changing active DNS settings closes VPN streams and pooled DNS connections. Ordinary HTTP proxy connections stay open. Devices keep their existing keys and VPN DNS address.
 
 Provider requests use fresh encrypted connections. On transport or verification failure the proxy can try another listed address in order.
@@ -418,7 +421,7 @@ The gateway cannot enforce policy on a disconnected client or traffic the client
 
 After an interrupted transfer, the client must reconnect. The proxy does not replay a request or resume a stream.
 To check video recovery, record the stall time and playback position. Check whether playback resumes without a manual retry.
-Compare **Recent routing errors** with **Domain attempts** and **Connection quality** for VPN before restarting the service.
+In **Analytics**, compare **Errors** with **Domain attempts** and **Connection quality** for VPN before restarting the service.
 A successful new connection alone cannot confirm that playback resumed.
 
 ## Read upstream availability

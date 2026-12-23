@@ -382,8 +382,9 @@ function draw(state, updatedUpstream) {
   checking(false);
   refreshHealth();
   if (activeScreen === "vpn") window.wireguard?.refresh(state, replaced);
-  if (activeScreen === "analytics" && !el("analytics-view").disabled) domainAnalytics.load();
-  return routingPanel.refresh();
+  const routing = request("/api/routing");
+  if (activeScreen === "analytics" && !el("analytics-view").disabled) domainAnalytics.load(false, routing);
+  return routingPanel.refresh(routing);
 }
 
 async function refresh() {
@@ -672,7 +673,6 @@ const routingPanel = (() => {
   const domains = el("routing-domains");
   const testDomain = el("routing-check-domain");
   const defaultDomain = "example.com";
-  const log = el("routing-errors");
   let snapshot;
 
   const mode = el("dns-mode");
@@ -815,29 +815,6 @@ const routingPanel = (() => {
   function message(target, text) {
     target.textContent = text;
     target.hidden = !text;
-  }
-
-  function showLog(errors) {
-    log.replaceChildren();
-    if (!errors.length) log.textContent = t("No recent errors.");
-    for (const {time, source, host, profile, reason} of errors) {
-      const item = document.createElement("li");
-      const date = new Date(time * 1000).toLocaleString(document.documentElement.lang);
-      item.textContent = [date, source, host || t("Unknown"), profile || "DIRECT", t(reason)].join(" · ");
-      if (!profile && /[a-z]/i.test(host.split(".").at(-1)) && snapshot.routing.profiles.length) {
-        const select = document.createElement("select");
-        select.setAttribute("aria-label", t("Add {0} to a profile", host));
-        select.add(new Option(t("Add to profile…"), ""));
-        for (const p of snapshot.routing.profiles) select.add(new Option(p.name));
-        select.onchange = () => {
-          const index = select.selectedIndex - 1;
-          select.selectedIndex = 0;
-          if (index >= 0) edit(index, host);
-        };
-        item.append(select);
-      }
-      log.append(item);
-    }
   }
 
   let checkingProfile, checkExpiry;
@@ -1077,7 +1054,7 @@ const routingPanel = (() => {
     }
   }
 
-  async function load() {
+  async function load(response = request("/api/routing")) {
     snapshot = null;
     profileHealthSeen = false;
     clearChecks();
@@ -1085,8 +1062,8 @@ const routingPanel = (() => {
     el("routing-content").hidden = true;
     message(notice, "");
     try {
-      snapshot = await request("/api/routing");
-      const {routing, upstreams, errors} = snapshot;
+      snapshot = await response;
+      const {routing, upstreams} = snapshot;
       const free = upstreams.filter(u => !owner(routing, u));
       enabled.disabled = !routing.enabled && (!routing.profiles.length || free.length > 0);
       enabled.textContent = routing.enabled ? t("Domain rules on") : t("Domain rules off");
@@ -1101,7 +1078,6 @@ const routingPanel = (() => {
       showChoices();
       el("routing-priority").hidden = !routing.profiles.length;
       el("routing-add").disabled = routing.profiles.length >= 32;
-      showLog(errors);
       el("routing-content").hidden = false;
     } catch (failure) {
       if (!csrf) throw failure;
@@ -1118,8 +1094,8 @@ const routingPanel = (() => {
         await refresh();
       } catch (failure) {
         const text = failure.status === 409
-          ? t("Settings changed. Cancel and select Refresh profiles to see the latest version.")
-          : failure.message || t("Could not confirm the save. Select Refresh profiles to check.");
+          ? t("Settings changed. Cancel and select Refresh status to see the latest version.")
+          : failure.message || t("Could not confirm the save. Select Refresh status to check.");
         message(dialog.open ? error : notice, text);
       } finally {
         dialog.inert = false;
@@ -1163,14 +1139,14 @@ const routingPanel = (() => {
     }
   }
 
-  function edit(index, host) {
-    // A delayed refresh can replace the panel snapshot while this dialog is open.
-    const {generation, routing, upstreams} = snapshot;
+  function edit(index, host, source = snapshot) {
+    // Keep the profile order and generation from the view that opened the editor.
+    const {generation, routing, upstreams, dns_default} = source;
     const profile = routing.profiles[index];
     el("routing-title").textContent = profile ? t("Edit profile") : t("Add profile");
     name.value = profile?.name || "";
     testDomain.value = profile?.check_domain ?? defaultDomain;
-    const previousDns = snapshot.dns_default && (profile?.dns ?? snapshot.dns_default);
+    const previousDns = dns_default && (profile?.dns ?? dns_default);
     const saved = new Map(profile?.domains.map(rule => [display(rule), rule]));
     domains.value = [...saved.keys(), host].filter(Boolean).join("\n");
     message(error, "");
@@ -1244,6 +1220,7 @@ const routingPanel = (() => {
   window.addEventListener("pagehide", () => { dialog.close(); clearChecks(); });
   return {
     clearChecks,
+    edit,
     refresh: load,
     generation: () => snapshot?.generation,
     updateChoices(next, rows, generation) {
@@ -1268,6 +1245,7 @@ const domainAnalytics = (() => {
   const refresh = el("analytics-refresh");
   const error = el("analytics-error");
   let rows = [];
+  let errorSnapshot;
   let timer, revision = 0;
 
   const reasons = {
@@ -1308,24 +1286,55 @@ const domainAnalytics = (() => {
     el("quality-errors").textContent = errors;
   }
 
+  function renderErrors(body, snapshot) {
+    const headers = [...el("error-columns").cells].map(cell => cell.textContent);
+    const date = new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle:"short", timeStyle:"medium"});
+    for (const {time, source, host, profile, reason} of rows) {
+      const tr = body.insertRow();
+      const values = [date.format(time * 1000), t(source), host || t("Unknown"), profile || "DIRECT", t(reason)];
+      for (const [i, value] of values.entries()) {
+        const cell = tr.insertCell();
+        cell.dataset.label = headers[i];
+        cell.textContent = value;
+      }
+      if (!profile && /[a-z]/i.test(host.split(".").at(-1)) && snapshot.routing.profiles.length) {
+        const select = document.createElement("select");
+        select.setAttribute("aria-label", t("Add {0} to a profile", host));
+        select.add(new Option(t("Add to profile…"), ""));
+        for (const p of snapshot.routing.profiles) select.add(new Option(p.name));
+        select.onchange = () => {
+          const index = select.selectedIndex - 1;
+          select.selectedIndex = 0;
+          if (index >= 0) routingPanel.edit(index, host, snapshot);
+        };
+        tr.cells[3].append(select);
+      }
+    }
+  }
+
   function render() {
     const clients = view.value === "clients";
     client.hidden = el("client-column").hidden = el("client-help").hidden = !clients;
     const quality = view.value === "quality";
+    const errors = view.value === "errors";
+    el("error-help").hidden = el("error-columns").hidden = !errors;
+    clear.hidden = el("analytics-help").hidden = errors;
     el("quality-help").hidden = !quality;
     for (const part of ["columns", "summary"]) {
       el("quality-" + part).hidden = !quality;
-      el("attempt-" + part).hidden = quality;
+      el("attempt-" + part).hidden = quality || errors;
     }
     el("attempt-help").hidden = view.value !== "attempts";
-    filter.hidden = quality;
+    filter.hidden = quality || errors;
     const body = el("analytics-rows");
     body.replaceChildren();
-    if (quality) renderQuality(body);
+    if (errors) renderErrors(body, errorSnapshot);
+    else if (quality) renderQuality(body);
     else renderAttempts(body);
     el("analytics-table").hidden = !body.rows.length;
     el("analytics-empty").hidden = body.rows.length > 0;
-    el("analytics-empty").textContent = rows.length ? t("No matching routes.") : t("No traffic recorded yet.");
+    el("analytics-empty").textContent = errors ? t("No recent errors.")
+      : rows.length ? t("No matching routes.") : t("No traffic recorded yet.");
   }
 
   function clientKey(row) {
@@ -1385,7 +1394,7 @@ const domainAnalytics = (() => {
     el("analytics-failed").textContent = failures;
   }
 
-  async function load(reset = false) {
+  async function load(reset = false, routing) {
     clearTimeout(timer);
     if (!csrf || document.hidden || activeScreen !== "analytics") return;
     const token = ++revision;
@@ -1394,7 +1403,10 @@ const domainAnalytics = (() => {
     error.hidden = true;
     try {
       const paths = {clients:"/api/analytics/clients", attempts:"/api/analytics", quality:"/api/quality"};
-      const result = reset ? await request("/api/analytics", {clear:true}) : await request(paths[view.value]);
+      let result;
+      if (reset) result = await request("/api/analytics", {clear:true});
+      else if (view.value === "errors") result = await (routing || request("/api/routing"));
+      else result = await request(paths[view.value]);
       if (token !== revision) return;
       let names = [];
       if (!reset && view.value === "clients" && result.some(row => row.client?.vpn != null)) {
@@ -1408,7 +1420,8 @@ const domainAnalytics = (() => {
       }
       if (token !== revision) return;
       if (reset) selectedClient = filter.value = "";
-      rows = reset ? [] : result;
+      errorSnapshot = view.value === "errors" ? result : null;
+      rows = reset ? [] : errorSnapshot?.errors ?? result;
       devices = new Map(names);
       if (view.value === "clients") renderClients();
       render();
@@ -1416,6 +1429,7 @@ const domainAnalytics = (() => {
       if (!csrf) return notice(t(failure.message), true);
       if (token !== revision) return;
       rows = [];
+      errorSnapshot = null;
       devices.clear();
       renderClients();
       render();
@@ -1425,7 +1439,7 @@ const domainAnalytics = (() => {
     } finally {
       if (token === revision) {
         refresh.disabled = view.disabled = false;
-        clear.disabled = !rows.length;
+        clear.disabled = clear.hidden || !rows.length;
         timer = setTimeout(() => load(), 15000);
       }
     }
@@ -1435,12 +1449,14 @@ const domainAnalytics = (() => {
     revision++;
     clearTimeout(timer);
     rows = [];
+    errorSnapshot = null;
     devices.clear();
     client.replaceChildren();
     error.hidden = true;
     refresh.disabled = view.disabled = false;
     clear.disabled = true;
     render();
+    el("analytics-empty").hidden = true;
   }
 
   function close() {

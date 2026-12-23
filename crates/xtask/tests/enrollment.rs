@@ -998,14 +998,20 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         if (domains.value !== "*.com\n*.ai\n*.kz\n*.telegram.org") return false;
         domains.value = "unsaved.test";
         click("#routing-cancel");
-        click("#routing-log summary");
-        const log = $("#routing-errors select");
+        if ($("#routing-log") || $("#routing-errors")) return false;
+        click("#nav-analytics");
+        $("#analytics-view").value = "errors";
+        $("#analytics-view").dispatchEvent(new Event("change"));
+        if (!await until(()=>shown("#analytics-rows select"))) return false;
+        const log = $("#analytics-rows select");
         log.selectedIndex = 2;
         log.onchange();
         if (!domains.value.includes("failed.test") || domains.value.includes("unsaved")) return false;
         $("#routing-name").value = "Renamed";
         domains.value += "\n*";
-        if (!await save() || settings.routing.profiles[1].name !== "Renamed") return false;
+        if (!await save() || settings.routing.profiles[1].name !== "Renamed"
+            || !settings.routing.profiles[1].domains.includes("failed.test")) return false;
+        click("#nav-routing");
         edit(0);
         if (domains.value !== "*.ru" || !rejected("*", "Duplicate domain *")) return false;
         click("#routing-cancel");
@@ -1256,6 +1262,70 @@ fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
         )?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn analytics_shows_routing_errors_from_the_current_profile_snapshot() -> Result {
+    let browser = fixture("overview")?;
+    browser.cdp(
+        "Emulation.setDeviceMetricsOverride",
+        json!({"width":320,"height":777,"deviceScaleFactor":1,"mobile":false}),
+    )?;
+    check(
+        &browser,
+        "Keep the separate error history and edit DIRECT domains using the displayed profiles",
+        r###"
+      const original = window.fetch;
+      const profile = {name:"New profile",domains:["example.org"],upstreams:[]};
+      const failure = {time:42,source:"VPN DNS",host:"failed.test",profile:null,reason:"timeout"};
+      let errors = [{...failure,source:"Published",profile:"<img src=x>",reason:"429 Too Many Requests"}, failure];
+      let delayed, status = 200;
+      window.fetch = async (path,opts) => {
+        if (path === "/api/analytics/clients") return Response.json([]);
+        if (path !== "/api/routing") return original(path,opts);
+        if (opts.method !== "GET" || opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
+        if (block) await new Promise(resolve => delayed = resolve);
+        return Response.json({generation:"new",routing:{enabled:false,profiles:[profile]},upstreams:[],errors}, {status});
+      };
+      const view = $("#analytics-view");
+      const rows = $("#analytics-rows");
+      const choose = value => { view.value = value; view.dispatchEvent(new Event("change")); };
+      click("#nav-analytics");
+      choose("errors");
+      if (!await until(()=>rows.rows.length === 2) || view.selectedOptions[0].text !== "Errors"
+          || !rows.innerText.includes("429 Too Many Requests") || !rows.innerText.includes("VPN DNS")
+          || rows.querySelector("img") || rows.querySelectorAll("select").length !== 1
+          || shown("#analytics-clear") || shown("#analytics-filter") || shown("#attempt-summary")
+          || shown("#quality-summary") || shown("#analytics-help")) return false;
+      const picker = rows.querySelector("select");
+      picker.selectedIndex = 1;
+      picker.onchange();
+      if (!$("#routing-dialog").open || $("#routing-name").value !== profile.name ||
+          !$("#routing-domains").value.includes(failure.host)) return false;
+      click("#routing-cancel");
+      $("#language").value = "ru";
+      $("#language").dispatchEvent(new Event("change"));
+      if (!await until(()=>!$("#panel").disabled && rows.innerText.includes("429 Слишком много запросов"))
+          || view.selectedOptions[0].text !== "Ошибки" || document.documentElement.scrollWidth > innerWidth) return false;
+      errors = [];
+      click("#analytics-refresh");
+      if (!await until(()=>shown("#analytics-empty") && !rows.rows.length)
+          || $("#analytics-empty").textContent !== "Недавних ошибок нет.") return false;
+      status = 503;
+      await domainAnalytics.load();
+      if (!shown("#analytics-error") || shown("#analytics-empty")) return false;
+      status = 200;
+      errors = [failure];
+      block = true;
+      const pending = domainAnalytics.load();
+      if (!await until(()=>delayed)) return false;
+      choose("clients");
+      delayed();
+      await pending;
+      return !rows.rows.length && shown("#analytics-clear") && !shown("#error-help") && !posts.length;
+    "###,
+    )
 }
 
 #[test]
