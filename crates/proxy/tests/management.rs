@@ -1157,6 +1157,12 @@ async fn analytics_requires_a_session_and_an_explicit_clear() {
     let server = Fixture::new(None).await;
     let auth = server.session().await;
     let path = "/api/analytics";
+    let clients = "/api/analytics/clients";
+    let cookie = auth.split_once("X-CSRF-Token: ").unwrap().0;
+    server.get(clients, "", 403).await;
+    server.get(clients, cookie, 403).await;
+    assert_eq!(server.get(clients, &auth, 200).await.json(), json!([]));
+    server.post(clients, "{}", &auth, 404).await;
     server.get("/api/quality", "", 403).await;
     assert_eq!(
         server.get("/api/quality", &auth, 200).await.json(),
@@ -1176,6 +1182,7 @@ async fn analytics_requires_a_session_and_an_explicit_clear() {
     time::advance(Duration::from_secs(1801)).await;
     server.get(path, &auth, 403).await;
     server.get("/api/quality", &auth, 403).await;
+    server.get(clients, &auth, 403).await;
 }
 
 #[tokio::test]

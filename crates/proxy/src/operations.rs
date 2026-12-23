@@ -1354,9 +1354,10 @@ check_domain: "example.com".into(),
             let _peer = f.upstream_connect(&f.upstream, "probe.test:443").await;
             assert!(head(&mut probe).await.starts_with("HTTP/1.1 200"));
             assert!(f.owner.analytics().rows().is_empty());
+            assert!(f.owner.analytics().clients().is_empty());
 
             let mut client = TcpStream::connect(f.address).await.unwrap();
-            client.write_all(b"GET http://api.example.org/private?token HTTP/1.1\r\nHost: unused.org\r\n\r\n").await.unwrap();
+            client.write_all(b"GET http://api.example.org/private?token HTTP/1.1\r\nHost: unused.org\r\nX-Forwarded-For: 192.0.2.11\r\n\r\n").await.unwrap();
             // Drop the first TLS handshake. Only the reserve receives the HTTP request.
             drop(f.upstream.accept().await.unwrap());
             let mut peer =
@@ -1387,6 +1388,13 @@ check_domain: "example.com".into(),
             assert_eq!(rows[1]["successes"], 1);
             assert_eq!(rows[2]["upstream"], "selected");
             assert_eq!(rows[2]["failures"], 1);
+            let clients = serde_json::to_value(f.owner.analytics().clients()).unwrap();
+            assert_eq!(clients.as_array().unwrap().len(), 3);
+            assert!(clients[0]["client"]["published"].is_string());
+            assert_eq!(clients[0]["client"], clients[1]["client"]);
+            assert_eq!(clients[1]["client"], clients[2]["client"]);
+            assert!(!clients.to_string().contains("192.0.2.11"));
+            assert!(!clients.to_string().contains("private"));
             let quality = serde_json::to_value(f.owner.analytics().quality.rows()).unwrap();
             let outcomes = quality.as_array().unwrap();
             let backup_row = outcomes.iter().find(|r| r["upstream"] == "backup").unwrap();
@@ -1416,6 +1424,7 @@ check_domain: "example.com".into(),
             let rows = serde_json::to_value(f.owner.analytics().rows()).unwrap();
             assert_eq!(rows.as_array().unwrap().len(), 4);
             assert_eq!(rows[0]["source"], "Docker");
+            assert_eq!(f.owner.analytics().clients().len(), 3);
             assert_eq!(rows[0]["profile"], "office");
             assert_eq!(rows[0]["upstream"], "backup");
             assert_eq!(rows[0]["successes"], 1);

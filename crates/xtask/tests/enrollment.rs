@@ -52,7 +52,7 @@ fn rejects_mismatched_qr_and_injected_directives() {
 }
 
 // Serve a single synthetic page. No browser request reaches a real panel.
-fn fixture() -> Result<Browser> {
+fn fixture(screen: &str) -> Result<Browser> {
     let driver = PathBuf::from(std::env::var("OP_CHROMEDRIVER")?);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let SocketAddr::V4(address) = listener.local_addr()? else {
@@ -97,6 +97,17 @@ fn fixture() -> Result<Browser> {
     });
     let browser = Browser::fixture(&driver, address)?;
     server.join().unwrap()?;
+    check(
+        &browser,
+        "Open requested panel screen",
+        &format!(
+            r#"
+        if (!await until(()=>shown('#navigation'))) return false;
+        click('#nav-{screen}');
+        return await until(()=>shown('[data-screen="{screen}"]') && ('{screen}' !== 'vpn' || shown('#wg-devices tr')));
+    "#
+        ),
+    )?;
     Ok(browser)
 }
 
@@ -232,7 +243,7 @@ fn check(browser: &Browser, label: &str, script: &str) -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn internet_check_is_manual_and_bound_to_the_current_profile() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Test each saved profile independently while WireGuard is off",
@@ -243,7 +254,7 @@ fn internet_check_is_manual_and_bound_to_the_current_profile() -> Result {
         block=true;
         buttons[0].click();
         if (!buttons[0].disabled || !buttons[1].disabled || !/Checking/.test(observation())
-            || $('#wg-add').disabled || checks.length!==1) return false;
+            || $('#nav-vpn').disabled || checks.length!==1) return false;
         block=false; release();
         if (!await until(passed) || !observation().includes('second') || !observation().includes('320')
             || !observation().includes('HTTPS') || !observation().includes('DNS')
@@ -263,7 +274,7 @@ fn internet_check_is_manual_and_bound_to_the_current_profile() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn internet_check_refreshes_an_old_first_choice_but_rejects_late_results() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Distinguish a cached first choice from a choice reported during the probe",
@@ -292,7 +303,7 @@ fn internet_check_refreshes_an_old_first_choice_but_rejects_late_results() -> Re
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn internet_check_rejects_late_success_on_panel_change() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Discard stale, mismatched and retired profile results",
@@ -326,7 +337,7 @@ fn internet_check_rejects_late_success_on_panel_change() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn internet_check_revalidates_after_service_loss() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Never show a previous IP on errors, expired sessions or partial split DNS",
@@ -359,18 +370,20 @@ fn internet_check_revalidates_after_service_loss() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn internet_check_tracks_external_selection() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "A WireGuard selection updates Forwarding without running any profile tests",
         r#"
         if (!await setupChecks()) return false;
+        click('#nav-vpn');
         qa.status.enabled=true; qa.route_id='7'; await wireguard.refresh();
         holdReads = true;
         const old = wireguard.refresh();
         qa.selected = 'second'; qa.route_id = '8';
         holdReads = false; await wireguard.refresh();
         pendingReads.shift()(); await old;
+        click('#nav-upstreams');
         return $('#selected').textContent === 'second' && !checks.length
           && ['Select','Remove'].every(action=>shown('[aria-label="'+action+' first"]')
             && !shown('[aria-label="'+action+' second"]'));
@@ -381,7 +394,7 @@ fn internet_check_tracks_external_selection() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn traffic_rates_follow_each_device_and_real_elapsed_time() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Use actual intervals and keep the two directions and devices independent",
@@ -431,7 +444,7 @@ fn traffic_rates_follow_each_device_and_real_elapsed_time() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn traffic_history_stops_at_discontinuities() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Discard a broken interval, a changed identity or a hidden page without inventing zero or a spike",
@@ -508,7 +521,7 @@ fn traffic_history_stops_at_discontinuities() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn limits_apply_per_device_and_clear_without_key_changes() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Edit and clear one device without issuing a new profile",
@@ -554,7 +567,7 @@ fn limits_apply_per_device_and_clear_without_key_changes() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn existing_profile_is_verified_locally_and_reissued_without_a_mutation() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Reopen only a matching configuration using current settings",
@@ -600,7 +613,7 @@ fn existing_profile_is_verified_locally_and_reissued_without_a_mutation() -> Res
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn profile_recovery_never_delivers_after_close_stale_read_or_session_loss() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Never reveal a stale or cancelled profile",
@@ -644,7 +657,7 @@ fn profile_recovery_never_delivers_after_close_stale_read_or_session_loss() -> R
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn panel_states_actions_and_one_time_delivery() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "The installed panel must show disabled, old and recent devices safely",
@@ -854,7 +867,7 @@ fn panel_states_actions_and_one_time_delivery() -> Result {
 #[test]
 #[ignore = "Requires the disposable guest with OP_CHROMEDRIVER, zbarimg and wg"]
 fn downloaded_profile_matches_qr_and_wireguard_public_key() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Open a one-time profile",
@@ -899,7 +912,7 @@ fn downloaded_profile_matches_qr_and_wireguard_public_key() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn upstream_rates_use_the_existing_health_poll() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("upstreams")?;
     check(
         &browser,
         "Show per-upstream rates, then reset after a counter decrease",
@@ -928,7 +941,7 @@ fn upstream_rates_use_the_existing_health_poll() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Save one profile at a time, validate globally and preserve the catalog order",
@@ -1038,7 +1051,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn upstream_editor_reveals_only_on_request_and_never_resubmits_a_preview() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("upstreams")?;
     check(
         &browser,
         "Keep saved URIs out of normal edits and discard late replies",
@@ -1103,7 +1116,7 @@ fn upstream_editor_reveals_only_on_request_and_never_resubmits_a_preview() -> Re
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Localize static and live controls without translating operator data",
@@ -1147,8 +1160,108 @@ fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Resu
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "Filter by identity, keep unknown sources separate and discard late reads",
+        r###"
+      const original = window.fetch;
+      const route = {host:"work.test",source:"VPN",profile:"Office",upstream:"first",successes:1,failures:0,last_seen:42};
+      const items = [1,3,4].map(vpn=>({...route,client:{vpn}}));
+      items.push({...route, source:"Published", client:{published:"7527f0b0f4987c14"}}, {...route,source:"Published"});
+      let status = 200, count = 0, releaseRead;
+      window.fetch = async (path,opts) => {
+        if (path !== "/api/analytics/clients") return original(path,opts);
+        if (opts.method !== "GET" || opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
+        count++;
+        if (block) await new Promise(resolve => releaseRead=resolve);
+        return Response.json(items, {status});
+      };
+      const rows = $("#analytics-rows");
+      const picker = $("#analytics-client");
+      const select = key => { picker.value = key; picker.dispatchEvent(new Event("change")); };
+      click("#nav-analytics");
+      if (!await until(()=>rows.rows.length===5) || rows.querySelector("img") || !rows.innerText.includes("Tablet · VPN #3")
+          || !rows.innerText.includes("VPN #4 · unavailable") || !rows.innerText.includes("Unknown client")) return false;
+      select("7527f0b0f4987c14");
+      if (rows.rows.length!==1 || !rows.innerText.includes("Published · 7527f0b0f4987c14")) return false;
+      select("vpn-3");
+      $("#analytics-filter").value="work.test";
+      $("#analytics-filter").dispatchEvent(new Event("input"));
+      if (rows.rows.length!==1 || $("#analytics-success").textContent!=="1") return false;
+      block=true;
+      click("#analytics-refresh");
+      click("#nav-settings");
+      releaseRead();
+      await pause(30);
+      await domainAnalytics.load();
+      if (count!==2 || rows.rows.length || picker.options.length || shown("#analytics")) return false;
+      block=false;
+      qa.status.devices[2].id=4;
+      click("#nav-analytics");
+      if (!await until(()=>rows.rows.length===1) || picker.value!=="vpn-3" || $("#analytics-filter").value!=="work.test"
+          || !rows.innerText.includes("VPN #3 · unavailable") || rows.innerText.includes("Tablet")) return false;
+      select("vpn-4");
+      if (!rows.innerText.includes("Tablet · VPN #4")) return false;
+      failGet=503;
+      click("#analytics-refresh");
+      if (!await until(()=>rows.innerText.includes("VPN #4 · unavailable"))) return false;
+      status=403;
+      click("#analytics-refresh");
+      return await until(()=>!shown("#panel")) && !rows.rows.length && !picker.options.length &&
+        !$("#analytics-filter").value && !csrf && !localStorage.length && !sessionStorage.length && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
+    let browser = fixture("overview")?;
+    for width in [1280, 375, 320] {
+        browser.cdp(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":777,"deviceScaleFactor":1,"mobile":false}),
+        )?;
+        check(
+            &browser,
+            "Keep active screen, keyboard focus and viewport across languages",
+            r###"
+          upstreams=[{name:"first",host:"proxy.test",port:443}];
+          qa.installed=false;
+          const previous=window.fetch;
+          window.fetch=async (path,opts)=>path==="/api/analytics/clients" ?
+            Response.json([{host:"example.org",source:"Published",client:{published:"7527f0b0f4987c14"},
+              profile:null,upstream:null,successes:1,failures:0,last_seen:42}]) : previous(path,opts);
+          for (const lang of ["ru","en"]) {
+            $("#language").value=lang;
+            $("#language").dispatchEvent(new Event("change"));
+            if (!await until(()=>!$("#panel").disabled)) return false;
+            for (const section of ["analytics","vpn","routing","upstreams","settings","overview"]) {
+              const button=$("#nav-"+section);
+              button.focus();
+              button.click();
+              if (section==="vpn" && !await until(()=>shown("#wg-absent"))) return false;
+              if (section==="analytics" && !await until(()=>shown("#analytics-rows td"))) return false;
+              if (document.querySelectorAll("[data-screen]:not([hidden])").length!==1 ||
+                  !shown('[data-screen="'+section+'"]') || !shown("#running") || document.activeElement!==button ||
+                  $("#navigation [aria-current=page]")!==button || document.documentElement.scrollWidth>innerWidth ||
+                  ![...$("#navigation").children].every(b=>b.scrollWidth<=b.clientWidth)) return false;
+            }
+          }
+          window.fetch=previous;
+          return !posts.length && localStorage.length===1;
+        "###,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("overview")?;
     check(
         &browser,
         "Display the successful reserve separately from failures and DIRECT",
@@ -1167,6 +1280,7 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
       window.fetch = async (path,opts) => {
         if (path === "/api/quality" && opts.method === "GET" && opts.headers["X-CSRF-Token"] === "session")
           return Response.json(cleared ? [] : quality);
+        if (path === "/api/analytics/clients") return Response.json([]);
         if (path !== "/api/analytics") return original(path,opts);
         if (opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
         calls++;
@@ -1183,7 +1297,9 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
         $("#analytics-filter").dispatchEvent(new Event("input"));
       };
       if (shown("#analytics-filter")) return false;
-      click("#analytics-toggle");
+      click("#nav-analytics");
+      $("#analytics-view").value = "attempts";
+      $("#analytics-view").dispatchEvent(new Event("change"));
       if (!await until(()=>rows().length === 5) || $("#analytics-rows img") || calls !== 1) return false;
       if (!rows()[2].innerText.includes("DIRECT") || rows()[3].innerText.includes("DIRECT")
           || !rows()[3].innerText.includes("No upstream") || !rows()[4].innerText.includes("Unknown")) return false;
@@ -1216,7 +1332,7 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
       window.confirm = () => true;
       click("#analytics-clear");
       if (!await until(()=>cleared === 1 && rows().length === 0)) return false;
-      click("#analytics-toggle");
+      click("#nav-overview");
       return !shown("#analytics-filter") && !$("#analytics-filter").value
         && !JSON.stringify(localStorage).includes("work.test") && !posts.length;
     "###,
@@ -1226,7 +1342,7 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("overview")?;
     check(
         &browser,
         "Show each current profile choice, retries, empty profiles and DIRECT",
@@ -1275,7 +1391,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn late_panel_reads_cannot_rebase_open_edits_or_link_previews() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "An editor must use the catalog generation it opened with after a delayed refresh",
@@ -1331,7 +1447,7 @@ fn late_panel_reads_cannot_rebase_open_edits_or_link_previews() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("vpn")?;
     check(
         &browser,
         "Require an active profile and save its DNS in the routing editor",
@@ -1362,6 +1478,8 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
       if(!$("#wg-toggle").disabled || !shown("#wg-profile-required") || $("#wireguard #dns-edit")) return false;
       click("#wg-toggle");
       if(posts.length || !$(".profile-dns").textContent.includes("Cloudflare")) return false;
+      click("#go-routing");
+      if (!shown("#routing")) return false;
       click('[aria-label="Edit profile notru"]');
       if(!shown("#routing-form #dns-mode") || $("#dns-route")) return false;
       $("#dns-mode").value="custom";
@@ -1374,10 +1492,12 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
       const [a,b]=routing.profiles;
       if(a.dns.block_dot || !b.dns.block_dot || b.member_dns.next.tls_name!=="dns.example.org"
         || !$("#routing-list").textContent.includes("dns.example.org")) return false;
+      click("#nav-vpn");
       await wireguard.refresh();
       if($("#wg-toggle").disabled || shown("#wg-profile-required")) return false;
       click("#wg-toggle");
       if(!await until(()=>qa.status.enabled && !$("#wg-toggle").disabled)) return false;
+      click("#nav-routing");
       let allow=false,stops=0;
       window.confirm=message=>{
         if(message.includes("WireGuard")){stops++;return allow;}
@@ -1396,7 +1516,7 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("upstreams")?;
     check(
         &browser,
         "Preserve a concurrent upstream change after stopping WireGuard",
@@ -1430,7 +1550,7 @@ fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn profile_health_matches_the_catalog_after_external_changes() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Never pair a DNS or member edit with another generation's measurements or exit IP",
@@ -1476,7 +1596,7 @@ fn profile_health_matches_the_catalog_after_external_changes() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn profile_availability_domain_round_trips_and_rejects_non_domains() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Default test domains stay implicit and edited domains are canonical",
@@ -1519,7 +1639,7 @@ fn profile_availability_domain_round_trips_and_rejects_non_domains() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn profile_availability_checks_each_member_without_selecting_an_upstream() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     browser.cdp(
         "Emulation.setDeviceMetricsOverride",
         json!({"width":360,"height":720,"deviceScaleFactor":1,"mobile":false}),
@@ -1584,7 +1704,7 @@ fn profile_availability_checks_each_member_without_selecting_an_upstream() -> Re
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn custom_resolver_keeps_saved_smart_settings() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Keep a saved Smart DNS provider through a no-op edit under Custom",
@@ -1615,7 +1735,7 @@ fn custom_resolver_keeps_saved_smart_settings() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn compare_dns_and_switch_profiles_independently() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "Bind each choice to the tested member and save only on explicit selection",
@@ -1686,7 +1806,7 @@ fn compare_dns_and_switch_profiles_independently() -> Result {
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn comparison_preserves_split_until_the_member_has_an_explicit_choice() -> Result {
-    let browser = fixture()?;
+    let browser = fixture("routing")?;
     check(
         &browser,
         "An explicit choice of the same provider replaces Split for one member only",

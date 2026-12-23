@@ -111,6 +111,11 @@ The first passing eligible candidate wins. If no candidate passes, the current s
 
 Authenticated POST `/api/routing/health` accepts the saved generation and profile name. The owner checks both and queues all members on the existing worker. The panel polls `/api/health` for individual results. With active rules, the owner reads the catalog generation and measurements under the same lock. During a write, a poll can return byte counters without a verified generation. The panel only shows profile measurements and choices for the displayed generation. A changed endpoint, profile, DNS policy or test domain invalidates the old measurement. A test-domain change preserves live sessions and byte totals.
 
+The [HTTPS upstream resolver](../crates/proxy/src/upstream_dns.rs) runs in the blocking pool for forwarding and TCP health measurements.
+When Linux reports no IPv6 address outside loopback in `/proc/net/if_inet6`, the resolver requests IPv4 addresses only.
+This prevents a lost AAAA reply from delaying a usable A record. An unreadable interface list or another IPv6 address preserves system address selection.
+Each lookup checks the current namespace. The service tries the returned addresses in order and keeps the original TLS name.
+
 The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with its effective DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
 
 For an active profile the health worker limits each DNS and HTTPS probe to five seconds. The resolver divides this budget equally among the configured DNS addresses. The outer deadline also covers HTTPS. On the first failure the worker schedules one retry for the same target after three seconds. Other targets can run during the delay. Only the final result updates the measurement and member priority. Replacing or removing the target discards the pending retry.
@@ -130,10 +135,15 @@ A rename keeps the same link counters. Restarting the process, removing an entry
 [Domain analytics](../crates/proxy/src/analytics.rs) uses a shared in-memory list of at most 500 routes ordered by last use.
 Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
 The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
-The browser fetches only the selected view while the block is open. It persists no analytics data.
+Authenticated GET `/api/analytics/clients` reads a separate list of up to 500 VPN and Published client routes with the same expiry rules.
+Both lists update under one lock. Eviction from one list leaves the other intact. Docker contributes only to the route totals.
+VPN uses the admitted device ID. The panel joins names by ID from the authenticated WireGuard status and falls back to numbers.
+Published uses a 64-bit alias from a process-local randomized hash of the TCP peer address. Ports and forwarding headers do not affect it.
+Shared addresses and possible hash collisions make the alias unsuitable for authentication or access control.
+The panel polls the selected analytics report only while visible. It persists no analytics data.
 
 Authenticated GET `/api/quality` returns the [connection summary](../crates/proxy/src/quality.rs).
-The existing analytics clear action resets both views. The quality list holds the 500 most recently updated input and exit pairs in memory.
+The existing analytics clear action resets all three reports. The quality list holds the 500 most recently updated input and exit pairs in memory.
 Domain eviction and the rolling 24-hour window do not affect these counters.
 Each observed socket contributes one final setup error or one terminal relay result, even if its task is cancelled.
 The HTTP listener starts observation after its source check. VPN observation starts after the proxy identifies a TCP frame.

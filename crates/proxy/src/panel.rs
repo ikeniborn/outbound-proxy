@@ -79,6 +79,7 @@ struct ClearAnalytics {
 
 enum Request {
     Analytics { clear: bool, expiry: Instant },
+    Clients(Instant),
     Quality(Instant),
     RevealUri(MemberRequest, Instant),
     CompareDns(MemberRequest, Instant),
@@ -226,6 +227,7 @@ impl Panel {
                 "text/javascript; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
+            "/api/analytics/clients" => Ok(Request::Clients(self.authenticate(headers)?)),
             "/api/quality" => Ok(Request::Quality(self.authenticate(headers)?)),
             "/api/analytics" => Ok(Request::Analytics {
                 clear: false,
@@ -426,6 +428,12 @@ impl Panel {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Clients(expiry) => {
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
+                }
+                Reply::json(200, self.service.owner.analytics().clients())
+            }
             Request::Quality(expiry) => {
                 if Instant::now() >= expiry {
                     return Reply::error(403, "Request rejected.");

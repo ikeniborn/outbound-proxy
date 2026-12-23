@@ -279,7 +279,7 @@ impl Gateway {
                 event.clear_ready_matching(Ready::WRITABLE);
             }
         };
-        let dst = match request {
+        let (dst, client) = match request {
             Data::Dns { wire, .. } => {
                 let resolver = tokio::select! {
                     biased;
@@ -295,7 +295,7 @@ impl Gateway {
                 route.dns.park(resolver).await;
                 return Ok(());
             }
-            Data::Tcp { dst, .. } => dst,
+            Data::Tcp { dst, peer } => (dst, Some(crate::analytics::Client::Vpn(peer.id))),
         };
         let observation = tcp.get_or_init(|| Observation::new(&self.transport.analytics, "VPN"));
         let rules = &route.routing.rules;
@@ -336,6 +336,7 @@ impl Gateway {
             // Reserve time for inspection and error reporting within the session deadline.
             let budget = SETUP - Duration::from_secs(2);
             let mut attempt = crate::analytics::Attempt {
+                client,
                 source: "VPN",
                 host: host.as_deref().unwrap_or_default(),
                 profile,
@@ -399,6 +400,7 @@ impl Gateway {
             // Disabled rules never inspect the TCP payload for a hostname.
             self.transport.analytics.record(
                 &crate::analytics::Attempt {
+                    client,
                     source: "VPN",
                     host: "",
                     profile: None,
@@ -771,6 +773,9 @@ pub(crate) mod tests {
             assert_eq!(stats[0]["failures"], 1);
             assert!(!stats.to_string().contains("private"));
             assert!(!stats.to_string().contains("secret"));
+            let clients = serde_json::to_value(transport.analytics.clients()).unwrap();
+            assert_eq!(clients[0]["client"], serde_json::json!({"vpn": PEER.id}));
+            assert!(!clients.to_string().contains("nonce"));
             let quality = serde_json::to_value(transport.analytics.quality.rows()).unwrap();
             assert_eq!(quality[0]["setup_errors"]["setup_error"], 1);
             assert_eq!(quality[0]["upstream"], f.entry.name);
@@ -833,6 +838,64 @@ pub(crate) mod tests {
             assert_eq!(stats[0]["profile"], "vpn");
             assert_eq!(stats[0]["upstream"], f.entry.name);
             assert_eq!(stats[0]["successes"], 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn vpn_client_can_resume_an_interrupted_tls_transfer_without_proxy_replay() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            routes.resume(f.entry.clone(), profiles(&f, "example.org"));
+            let transport = f.ca.transport();
+            let mut received = Vec::new();
+            let replies = [
+                ("", "200 OK\r\nContent-Length: 6", "abc"),
+                (
+                    "Range: bytes=3-\r\n",
+                    "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3",
+                    "def",
+                ),
+            ];
+            for (range, headers, body) in replies {
+                let mut socket = authorized(&routes, transport.clone(), "93.184.216.34:443");
+                assert_eq!(read_frame::<Ack>(&mut socket).await.unwrap(), Ack::Tcp);
+                let (client, server) =
+                    tokio::join!(transport.tls("video.example.org", socket), async {
+                        let mut proxy = f.proxy().await;
+                        let headers = head(&mut proxy).await;
+                        assert!(headers.starts_with("CONNECT 93.184.216.34:443 "));
+                        assert!(authenticated(&headers));
+                        proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                        proxy.flush().await.unwrap();
+                        f.ca.server("video.example.org").accept(proxy).await
+                    });
+                let (mut client, mut server) = (client.unwrap(), server.unwrap());
+                let request =
+                    format!("GET /clip HTTP/1.1\r\nHost: video.example.org\r\n{range}\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+                client.flush().await.unwrap();
+                assert_eq!(head(&mut server).await, request);
+                let header = format!("HTTP/1.1 {headers}\r\n\r\n");
+                server
+                    .write_all(format!("{header}{body}").as_bytes())
+                    .await
+                    .unwrap();
+                server.flush().await.unwrap();
+                assert_eq!(head(&mut client).await, header);
+                let mut bytes = vec![0; body.len()];
+                client.read_exact(&mut bytes).await.unwrap();
+                received.extend_from_slice(&bytes);
+                if range.is_empty() {
+                    // Drop both TLS layers mid-body. Only the application can request the rest.
+                    drop(server);
+                    assert!(client.read_u8().await.is_err());
+                    f.no_extra_connections().await;
+                }
+            }
+            assert_eq!(received, b"abcdef");
+            f.no_extra_connections().await;
         })
         .await;
     }

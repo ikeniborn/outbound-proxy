@@ -1137,7 +1137,10 @@ pub(crate) fn connect(image: &str, report: &mut Value) -> Result {
         two.observed(&browser, &second)?
     ]);
     eprintln!("Checking the manual profile internet check and resolver rejection");
+    browser.screen("routing")?;
     internet_check(&browser, &fixture.1)?;
+    browser.screen("vpn")?;
+    browser.until("gateway after check", "!el('wg-add').disabled")?;
     transfer(Some(&one), "https", "one-after-check", 26443)?;
     transfer(Some(&two), "https", "two-after-check", 26443)?;
     p["internet_check"] = 1.into();

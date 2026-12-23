@@ -31,9 +31,29 @@
       <noscript><p>Enable JavaScript to manage the proxy.</p></noscript>
     </section>
     <fieldset id="panel" aria-label="Proxy controls" hidden>
-      <section class="card">
-        <div class="section-head"><h2>Forwarding</h2><button id="refresh" type="button">Refresh status</button></div>
-        <div class="service-state"><span id="service-dot" aria-hidden="true"></span><strong id="running"></strong></div>
+      <div class="panel-bar">
+        <div class="service-state">
+          <span id="service-dot" aria-hidden="true"></span><strong id="running"></strong>
+          <button id="refresh" type="button">Refresh status</button>
+        </div>
+        <nav id="navigation" aria-label="Panel sections">
+          <button type="button" id="nav-overview" data-view="overview" aria-current="page">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>Overview</button>
+          <button type="button" id="nav-analytics" data-view="analytics">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18 M8 16v-5 M13 16V5 M18 16V8"/></svg>Analytics</button>
+          <button type="button" id="nav-routing" data-view="routing">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h8a5 5 0 0 1 5 5v9 M13 16l4 4 4-4 M4 17h3a4 4 0 0 0 4-4 M15 6h6 M18 3l3 3-3 3"/></svg>Routing</button>
+          <button type="button" id="nav-upstreams" data-view="upstreams">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v6H3z M3 14h18v6H3z M7 7h1 M7 17h1"/></svg>Upstreams</button>
+          <button type="button" id="nav-vpn" data-view="vpn">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5z M9 12l2 2 4-5"/></svg>VPN</button>
+          <button type="button" id="nav-settings" data-view="settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4 M11 7h10 M3 17h10 M17 17h4 M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg>Settings</button>
+        </nav>
+      </div>
+        <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
+      <section class="card" data-screen="overview">
+        <h2>Forwarding</h2>
         <dl class="summary">
           <div><dt>Configured forwarding</dt><dd id="enabled"></dd></div>
           <div><dt>Boot startup</dt><dd id="boot"></dd></div>
@@ -45,11 +65,10 @@
           <small>Availability can change during setup. See Domain analytics for actual routes.</small>
         </div>
         <small class="proxy-dns">HTTP proxy · The upstream resolves PROXY destinations. The service resolves DIRECT destinations. Apps can also resolve names locally.</small>
-        <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
         <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
           <button type="button" id="disable">Disable forwarding</button></div>
       </section>
-      <section class="card" id="routing" aria-labelledby="routing-heading">
+      <section class="card" id="routing" data-screen="routing" hidden aria-labelledby="routing-heading">
         <div class="section-head">
           <h2 id="routing-heading">Routing profiles</h2>
           <div class="routing-actions">
@@ -94,19 +113,24 @@
           </details>
         </div>
       </section>
-      <section class="card" id="analytics" aria-labelledby="analytics-title">
+      <section class="card" id="analytics" data-screen="analytics" hidden aria-labelledby="analytics-title">
         <div class="section-head">
           <h2 id="analytics-title">Domain analytics</h2>
-          <button type="button" id="analytics-toggle" aria-expanded="false" aria-controls="analytics-details">Show</button>
+          <select id="analytics-view" aria-label="Analytics view">
+            <option value="clients">By client</option>
+            <option value="attempts">Domain attempts</option>
+            <option value="quality">Connection quality</option>
+          </select>
         </div>
-        <div id="analytics-details" hidden>
-          <small id="attempt-help">Last 24 hours, up to 500 routes. Retries count separately. Restarting clears the data.</small>
+        <div id="analytics-details">
+          <details id="client-help">
+            <summary>24 hours · Up to 500 client routes · Shared addresses</summary>
+            <small>Published groups connections by address until restart. Several devices can share a label. For totals including Docker, choose Domain attempts.</small>
+          </details>
+          <small id="attempt-help" hidden>Last 24 hours, up to 500 routes. Retries count separately. Restarting clears the data.</small>
           <small id="quality-help" hidden>Since restart or clear, up to 500 input and exit pairs. Includes ended connections only. I/O errors identify the observed side, not the cause.</small>
           <div class="routing-actions">
-            <select id="analytics-view" aria-label="Analytics view">
-              <option value="attempts">Domain attempts</option>
-              <option value="quality">Connection quality</option>
-            </select>
+            <select id="analytics-client" aria-label="Client" autocomplete="off"></select>
             <input id="analytics-filter" type="search" autocomplete="off" spellcheck="false" aria-label="Filter routes" placeholder="Domain, input, profile or upstream">
             <button type="button" id="analytics-refresh">Refresh</button>
             <button type="button" id="analytics-clear">Clear analytics</button>
@@ -129,7 +153,7 @@
                 <th scope="col">Input</th><th scope="col">Actual exit</th><th scope="col">Setup failures</th>
                 <th scope="col">Retry details</th><th scope="col">Transfer results</th>
                 <th scope="col">Transfer errors</th><th scope="col">Mean duration</th>
-              </tr><tr id="attempt-columns"><th scope="col">Domain</th><th scope="col">Input</th><th scope="col">Routing profile</th>
+              </tr><tr id="attempt-columns"><th scope="col">Domain</th><th id="client-column" scope="col">Client</th><th scope="col">Input</th><th scope="col">Routing profile</th>
                 <th scope="col">Actual exit</th><th scope="col">Success</th><th scope="col">Errors</th><th scope="col">Last seen</th></tr></thead>
               <tbody id="analytics-rows"></tbody>
             </table>
@@ -137,6 +161,8 @@
           <small>Updates every 15 seconds while visible. VPN names can be hidden. DNS and health checks are excluded.</small>
         </div>
       </section>
+      <div data-screen="vpn" hidden>
+        <p class="card" id="wg-absent" hidden>WireGuard is not installed on this server.</p>
       <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
         <div class="section-head">
           <h2 id="wg-title">WireGuard</h2>
@@ -149,7 +175,7 @@
             <div><dt>Proxy forwarding</dt><dd id="wg-forwarding"></dd></div>
           </dl>
           <p id="wg-profile-required" class="warning" hidden>Enable domain rules and configure a profile with a domain and an upstream first.
-            <a href="#routing">Routing profiles</a>
+            <button type="button" id="go-routing">Routing profiles</button>
           </p>
           <div id="wg-dns">
             <details>
@@ -176,6 +202,8 @@
           </div>
         </div>
       </section>
+      </div>
+      <div data-screen="settings" hidden>
       <section class="card">
         <h2>Listener settings</h2>
         <div class="settings">
@@ -209,7 +237,8 @@
           </table></div>
         </div>
       </section>
-      <section class="card">
+      </div>
+      <section class="card" data-screen="upstreams" hidden>
         <div class="section-head"><h2>Upstreams</h2>
           <div>
             <button type="button" id="check-all" aria-label="Check all upstreams" disabled>Check</button>

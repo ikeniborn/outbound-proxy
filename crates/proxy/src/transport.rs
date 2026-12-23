@@ -214,7 +214,10 @@ impl Transport {
         if endpoint.vless.is_some() {
             return Err(Error::InvalidUri);
         }
-        let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        let addresses = crate::upstream_dns::resolve(&endpoint.host, endpoint.port)
+            .await
+            .map_err(|_| Error::Upstream)?;
+        let tcp = TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|_| Error::Upstream)?;
         self.tls(&endpoint.host, tcp).await
@@ -463,6 +466,7 @@ mod tests {
             };
             let open = async || {
                 let mut route = crate::analytics::Attempt {
+                    client: None,
                     source: "Docker",
                     host: "example.com",
                     profile: Some(&profile),
