@@ -12,6 +12,7 @@ mod internet;
 pub mod network;
 pub mod operations;
 pub mod panel;
+mod password;
 mod quality;
 pub mod runtime;
 mod secure;
@@ -22,6 +23,7 @@ mod upstream_dns;
 pub mod vpn;
 mod wireguard;
 
+pub use password::password_record;
 use serde::{de::DeserializeOwned, Serialize};
 
 /// Fixed diagnostics only. Parser messages can include private keys and values.

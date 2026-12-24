@@ -123,3 +123,15 @@ The Rust build requires neither Node.js nor TypeScript.
 node package/bin/tsc --target ES2018 --module none --strict --lib ES2018 --removeComments --outFile qrcodegen.js qrcodegen.ts
 sha256sum qrcodegen.ts qrcodegen.js
 ```
+
+## HTTPS proxy passwords on 2026-12-24
+
+The proxy adds RustCrypto argon2 0.6.0 with `alloc` and `zeroize`. Its normal tree also adds base64ct 1.8.3.
+Both use the Apache-2.0 terms in [the image notices](rust-notices.txt).
+The lockfile also records password-hash 0.6.1 and phc 0.6.1. The proxy does not activate those optional dependencies.
+
+Use Argon2id version 19 with a 16-byte random salt and a 32-byte output.
+Keep the [OWASP parameters](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id) fixed at 19 MiB, two passes and one lane.
+The record cannot raise the memory cost. Compare the result with `subtle`.
+Limit concurrent blocking checks to two per password entrance, including workers that outlive cancelled requests.
+Review any parameter change together with the existing records. A changed derivation requires explicit migration or credential reset.

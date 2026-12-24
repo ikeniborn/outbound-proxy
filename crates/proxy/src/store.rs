@@ -70,10 +70,20 @@ fn generation(id: &str) -> Result<CString, Error> {
     CString::new(id).map_err(|_| Error::InvalidGeneration)
 }
 
+/// Read an existing private input without creating a missing mount directory.
+pub(crate) fn private_input(path: &Path) -> Result<File, Error> {
+    let parent = path.parent().ok_or(Error::UnsafeStorage)?;
+    let name = path.file_name().ok_or(Error::UnsafeStorage)?;
+    let name = CString::new(name.as_bytes()).map_err(|_| Error::UnsafeStorage)?;
+    Directory::root(parent, false)?
+        .optional(&name)?
+        .ok_or(Error::UnsafeStorage)
+}
+
 struct Directory(File);
 
 impl Directory {
-    fn root(path: &Path) -> Result<Self, Error> {
+    fn root(path: &Path, create: bool) -> Result<Self, Error> {
         let mut dir = Self(File::open(if path.is_absolute() { "/" } else { "." })?);
         let mut components = path.components().peekable();
         while let Some(component) = components.next() {
@@ -86,7 +96,11 @@ impl Directory {
             };
             let flags = libc::O_RDONLY | libc::O_DIRECTORY;
             dir = match dir.open(&name, flags) {
-                Err(e) if components.peek().is_none() && e.kind() == io::ErrorKind::NotFound => {
+                Err(e)
+                    if create
+                        && components.peek().is_none()
+                        && e.kind() == io::ErrorKind::NotFound =>
+                {
                     match dir.create(&name) {
                         Ok(()) => dir.0.sync_all()?,
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -214,7 +228,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let root = Directory::root(path.as_ref())?;
+        let root = Directory::root(path.as_ref(), true)?;
         let lock = root.open(c"operation.lock", libc::O_RDWR | libc::O_CREAT)?;
         private(&lock, false)?;
         // SAFETY: lock owns this descriptor until the guard is dropped.

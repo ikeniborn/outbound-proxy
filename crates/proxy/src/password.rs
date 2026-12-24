@@ -1,0 +1,247 @@
+//! Private password records for the independent TLS CONNECT entrance.
+use crate::{store::private_input, Error};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::Read,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use zeroize::Zeroizing;
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    login: String,
+    salt: [u8; 16],
+    hash: [u8; 32],
+    limit: u16,
+    expires: Option<u64>,
+}
+
+fn valid_login(login: &str) -> bool {
+    (1..=64).contains(&login.len())
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn credentials(value: &[u8]) -> Option<(String, Zeroizing<Vec<u8>>)> {
+    let (scheme, token) = std::str::from_utf8(value).ok()?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    let decoded = Zeroizing::new(STANDARD.decode(token.trim_start_matches(' ')).ok()?);
+    let colon = decoded.iter().position(|&b| b == b':')?;
+    let login = std::str::from_utf8(&decoded[..colon]).ok()?;
+    let password = &decoded[colon + 1..];
+    if !valid_login(login) || password.is_empty() || password.iter().any(u8::is_ascii_control) {
+        return None;
+    }
+    Some((login.to_owned(), Zeroizing::new(password.to_vec())))
+}
+
+// The file cannot select a different algorithm or increase the verification cost.
+fn derive(password: &[u8], salt: &[u8; 16]) -> Result<[u8; 32], Error> {
+    let mut hash = [0; 32];
+    let params = Params::new(19 * 1024, 2, 1, Some(32)).map_err(|_| Error::InvalidSettings)?;
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password, salt, &mut hash)
+        .map_err(|_| Error::InvalidSettings)?;
+    Ok(hash)
+}
+
+/// Return the private JSON line and a one-time password for the local operator.
+pub fn password_record(login: String) -> Result<(String, Zeroizing<String>), Error> {
+    if !valid_login(&login) {
+        return Err(Error::InvalidName);
+    }
+    let mut bytes = Zeroizing::new([0u8; 24]);
+    let mut salt = [0u8; 16];
+    getrandom::fill(bytes.as_mut()).map_err(|_| Error::Storage)?;
+    getrandom::fill(&mut salt).map_err(|_| Error::Storage)?;
+    let password = Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice()));
+    let record = Record {
+        login,
+        salt,
+        hash: derive(password.as_bytes(), &salt)?,
+        limit: 16,
+        expires: None,
+    };
+    Ok((
+        serde_json::to_string(&record).map_err(|_| Error::Storage)?,
+        password,
+    ))
+}
+
+impl Record {
+    fn active(&self) -> bool {
+        self.expires.is_none_or(|end| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|now| now.as_secs() < end)
+        })
+    }
+}
+
+struct Account {
+    record: Record,
+    slots: Arc<Semaphore>,
+}
+
+type Accounts = HashMap<String, Arc<Account>>;
+
+fn load(path: &Path) -> Result<Accounts, Error> {
+    const MAX: u64 = 1024 * 1024;
+    let file = private_input(path)?;
+    let mut data = String::new();
+    file.take(MAX + 1).read_to_string(&mut data)?;
+    if data.len() as u64 > MAX {
+        return Err(Error::InvalidSettings);
+    }
+    let mut accounts = Accounts::new();
+    for line in data.lines() {
+        let record: Record = serde_json::from_str(line).map_err(|_| Error::InvalidSettings)?;
+        if !valid_login(&record.login) || record.limit == 0 || accounts.contains_key(&record.login)
+        {
+            return Err(Error::InvalidSettings);
+        }
+        let slots = Arc::new(Semaphore::new(record.limit.into()));
+        accounts.insert(record.login.clone(), Arc::new(Account { record, slots }));
+    }
+    Ok(accounts)
+}
+
+pub(crate) struct Passwords {
+    path: PathBuf,
+    accounts: watch::Sender<Accounts>,
+    workers: Arc<Semaphore>,
+    peers: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+}
+
+pub(crate) struct Session {
+    account: Arc<Account>,
+    updates: watch::Receiver<Accounts>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Session {
+    pub async fn revoked(&mut self) {
+        while self
+            .updates
+            .borrow_and_update()
+            .get(&self.account.record.login)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.account) && current.record.active())
+        {
+            if self.updates.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl Passwords {
+    pub fn new(dir: &Path) -> Result<Self, Error> {
+        let path = dir.join("accounts.jsonl");
+        load(&path)?;
+        Ok(Self {
+            path,
+            accounts: watch::channel(Accounts::new()).0,
+            workers: Arc::new(Semaphore::new(2)),
+            peers: Mutex::default(),
+        })
+    }
+
+    pub async fn refresh(&self) {
+        let path = self.path.clone();
+        let mut next = tokio::task::spawn_blocking(move || load(&path))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        // Preserve the live permits of unchanged users. Missing or invalid input
+        // revokes all password grants until a valid snapshot is available.
+        self.accounts.send_modify(|current| {
+            for (name, account) in &mut next {
+                if let Some(old) = current.get(name).filter(|old| old.record == account.record) {
+                    *account = old.clone();
+                }
+            }
+            *current = next;
+        });
+    }
+
+    fn peer_slots(&self, peer: IpAddr) -> Arc<Semaphore> {
+        let mut peers = self.peers.lock().unwrap();
+        peers.retain(|_, slots| Arc::strong_count(slots) > 1);
+        peers
+            .entry(peer)
+            .or_insert_with(|| Arc::new(Semaphore::new(2)))
+            .clone()
+    }
+
+    pub async fn authenticate(&self, peer: IpAddr, value: &[u8]) -> Result<Session, Error> {
+        let (login, password) = credentials(value).ok_or(Error::Refused)?;
+        let peer_slot = self
+            .peer_slots(peer)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Refused)?;
+        let updates = self.accounts.subscribe();
+        let permit = self
+            .workers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Refused)?;
+        let account = updates.borrow().get(&login).cloned();
+        let candidate = account.clone();
+        // A cancelled request must not release a running hash worker's budget.
+        let valid = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let salt = candidate.as_ref().map_or(&[0; 16], |a| &a.record.salt);
+            let result = derive(&password, salt);
+            candidate.is_some_and(|a| {
+                result.is_ok_and(|hash| bool::from(hash.ct_eq(&a.record.hash))) && a.record.active()
+            })
+        })
+        .await
+        .map_err(|_| Error::Refused)?;
+        if !valid {
+            // Delay only this peer. Release the shared hash worker immediately.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(peer_slot);
+            return Err(Error::Refused);
+        }
+        let account = account.ok_or(Error::Refused)?;
+        if !updates
+            .borrow()
+            .get(&login)
+            .is_some_and(|current| Arc::ptr_eq(current, &account) && current.record.active())
+        {
+            return Err(Error::Refused);
+        }
+        let slot = account
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Timeout)?;
+        Ok(Session {
+            account,
+            updates,
+            _permit: slot,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

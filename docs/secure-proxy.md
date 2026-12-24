@@ -1,8 +1,72 @@
 # HTTPS access for Linux applications
 
-Use this optional entrance with a dedicated application profile. It protects requests sent through the proxy. It cannot control other processes, extensions, WebRTC or system services. Keep WireGuard for device-wide traffic.
+Use a dedicated application profile. Both entrances protect requests sent through the proxy. Neither controls other processes, extensions, WebRTC or system services. Keep WireGuard for device-wide traffic.
 
-## Prepare a test deployment
+## Prepare a standalone password entrance
+
+Use a dedicated Linux test environment. Keep both entrances off unless explicitly required.
+The password entrance needs no device certificate or helper. A password identifies a login, not a physical device.
+Use a trusted server certificate. Basic credentials depend on TLS for confidentiality.
+
+1. Enable forwarding and routing profiles. Assign the test domain to an enabled profile with a numeric IPv4 provider.
+2. Prepare a private directory outside the repository. Use a local filesystem with atomic rename. Restrict its parent directories to trusted administrators.
+3. Put the server chain in `server.pem` and the matching private key in `server.key`. Use the proxy name or IP in the certificate's subject alternative names.
+4. Create `accounts.jsonl` as described below. Set the owner of the directory, key and account file to the runtime UID (normally 10001). Use mode 0700 for the directory and 0600 for the key and account file. Use regular files without hard links. Avoid symlinks in every path component. Mount the directory so atomic replacements remain visible.
+5. Mount the directory read-only. Set `OP_PASSWORD_DIR` to its absolute container path. This isolated example publishes only on host loopback.
+
+```yaml
+services:
+  proxy:
+    environment:
+      OP_PASSWORD_DIR: /run/password-proxy
+    volumes:
+      - /srv/password-proxy:/run/password-proxy:ro
+    ports:
+      - "127.0.0.1:18444:18444/tcp"
+```
+
+6. Verify that only the intended interface accepts connections. Keep management and ordinary forwarding private. An invalid initial configuration can prevent startup.
+7. Test a valid login, a wrong password and a disabled route. Check that the denial produces no target DNS or provider traffic.
+8. To disable this entrance, remove only its port, mount and environment setting. Recreate the service with the last verified configuration. Check both the closed port and any retained clients.
+
+For a loopback certificate valid for 127.0.0.1, use a curl build with HTTPS proxy support. Replace the test destination with a routed name.
+Enter the password at the prompt. Never put it in a URL, argument, environment variable or trace.
+
+```bash
+curl -q --noproxy "" --proxy https://127.0.0.1:18444 --proxy-cacert ./server-ca.pem --proxy-anyauth --proxy-user alice --proto '=https' --max-time 20 https://example.com/
+```
+
+A valid CONNECT without acceptable credentials receives HTTP 407 and a Basic challenge. Retry over a new TLS connection.
+The proxy rejects malformed targets and ordinary HTTP with 403. Admission limits can return 503.
+The server accepts up to 100 sessions per entrance. It checks up to two passwords concurrently.
+A failed password check holds one of two slots for the connecting IP for one extra second. Clients behind a shared address share that limit.
+No forwarded header can override the peer address. This release does not provision Traefik or a trusted backend connection.
+
+### Issue and revoke passwords
+
+Use the matching Linux `proxy` binary in a private, unrecorded terminal. Run it outside the service.
+The following example assumes a trusted binary on PATH and a private staging directory on the same filesystem as the account file.
+
+```bash
+umask 077
+record=$(mktemp ./account.XXXXXXXX)
+proxy password-record alice > "$record"
+```
+
+The command writes one JSON record to standard output. It displays the generated password once on the controlling terminal.
+Transfer the password securely. If disclosure fails, generate a fresh record. Never reuse the discarded record.
+Choose a unique, case-sensitive login of 1–64 ASCII letters, digits, dots, underscores or hyphens.
+
+- Keep one record per line. Preserve the generated salt and Argon2id hash. Never store plaintext. The complete file must fit within 1 MiB.
+- Set `limit` to a positive integer up to 65535. The default is 16. The listener limit still applies.
+- Set `expires` to a Unix timestamp in seconds or `null` for no expiry. Keep the server clock synchronized.
+- For creation, add the generated line to a private copy. For a reset, replace the previous line for that login. For revocation, remove the line. An empty file denies all password access.
+- Check ownership and permissions before atomically renaming the complete copy to `accounts.jsonl`. Never truncate the active file. Serialize administrator changes.
+- The listener reads the file about once per second. A changed, removed or expired record closes that user's pending and established tunnels. Check the old credential and a retained user before the next change. Changes reversed between reads can go unnoticed.
+- A missing, unsafe or malformed file during operation revokes all password grants. Correct the current approved account list. Do not restore a superseded file that could re-enable revoked logins.
+- Keep this directory separate from the catalog. No catalog migration occurs. Protect backups separately. Server certificates still require a service restart.
+
+## Prepare a device certificate entrance
 
 Use a candidate image containing this feature. The default installation leaves it off. This example applies to a standalone Linux Compose deployment. The managed installer does not provision this overlay. Keep it separate from installer-managed configuration.
 
@@ -37,7 +101,7 @@ services:
 7. To revoke access, remove the device leaf from the allowlist and restart the service. Confirm the old session closed. Test the removed device and a retained device. To remove the last device, disable the overlay. An empty allowlist prevents startup.
 8. To roll back, remove this override and recreate the service with the previous verified image and configuration. Confirm the new port is closed. Retest the original HTTP and WireGuard paths.
 
-## Connect with curl
+## Connect with curl and a device certificate
 
 Use a build with HTTPS proxy support. Replace the example IP and file paths. Keep the server IP in the proxy URL to avoid a bootstrap DNS lookup. Use a fresh invocation with no proxy bypass list.
 
@@ -110,6 +174,8 @@ A failed profile member can retry within that profile. Each new member repeats e
 
 The [integration test](../crates/proxy/tests/secure.rs) uses ephemeral certificates and a local HTTPS provider. It verifies the encrypted resolver request and the numeric CONNECT. It covers revoked and missing client identities, invalid routes, a named provider, a private answer and a resolver outage.
 
-On Linux, curl 8.5.0 and headless Chromium 159.0.8154.112 through stunnel loaded a synthetic HTTPS site. Both failed when the resolver or proxy stopped. Chromium also failed when the helper stopped. The trace showed no client DNS transaction for the site.
+The password fixture checks HTTP 407, account limits, simultaneous device authentication, password rotation and revocation during setup and relay. A separate local curl 8.5.0 check received 407 without credentials and 200 for both CONNECT and the synthetic HTTPS response with credentials. This check used standalone TLS. Browser and mobile password compatibility remain unverified.
+
+For the device certificate entrance on Linux, curl 8.5.0 and headless Chromium 159.0.8154.112 through stunnel loaded a synthetic HTTPS site. Both failed when the resolver or proxy stopped. Chromium also failed when the helper stopped. The trace showed no client DNS transaction for the site.
 
 On the isolated dual-stack network, Chromium attempted a separate UDP socket connection to `[2001:4860:4860::8888]:443`. No packet to that address appeared in the capture. If the policy forbids even an attempted socket outside the proxy, use a network boundary that enforces that policy.
