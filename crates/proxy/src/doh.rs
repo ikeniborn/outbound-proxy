@@ -131,7 +131,10 @@ impl Resolver {
             None if address == ADDRESS => TunnelIo::direct(address).await?,
             None => return Err(Error::Upstream),
         };
-        self.transport.tls(host, tunnel).await
+        transport::Phase::ResolverTls.enter();
+        let tls = self.transport.tls(host, tunnel).await?;
+        transport::Phase::DnsQuery.enter();
+        Ok(tls)
     }
 
     async fn dot(&self, address: SocketAddrV4, host: &str, wire: &[u8]) -> Result<Vec<u8>, Error> {
@@ -168,6 +171,7 @@ impl Resolver {
         pool: Option<&Pool>,
         budget: Duration,
     ) -> Result<Vec<u8>, Error> {
+        transport::Phase::DnsQuery.enter();
         let custom = match &self.entry {
             Some(entry) => uses_provider(&entry.dns, wire)?,
             None => {
@@ -185,6 +189,7 @@ impl Resolver {
         let p = entry.dns.provider.as_ref().ok_or(Error::Upstream)?;
         // The idle pool is exclusively for the built-in resolver.
         self.connection = None;
+        let mut last = Error::Upstream;
         for ip in &p.addresses {
             let address = SocketAddrV4::new(*ip, p.protocol.port());
             let attempt = async {
@@ -195,11 +200,13 @@ impl Resolver {
             };
             let result = transport::bounded(budget / p.addresses.len() as u32, attempt).await;
             self.connection = None;
-            if result.is_ok() || matches!(result, Err(Error::Refused)) {
-                return result;
+            match result {
+                Ok(_) | Err(Error::Refused) => return result,
+                Err(Error::Timeout) => last = Error::Timeout,
+                Err(_) => last = Error::Upstream,
             }
         }
-        Err(Error::Upstream)
+        Err(last)
     }
 
     async fn https(

@@ -56,6 +56,55 @@ pub async fn probe(entry: &Entry) -> Result<(), Error> {
     Transport::system()?.probe(entry).await
 }
 
+// A deadline can expire outside the operation it interrupts. Scope the last
+// phase to one setup future, including nested DNS tunnels and member retries.
+tokio::task_local! {
+    static PHASE: std::cell::Cell<Phase>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    Setup,
+    Lookup,
+    Tcp,
+    Tls,
+    Connect,
+    Vless,
+    HttpHeaders,
+    ResolverTls,
+    DnsQuery,
+}
+
+impl Phase {
+    pub(crate) fn enter(self) {
+        // Private probes and non-routing calls do not produce routing errors.
+        let _ = PHASE.try_with(|phase| phase.set(self));
+    }
+
+    pub(crate) fn timeout(self) -> &'static str {
+        match self {
+            Self::Setup => "Timeout during connection setup",
+            Self::Lookup => "Timeout during address lookup",
+            Self::Tcp => "Timeout during TCP connection",
+            Self::Tls => "Timeout during TLS handshake",
+            Self::Connect => "Timeout during proxy CONNECT",
+            Self::Vless => "Timeout during VLESS setup",
+            Self::HttpHeaders => "Timeout waiting for HTTP response headers",
+            Self::ResolverTls => "Timeout during DNS resolver TLS handshake",
+            Self::DnsQuery => "Timeout during DNS query",
+        }
+    }
+}
+
+pub(crate) async fn track_setup<F: Future>(operation: F) -> (F::Output, Phase) {
+    PHASE
+        .scope(std::cell::Cell::new(Phase::Setup), async {
+            let result = operation.await;
+            (result, PHASE.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 pub(crate) async fn bounded<T>(
     duration: Duration,
     operation: impl Future<Output = Result<T, Error>>,
@@ -71,7 +120,7 @@ pub(crate) enum Prepared {
 }
 
 impl Transport {
-    // Visible only in the authenticated routing dialog. Never retain a URL, header or payload.
+    // Visible only in authenticated routing data. Never retain a URL, header or payload.
     pub(crate) fn record_failure(
         &self,
         source: &str,
@@ -214,12 +263,15 @@ impl Transport {
         if endpoint.vless.is_some() {
             return Err(Error::InvalidUri);
         }
+        Phase::Lookup.enter();
         let addresses = crate::upstream_dns::resolve(&endpoint.host, endpoint.port)
             .await
             .map_err(|_| Error::Upstream)?;
+        Phase::Tcp.enter();
         let tcp = TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|_| Error::Upstream)?;
+        Phase::Tls.enter();
         self.tls(&endpoint.host, tcp).await
     }
 
@@ -234,6 +286,7 @@ impl Transport {
         let endpoint = parse_uri(&entry.uri)?;
         let channel = self.channels.get(entry);
         if let Some(vless) = &endpoint.vless {
+            Phase::Vless.enter();
             let stream = bounded(SETUP, channel.vless(vless)).await?;
             return Ok((stream, None));
         }
@@ -398,6 +451,7 @@ pub(crate) async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     target: &str,
     auth: Option<HeaderValue>,
 ) -> Result<(StatusCode, http1::Parts<TokioIo<S>>), Error> {
+    Phase::Connect.enter();
     let mut request = Request::connect(target).header(HOST, target);
     if let Some(auth) = auth {
         request = request.header(PROXY_AUTHORIZATION, auth);

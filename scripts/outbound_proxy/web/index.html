@@ -124,7 +124,7 @@
             <small>Published groups connections by address until restart. Several devices can share a label. For totals including Docker, choose Domain attempts.</small>
           </details>
           <small id="attempt-help" hidden>Last 24 hours, up to 500 routes. Retries count separately. Restarting clears the data.</small>
-          <small id="quality-help" hidden>Since restart or clear, up to 500 input and exit pairs. Includes ended connections only. I/O errors identify the observed side, not the cause.</small>
+          <small id="quality-help" hidden>Up to 500 input and exit pairs since restart or clear. Only ended connections count. An unexpected TLS end can follow a complete response.</small>
           <small id="error-help" hidden>Last 100 routing errors since restart, including VPN DNS. Choose a profile to add a failed DIRECT domain. Clearing analytics keeps this log.</small>
           <div class="routing-actions">
             <select id="analytics-client" aria-label="Client" autocomplete="off"></select>

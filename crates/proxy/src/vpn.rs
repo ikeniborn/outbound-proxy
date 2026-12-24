@@ -37,6 +37,7 @@ pub struct TunnelIo {
 
 impl TunnelIo {
     pub(crate) async fn direct(dst: SocketAddrV4) -> Result<Self, Error> {
+        transport::Phase::Tcp.enter();
         let socket = tokio::net::TcpStream::connect(dst)
             .await
             .map_err(|_| Error::Network)?;
@@ -191,13 +192,22 @@ impl Gateway {
         }
         let host = crate::doh::routing_name(wire)?;
         let profile = rules.matching(&host);
-        let result = match profile {
-            Some(profile) => self.profile_dns(route, wire, profile).await,
-            None => self.direct_dns(route, wire).await,
-        };
+        // Keep the nested resolver and tunnel futures off the gateway session stack.
+        let query = Box::pin(async {
+            match profile {
+                Some(profile) => self.profile_dns(route, wire, profile).await,
+                None => self.direct_dns(route, wire).await,
+            }
+        });
+        let (result, phase) = transport::track_setup(query).await;
         if let Err(error) = &result {
+            let reason = if *error == Error::Timeout {
+                phase.timeout().to_owned()
+            } else {
+                error.to_string()
+            };
             self.transport
-                .record_failure("VPN DNS", &host, profile, &error.to_string());
+                .record_failure("VPN DNS", &host, profile, &reason);
         }
         result
     }
@@ -312,7 +322,7 @@ impl Gateway {
         };
         let mut prefix = Vec::new();
         tokio::pin!(disconnected);
-        let tunnel = if rules.enabled {
+        let mut tunnel = if rules.enabled {
             // The gateway waits for this grant before sending the first application bytes.
             write_frame(&mut stream, &Ack::Tcp)
                 .await
@@ -374,18 +384,25 @@ impl Gateway {
                     .inspect_err(setup_error)
                     .map_err(io::Error::other)
             };
-            let result = tokio::select! {
+            let (result, phase) = tokio::select! {
                 biased;
                 result = &mut disconnected => {
                     observation.end(if result.is_ok() { End::ClientClosed } else { End::Interrupted });
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 },
-                result = connect => result,
+                result = transport::track_setup(connect) => result,
             };
             self.transport.analytics.record(&attempt, result.is_ok());
             result.inspect_err(|error| {
+                let reason = if error.get_ref().and_then(|e| e.downcast_ref::<Error>())
+                    == Some(&Error::Timeout)
+                {
+                    phase.timeout().to_owned()
+                } else {
+                    error.to_string()
+                };
                 self.transport
-                    .record_failure("VPN", attempt.host, profile, &error.to_string());
+                    .record_failure("VPN", attempt.host, profile, &reason);
             })?
         } else {
             observation.select(Some(&route.entry.name));
@@ -416,8 +433,19 @@ impl Gateway {
         };
         observation.established(false);
         let _ = ready.send(Established::Tcp);
-        observation
-            .end(forward::bridge(stream, tunnel, prefix.into(), disconnected, observation).await);
+        let end = forward::bridge(
+            stream,
+            &mut tunnel,
+            prefix.into(),
+            disconnected,
+            observation,
+        )
+        .await;
+        if end == End::ExitIo {
+            observation.exit_io(tunnel.io.failure);
+        } else {
+            observation.end(end);
+        }
         Ok(())
     }
 }
@@ -1465,6 +1493,46 @@ pub(crate) mod tests {
             routes.drain().await;
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_vpn_and_dns_timeouts_report_their_own_phases() {
+        let first = Fixture::new().await;
+        let mut second = Fixture::new().await;
+        Arc::make_mut(&mut second.entry).name = "other".into();
+        let gate = gateway(first.ca.transport());
+        let mut routes = profile_dns_routes(&first, &second);
+        let mut tcp = authorized(&routes, gate.transport.clone(), "93.184.216.34:80");
+        assert_eq!(read_frame::<Ack>(&mut tcp).await.unwrap(), Ack::Tcp);
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        let mut peer = within(first.proxy()).await;
+        assert!(within(head(&mut peer)).await.starts_with("CONNECT "));
+
+        let (mut dns, _grant) = dns_request(&routes, gate.clone()).await;
+        let (mut handshake, _) = within(first.upstream.accept()).await.unwrap();
+        assert_eq!(within(handshake.read_u8()).await.unwrap(), 22);
+        tokio::time::pause();
+        advance(Duration::from_millis(14500)).await;
+        tokio::time::resume();
+        assert_eq!(within(tcp.read(&mut [0])).await.unwrap(), 0);
+        assert_eq!(within(dns.read(&mut [0])).await.unwrap(), 0);
+        let errors = gate.transport.routing_errors();
+        assert_eq!(errors.len(), 2);
+        for (source, reason) in [
+            ("VPN", "Timeout during proxy CONNECT"),
+            ("VPN DNS", "Timeout during TLS handshake"),
+        ] {
+            let row = errors.iter().find(|row| row["source"] == source).unwrap();
+            assert_eq!(row["profile"], "special");
+            assert_eq!(row["reason"], reason);
+        }
+        let quality = serde_json::to_value(gate.transport.analytics.quality.rows()).unwrap();
+        assert_eq!(quality[0]["setup_errors"]["timeout"], 1);
+        assert_eq!(quality[0]["relay"], serde_json::json!({}));
+        routes.pause();
+        routes.drain().await;
     }
 
     #[tokio::test]

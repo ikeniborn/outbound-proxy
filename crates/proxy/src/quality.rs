@@ -24,6 +24,17 @@ pub(crate) enum End {
     SetupError,
 }
 
+// Subdivide the exit_io total without adding a second terminal outcome.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExitIo {
+    Read,
+    Write,
+    Shutdown,
+    TlsEof,
+    TlsShutdown,
+}
+
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct Row {
     source: &'static str,
@@ -34,6 +45,8 @@ pub(crate) struct Row {
     http_errors: u64,
     setup_errors: BTreeMap<End, u64>,
     relay: BTreeMap<End, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    exit_io_details: BTreeMap<ExitIo, u64>,
     relay_ms: u64,
 }
 
@@ -41,8 +54,17 @@ pub(crate) struct Row {
 pub(crate) struct Quality(Mutex<VecDeque<Row>>);
 
 impl Quality {
-    pub fn rows(&self) -> Vec<Row> {
+    pub fn detailed_rows(&self) -> Vec<Row> {
         self.0.lock().unwrap().iter().cloned().collect()
+    }
+
+    // Existing monitoring clients require the original set of fields.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows = self.detailed_rows();
+        for row in &mut rows {
+            row.exit_io_details.clear();
+        }
+        rows
     }
 
     pub fn clear(&self) {
@@ -77,6 +99,7 @@ struct State {
     started: Option<Instant>,
     http_error: bool,
     end: Option<End>,
+    exit_io: Option<ExitIo>,
 }
 
 // The HTTP service and its enclosing timer share this state. No lock spans an await.
@@ -124,6 +147,14 @@ impl Observation {
         result
     }
 
+    pub fn exit_io(&self, operation: Option<ExitIo>) {
+        let mut state = self.state.lock().unwrap();
+        if state.end.is_none() {
+            state.end = Some(End::ExitIo);
+            state.exit_io = operation;
+        }
+    }
+
     pub fn end(&self, reason: End) {
         self.state.lock().unwrap().end.get_or_insert(reason);
     }
@@ -139,6 +170,9 @@ impl Drop for Observation {
         self.analytics.quality.update(self.source, state, |row| {
             if let Some(started) = state.started {
                 *row.relay.entry(end).or_default() += 1;
+                if let Some(operation) = state.exit_io {
+                    *row.exit_io_details.entry(operation).or_default() += 1;
+                }
                 row.recovered += u64::from(state.retried);
                 row.http_errors += u64::from(state.http_error);
                 row.relay_ms += started.elapsed().as_millis() as u64;
@@ -157,6 +191,33 @@ impl Drop for Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_detail_never_replaces_an_earlier_end_or_counts_twice() {
+        let analytics = Arc::new(Analytics::default());
+        for first in [Some(End::ClientIo), None] {
+            let transfer = Observation::new(&analytics, "VPN");
+            transfer.select(Some("test"));
+            transfer.established(false);
+            if let Some(reason) = first {
+                transfer.end(reason);
+            }
+            transfer.exit_io(Some(ExitIo::Read));
+            transfer.exit_io(Some(ExitIo::Write));
+            transfer.end(End::ExitIo);
+        }
+        let summary = serde_json::to_value(analytics.quality.rows()).unwrap();
+        assert!(summary[0].get("exit_io_details").is_none());
+        let rows = serde_json::to_value(analytics.quality.detailed_rows()).unwrap();
+        assert_eq!(summary[0]["relay"], rows[0]["relay"]);
+        assert_eq!(
+            rows[0]["relay"],
+            serde_json::json!({"client_io":1,"exit_io":1})
+        );
+        assert_eq!(rows[0]["exit_io_details"], serde_json::json!({"read":1}));
+        analytics.quality.clear();
+        assert!(analytics.quality.rows().is_empty());
+    }
 
     #[test]
     fn quality_bounds_exits_and_keeps_unassigned_direct_and_probes_separate() {

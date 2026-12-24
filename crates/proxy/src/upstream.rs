@@ -1,6 +1,6 @@
 //! Count proxy stream bytes before encryption. Keep one private Xray helper
 //! alive while overlapping connections use the same VLESS configuration.
-use crate::{catalog::Entry, Error};
+use crate::{catalog::Entry, quality::ExitIo, Error};
 use gateway_api::Vless;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -156,6 +156,7 @@ impl Channel {
         Ok(Stream {
             io: Box::new(socket),
             channel: Some(self),
+            failure: None,
             _helper: Some(helper),
         })
     }
@@ -202,13 +203,20 @@ pub(crate) struct Stream {
     io: Box<dyn Io>,
     channel: Option<Arc<Channel>>,
     _helper: Option<Arc<Helper>>,
+    pub(crate) failure: Option<ExitIo>,
 }
 
 impl Stream {
+    // A direct socket and the local VLESS helper do not expose TLS shutdown.
+    fn has_tls(&self) -> bool {
+        self.channel.is_some() && self._helper.is_none()
+    }
+
     pub fn direct(io: tokio::net::TcpStream) -> Self {
         Self {
             io: Box::new(io),
             channel: None,
+            failure: None,
             _helper: None,
         }
     }
@@ -220,6 +228,7 @@ impl Stream {
         Self {
             io: Box::new(io),
             channel: Some(channel),
+            failure: None,
             _helper: None,
         }
     }
@@ -232,7 +241,15 @@ impl AsyncRead for Stream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        std::task::ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
+        std::task::ready!(Pin::new(&mut self.io).poll_read(cx, buf)).inspect_err(|error| {
+            self.failure = Some(
+                if self.has_tls() && error.kind() == io::ErrorKind::UnexpectedEof {
+                    ExitIo::TlsEof
+                } else {
+                    ExitIo::Read
+                },
+            );
+        })?;
         if let Some(channel) = &self.channel {
             channel
                 .rx
@@ -247,16 +264,95 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let n = std::task::ready!(Pin::new(&mut self.io).poll_write(cx, buf))?;
+        let result = std::task::ready!(Pin::new(&mut self.io).poll_write(cx, buf));
+        if result.is_err() || (matches!(result, Ok(0)) && !buf.is_empty()) {
+            self.failure = Some(ExitIo::Write);
+        }
+        let n = result?;
         if let Some(channel) = &self.channel {
             channel.tx.fetch_add(n as u64, Relaxed);
         }
         Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        let result = Pin::new(&mut self.io).poll_flush(cx);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.failure = Some(ExitIo::Write);
+        }
+        result
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        let result = Pin::new(&mut self.io).poll_shutdown(cx);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.failure = Some(if self.has_tls() {
+                ExitIo::TlsShutdown
+            } else {
+                ExitIo::Shutdown
+            });
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    struct FailedIo;
+
+    impl AsyncRead for FailedIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+        }
+    }
+
+    impl AsyncWrite for FailedIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_io_identifies_the_failed_operation_and_only_labels_outer_tls() {
+        for tls in [false, true] {
+            let mut stream = Stream {
+                io: Box::new(FailedIo),
+                channel: tls.then(Arc::default),
+                _helper: None,
+                failure: None,
+            };
+            assert!(stream.read_u8().await.is_err());
+            assert!(stream.failure.take() == Some(if tls { ExitIo::TlsEof } else { ExitIo::Read }));
+            assert!(stream.write_u8(1).await.is_err());
+            assert!(stream.failure.take() == Some(ExitIo::Write));
+            assert!(stream.flush().await.is_err());
+            assert!(stream.failure.take() == Some(ExitIo::Write));
+            assert!(stream.shutdown().await.is_err());
+            assert!(
+                stream.failure.take()
+                    == Some(if tls {
+                        ExitIo::TlsShutdown
+                    } else {
+                        ExitIo::Shutdown
+                    })
+            );
+        }
     }
 }
