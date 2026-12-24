@@ -46,7 +46,7 @@ pub struct DnsRules {
     pub block_dot: bool,
 }
 
-pub fn domain(name: &str) -> bool {
+fn domain(name: &str) -> bool {
     name.contains('.') && domain_suffix(name)
 }
 

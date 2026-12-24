@@ -11,7 +11,7 @@ use crate::{
 };
 use gateway_api::Policy;
 use rustls::{
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer},
     server::WebPkiClientVerifier,
     RootCertStore, ServerConfig,
 };
@@ -82,7 +82,12 @@ fn hostname(head: &[u8]) -> Result<String, Error> {
         .headers
         .iter()
         .filter(|h| h.name.eq_ignore_ascii_case("host"));
-    if !gateway_api::dns_domain(&name)
+    // CONNECT requires a multi-label hostname, without service labels or a trailing dot.
+    if DnsName::try_from(name.as_str()).is_err()
+        || name.contains('_')
+        || !name
+            .rsplit_once('.')
+            .is_some_and(|(_, last)| last.bytes().any(|b| b.is_ascii_lowercase()))
         || !hosts
             .next()
             .is_some_and(|h| h.value.eq_ignore_ascii_case(authority.as_bytes()))
@@ -235,11 +240,19 @@ mod tests {
             hostname(request("WWW.Example.org:443").as_bytes()).unwrap(),
             "www.example.org"
         );
+        let long_label = format!("{}.test:443", "x".repeat(64));
         for bad in [
+            &long_label[..],
             "127.0.0.1:443",
             "[::1]:443",
             "site.test:53",
             "localhost:443",
+            "site.test.:443",
+            "site.12-34:443",
+            "_service.test:443",
+            "-bad.test:443",
+            "bad-.test:443",
+            "site.123:443",
             "site.test",
             "user@site.test:443",
             "a..test:443",
