@@ -68,13 +68,30 @@ checkIP = 198.51.100.42
 
 2. Activate the configuration in the workstation client. Confirm it owns the loopback socket before starting the browser.
 
-3. In a separate terminal, launch a dedicated browser instance. Keep the resolver exception limited to the numeric helper address.
+3. Use a Linux Chromium build that honors a custom user data directory. From the repository root, run the [workstation launcher](../scripts/secure-chromium.sh) as your ordinary user. Replace the URL with a permitted HTTPS site.
 
 ```bash
-chromium --user-data-dir="$HOME/.config/outbound-proxy-browser" --proxy-server=http://127.0.0.1:19873 '--proxy-bypass-list=<-loopback>' '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1' --disable-background-networking --disable-extensions --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp https://example.com/
+./scripts/secure-chromium.sh https://example.com/
 ```
 
-4. Disable Secure DNS and page preloading in the dedicated profile. Check the effective settings and policies. Close the browser before stopping the helper.
+4. Check the profile path in `chrome://version` and effective policies in `chrome://policy`. Stop if the browser reuses another profile or overrides these settings. Run the packet check below before relying on this setup.
+5. Close the dedicated browser before stopping the helper. Normal exit removes the temporary profile, including its cookies, sessions and bookmarks. The launcher leaves the regular browser profile untouched.
+
+The launcher creates a private directory under your home directory. Before the first navigation it disables browser Secure DNS and page prediction. It sets `webrtc.ip_handling_policy` to `disable_non_proxied_udp`. This can prevent calls that require direct UDP. The resolver exception covers only the numeric loopback helper. The proxy still resolves site names through the profile's encrypted resolver.
+
+On Chromium 159.0.8154.112 the previous command-line flag alone allowed WebRTC to announce a random `.local` name and the client's IPv4 address over multicast DNS. The announcement contained no site name. NetLog missed it. Do not reuse the previous launch command.
+
+## Check Chromium for local traffic
+
+Run the [offline regression](../tests/secure-chromium.sh) on Linux with Bash, unprivileged user and network namespaces, util-linux, iproute2, OpenSSL, NSS certutil, Node.js, dumpcap and tshark. Use the same Chromium build as the workstation. No running helper or device key is needed.
+
+```bash
+./tests/secure-chromium.sh
+```
+
+The test uses an isolated dual-stack network and a temporary trust store. A loopback CONNECT fixture serves an HTTPS page with DNS prefetch and a WebRTC offer. The page must load with the fixture running and fail after it stops. Both captures must contain traffic and report zero drops. Any UDP packet, including mDNS on port 5353, or TCP outside the loopback helper fails the check. A missing prerequisite or failed capture leaves the browser unqualified.
+
+Repeat the check after a browser update. The fixture tests the launcher. Verify the actual helper, provider and device separately.
 
 ## Qualify DNS and failure handling
 
@@ -95,4 +112,4 @@ The [integration test](../crates/proxy/tests/secure.rs) uses ephemeral certifica
 
 On Linux, curl 8.5.0 and headless Chromium 159.0.8154.112 through stunnel loaded a synthetic HTTPS site. Both failed when the resolver or proxy stopped. Chromium also failed when the helper stopped. The trace showed no client DNS transaction for the site.
 
-Chromium attempted a separate UDP socket connection to `[2001:4860:4860::8888]:443`. It failed before sending data on the test host. Repeat the check on a dual-stack network. If the policy forbids even an attempted socket outside the proxy, use a network boundary that enforces that policy.
+On the isolated dual-stack network, Chromium attempted a separate UDP socket connection to `[2001:4860:4860::8888]:443`. No packet to that address appeared in the capture. If the policy forbids even an attempted socket outside the proxy, use a network boundary that enforces that policy.
