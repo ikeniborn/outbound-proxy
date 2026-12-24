@@ -93,11 +93,11 @@ async fn expiry_and_closed_grants_do_not_reappear_on_reload() {
     users.refresh().await;
     let mut lease = users.authenticate(peer, header.as_bytes()).await.unwrap();
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    users.refresh().await;
-    tokio::time::timeout(Duration::from_secs(1), lease.revoked())
+    // A pending file read must not extend an already issued grant.
+    tokio::time::timeout(Duration::from_secs(5), lease.revoked())
         .await
-        .unwrap();
+        .expect("expiry must wake a live session without another file refresh");
+    assert!(!record.active());
     std::fs::write(&path, &line).unwrap();
     users.refresh().await;
     let mut other = users.authenticate(peer, header.as_bytes()).await.unwrap();

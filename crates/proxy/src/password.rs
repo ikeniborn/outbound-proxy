@@ -136,15 +136,21 @@ pub(crate) struct Session {
 
 impl Session {
     pub async fn revoked(&mut self) {
-        while self
-            .updates
-            .borrow_and_update()
-            .get(&self.account.record.login)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.account) && current.record.active())
-        {
-            if self.updates.changed().await.is_err() {
-                break;
-            }
+        let account = &self.account;
+        let withdrawn = self.updates.wait_for(|accounts| {
+            !accounts
+                .get(&account.record.login)
+                .is_some_and(|current| Arc::ptr_eq(current, account) && current.record.active())
+        });
+        // Enforce the issued deadline even if the next snapshot read stalls.
+        if let Some(end) = account.record.expires {
+            let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+                return;
+            };
+            let remaining = Duration::from_secs(end).saturating_sub(now);
+            let _ = tokio::time::timeout(remaining, withdrawn).await;
+        } else {
+            let _ = withdrawn.await;
         }
     }
 }

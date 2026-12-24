@@ -62,7 +62,7 @@ Choose a unique, case-sensitive login of 1–64 ASCII letters, digits, dots, und
 - Set `expires` to a Unix timestamp in seconds or `null` for no expiry. Keep the server clock synchronized.
 - For creation, add the generated line to a private copy. For a reset, replace the previous line for that login. For revocation, remove the line. An empty file denies all password access.
 - Check ownership and permissions before atomically renaming the complete copy to `accounts.jsonl`. Never truncate the active file. Serialize administrator changes.
-- The listener reads the file about once per second. A changed, removed or expired record closes that user's pending and established tunnels. Check the old credential and a retained user before the next change. Changes reversed between reads can go unnoticed.
+- The listener reads the file about once per second. Changing or removing a record closes that user's pending and established tunnels on reload. Expiry closes them even when the next file read stalls. Check the old credential and a retained user before the next change. Changes reversed between reads can go unnoticed.
 - A missing, unsafe or malformed file during operation revokes all password grants. Correct the current approved account list. Do not restore a superseded file that could re-enable revoked logins.
 - Keep this directory separate from the catalog. No catalog migration occurs. Protect backups separately. Server certificates still require a service restart.
 
