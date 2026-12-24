@@ -47,11 +47,11 @@ curl -q --noproxy "" --proxy https://198.51.100.42:443 --proxy-cacert ./server-c
 
 Keep certificate verification enabled for both TLS connections. The outer connection checks the proxy identity. The inner connection checks the website identity.
 
-## Connect a Chromium browser through stunnel
+## Connect Chromium through a workstation TLS helper
 
 Use this helper only on a trusted single-user workstation. Other local processes can use its listening socket with the device identity. Avoid this method on shared systems.
 
-1. Install or provide stunnel and Chromium in user-accessible paths. Replace the example address and paths in a private file named `secure.conf`.
+1. On the client workstation, prepare a private configuration for an independently managed stunnel client. Replace the address and paths below. Keep the helper and its configuration outside the server deployment.
 
 ```ini
 foreground = yes
@@ -66,11 +66,7 @@ verifyChain = yes
 checkIP = 198.51.100.42
 ```
 
-2. Start the helper. Confirm it owns the loopback socket before starting the browser.
-
-```bash
-stunnel ./secure.conf
-```
+2. Activate the configuration in the workstation client. Confirm it owns the loopback socket before starting the browser.
 
 3. In a separate terminal, launch a dedicated browser instance. Keep the resolver exception limited to the numeric helper address.
 
