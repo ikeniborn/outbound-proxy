@@ -1280,7 +1280,7 @@ fn analytics_shows_routing_errors_from_the_current_profile_snapshot() -> Result 
       const profile = {name:"New profile",domains:["example.org"],upstreams:["second"]};
       const dns = {mode:"default",provider:null,domains:[],block_dot:false};
       const provider = {protocol:"doh",tls_name:"resolver.example",addresses:["192.0.2.1"]};
-      const failure = {time:42,source:"VPN DNS",host:"failed.test",profile:null,reason:"timeout"};
+      const failure = {time:42,source:"VPN DNS",host:"failed.test",profile:null,reason:"Timeout during TLS handshake"};
       let errors = [{...failure,source:"Published",profile:"<img src=x>",reason:"429 Too Many Requests"}, failure];
       let delayed, status = 200, generation = "new", releaseDns;
       window.fetch = async (path,opts) => {
@@ -1302,6 +1302,7 @@ fn analytics_shows_routing_errors_from_the_current_profile_snapshot() -> Result 
       click("#nav-analytics");
       choose("errors");
       if (!await until(()=>rows.rows.length === 2) || view.selectedOptions[0].text !== "Errors"
+          || !rows.innerText.includes("Timeout during TLS handshake")
           || !rows.innerText.includes("429 Too Many Requests") || !rows.innerText.includes("VPN DNS")
           || rows.querySelector("img") || rows.querySelectorAll("select").length !== 1
           || shown("#analytics-clear") || shown("#analytics-filter") || shown("#attempt-summary")
@@ -1374,9 +1375,10 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
         {...item,host:"",profile:null,upstream:"ft6",successes:2,failures:0}
       ];
       const quality = [{source:"Published",upstream:"<img src=x>",retry_failures:1,recovered:2,
-        setup_errors:{timeout:2},relay:{complete:6,client_io:1,exit_io:1,idle:1,cancelled:1},relay_ms:5000,http_errors:1}];
+        setup_errors:{timeout:2},relay:{complete:6,client_io:1,exit_io:1,idle:1,cancelled:1},
+        exit_io_details:{tls_eof:1},relay_ms:5000,http_errors:1}];
       window.fetch = async (path,opts) => {
-        if (path === "/api/quality" && opts.method === "GET" && opts.headers["X-CSRF-Token"] === "session")
+        if (path === "/api/quality/details" && opts.method === "GET" && opts.headers["X-CSRF-Token"] === "session")
           return Response.json(cleared ? [] : quality);
         if (path === "/api/analytics/clients") return Response.json([]);
         if (path !== "/api/analytics") return original(path,opts);
@@ -1418,12 +1420,15 @@ fn analytics_groups_visible_routes_filters_and_clears_on_confirmation() -> Resul
       if (!await until(()=>$("#quality-ended").textContent === "10") || shown("#analytics-filter")
           || $("#quality-failed").textContent !== "2" || $("#quality-errors").textContent !== "2"
           || $("#analytics-rows img") || !rows()[0].innerText.includes("500 мс")
+          || !rows()[0].innerText.includes("Обрыв TLS при чтении × 1")
           || !rows()[0].innerText.includes("Тайм-аут") || !rows()[0].innerText.includes("2 / 10")) return false;
+      delete quality[0].exit_io_details;
       switchTo("attempts");
       if (!await until(()=>rows().length === 1 && rows()[0].innerText.includes("ft1")) ||
           $("#analytics-filter").value !== "ft1") return false;
       switchTo("quality");
-      if (!await until(()=>$("#quality-ended").textContent === "10")) return false;
+      if (!await until(()=>$("#quality-ended").textContent === "10" && rows()[0]?.innerText.includes("На выходе × 1"))
+          || rows()[0].innerText.includes("Обрыв TLS")) return false;
       window.confirm = () => false;
       click("#analytics-clear");
       if (cleared) return false;
@@ -1469,12 +1474,14 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         qa.forwarding = true;
         await refresh();
         const exits = () => [...document.querySelectorAll("#profile-choices dd")].map(x=>x.textContent);
-        if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
+        if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Unavailable") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
             || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || shown("#selected")
             || shown("#selection-label") || !$(".preferred").textContent.includes("second")) return false;
+        if (!document.querySelectorAll(".preferred")[1].textContent.includes("Unavailable")) return false;
+        choices[1].retry=false;
         choices[0].upstream="first";
         await refreshHealth();
-        if (exits()[0] !== "first" || !$(".preferred").textContent.includes("first")) return false;
+        if (exits()[0] !== "first" || exits()[1] !== "third" || !$(".preferred").textContent.includes("first")) return false;
         profiles[1].domains.push("*");
         await refresh();
         if (exits().length !== 3 || exits().includes("DIRECT")) return false;

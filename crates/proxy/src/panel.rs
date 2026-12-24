@@ -80,7 +80,7 @@ struct ClearAnalytics {
 enum Request {
     Analytics { clear: bool, expiry: Instant },
     Clients(Instant),
-    Quality(Instant),
+    Quality { details: bool, expiry: Instant },
     RevealUri(MemberRequest, Instant),
     CompareDns(MemberRequest, Instant),
     Asset(&'static str, String),
@@ -228,7 +228,10 @@ impl Panel {
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
             "/api/analytics/clients" => Ok(Request::Clients(self.authenticate(headers)?)),
-            "/api/quality" => Ok(Request::Quality(self.authenticate(headers)?)),
+            "/api/quality" | "/api/quality/details" => Ok(Request::Quality {
+                details: path == "/api/quality/details",
+                expiry: self.authenticate(headers)?,
+            }),
             "/api/analytics" => Ok(Request::Analytics {
                 clear: false,
                 expiry: self.authenticate(headers)?,
@@ -434,11 +437,19 @@ impl Panel {
                 }
                 Reply::json(200, self.service.owner.analytics().clients())
             }
-            Request::Quality(expiry) => {
+            Request::Quality { details, expiry } => {
                 if Instant::now() >= expiry {
                     return Reply::error(403, "Request rejected.");
                 }
-                Reply::json(200, self.service.owner.analytics().quality.rows())
+                let stats = self.service.owner.analytics();
+                Reply::json(
+                    200,
+                    if details {
+                        stats.quality.detailed_rows()
+                    } else {
+                        stats.quality.rows()
+                    },
+                )
             }
             Request::Analytics { clear, expiry } => {
                 if Instant::now() >= expiry {

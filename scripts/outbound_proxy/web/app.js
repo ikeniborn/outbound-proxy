@@ -1019,6 +1019,7 @@ const routingPanel = (() => {
       const item = document.createElement("div");
       const title = document.createElement("dt");
       const exit = document.createElement("dd");
+      item.classList.toggle("unavailable", failed);
       title.textContent = label;
       exit.textContent = value;
       exit.classList.toggle("failed", failed);
@@ -1042,9 +1043,9 @@ const routingPanel = (() => {
         result.textContent = t("Route or settings changed. Not checked yet.");
       }
       const value = !choice ? t("No data") : !choice.upstream ? t("No upstream")
-        : choice.retry ? t("Retry {0} (all failed)", choice.upstream) : choice.upstream;
+        : choice.retry ? t("Unavailable · Retry via {0}", choice.upstream) : choice.upstream;
       const failed = Boolean(choice && (!choice.upstream || choice.retry));
-      field.textContent = !active ? "" : profile.disabled ? "DIRECT" : t("First choice: {0}", value);
+      field.textContent = !active ? "" : profile.disabled ? "DIRECT" : failed ? value : t("First choice: {0}", value);
       if (profile.disabled) item.querySelector(".backup").textContent = t("Settings saved");
       field.classList.toggle("failed", failed);
       if (active && !profile.disabled) add(profile.name, value, failed);
@@ -1250,6 +1251,8 @@ const domainAnalytics = (() => {
   let timer, revision = 0;
 
   const reasons = {
+    read: "Exit read", write: "Exit write", shutdown: "Exit shutdown",
+    tls_eof: "Unexpected TLS end", tls_shutdown: "TLS shutdown",
     complete: "Normal end", client_io: "Client I/O", exit_io: "Exit I/O", interrupted: "Unknown side",
     client_closed: "Client closed", idle: "Idle expiry", cancelled: "Cancelled", admission: "Admission denied",
     invalid_request: "Invalid request", timeout: "Timeout", refused: "Refused", setup_error: "Setup error"
@@ -1257,7 +1260,11 @@ const domainAnalytics = (() => {
   function renderQuality(body) {
     const headers = [...el("quality-columns").cells].map(cell => cell.textContent);
     const total = counts => Object.values(counts).reduce((sum, n) => sum + n, 0);
-    const breakdown = counts => Object.entries(counts).map(([key, n]) => t(reasons[key]) + " × " + n);
+    const breakdown = (counts, details) => Object.entries(counts).map(([key, n]) => {
+      const label = (reasons[key] ? t(reasons[key]) : key) + " × " + n;
+      if (key !== "exit_io" || !details) return label;
+      return label + " (" + breakdown(details).join(", ") + ")";
+    });
     const percent = new Intl.NumberFormat(document.documentElement.lang, {style:"percent", maximumFractionDigits:2});
     let failed = 0, ended = 0, errors = 0;
     for (const row of rows) {
@@ -1268,7 +1275,7 @@ const domainAnalytics = (() => {
       ended += count;
       errors += lost;
       const exit = row.upstream ? t("Via {0}", row.upstream) : row.direct ? "DIRECT" : t("No upstream");
-      const results = breakdown(relay);
+      const results = breakdown(relay, row.exit_io_details);
       if (row.http_errors) results.push(t("Including HTTP errors") + " × " + row.http_errors);
       const values = [t(row.source), exit, breakdown(row.setup_errors).join(" · ") || "—",
         t("Retried elsewhere {0} · Opened on retry {1}", row.retry_failures, row.recovered),
@@ -1403,7 +1410,7 @@ const domainAnalytics = (() => {
     view.disabled = reset;
     error.hidden = true;
     try {
-      const paths = {clients:"/api/analytics/clients", attempts:"/api/analytics", quality:"/api/quality"};
+      const paths = {clients:"/api/analytics/clients", attempts:"/api/analytics", quality:"/api/quality/details"};
       let result;
       if (reset) result = await request("/api/analytics", {clear:true});
       else if (view.value === "errors") result = await (routing || request("/api/routing"));

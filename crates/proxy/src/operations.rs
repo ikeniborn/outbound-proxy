@@ -1275,13 +1275,17 @@ mod tests {
             let attempts = serde_json::to_value(f.owner.analytics().rows()).unwrap();
             assert_eq!(attempts[0]["successes"], 1);
             assert_eq!(attempts[1]["successes"], 1);
-            let rows = serde_json::to_value(f.owner.analytics().quality.rows()).unwrap();
+            let rows = serde_json::to_value(f.owner.analytics().quality.detailed_rows()).unwrap();
             assert_eq!(rows.as_array().unwrap().len(), 1);
             assert_eq!(rows[0]["source"], "Published");
             assert_eq!(rows[0]["upstream"], "selected");
             assert_eq!(
                 rows[0]["relay"],
                 serde_json::json!({"exit_io":1,"interrupted":1})
+            );
+            assert_eq!(
+                rows[0]["exit_io_details"],
+                serde_json::json!({"tls_eof": 1})
             );
             assert_eq!(rows[0]["setup_errors"], serde_json::json!({}));
             assert!(!rows.to_string().contains("example"));
@@ -1458,30 +1462,118 @@ check_domain: "example.com".into(),
         .await;
     }
 
+    async fn office_profile() -> Fixture {
+        // The internal 127.0.0.1 listener is reserved for selected-upstream probes.
+        let f = Fixture::with_listeners("127.0.0.2", false).await;
+        let view = f.owner.run(Action::Boot).await.unwrap();
+        let mut edit = *view.routing.unwrap();
+        edit.routing = serde_json::from_value(serde_json::json!({
+            "enabled":true,"profiles":[{"name":"office","upstreams":["selected"],"domains":["example.org"]}]
+        }))
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        f.owner.configure_routing(edit, deadline).await.unwrap();
+        f
+    }
+
     #[tokio::test]
-    async fn profiles_log_connect_refusals_with_the_requested_domain() {
-        within(async {
-            // The internal 127.0.0.1 listener is reserved for selected-upstream probes.
-            let f = Fixture::with_listeners("127.0.0.2", false).await;
-            let view = f.owner.run(Action::Boot).await.unwrap();
-            let mut edit = *view.routing.unwrap();
-            edit.routing = serde_json::from_value(serde_json::json!({
-                "enabled":true,"profiles":[{"name":"office","upstreams":["selected"],"domains":["example.org"]}]
-            }))
+    async fn profiles_report_a_stalled_tls_handshake_without_a_remote_504() {
+        let f = office_profile().await;
+        let mut client = TcpStream::connect(f.address).await.unwrap();
+        client
+            .write_all(b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\n\r\n")
+            .await
             .unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            f.owner.configure_routing(edit, deadline).await.unwrap();
+        let (mut peer, _) = within(f.upstream.accept()).await.unwrap();
+        // Wait for the actual TLS handshake before expiring the setup budget.
+        assert_eq!(within(peer.read_u8()).await.unwrap(), 22);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        assert!(within(head(&mut client)).await.starts_with("HTTP/1.1 504"));
+        let errors = f.owner.routing_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["reason"], "Timeout during TLS handshake");
+        assert_eq!(f.profile_choices().unwrap()[0]["retry"], true);
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn profiles_distinguish_http_header_timeout_from_a_received_504() {
+        let f = office_profile().await;
+        for local in [true, false] {
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            client
+                .write_all(b"GET http://api.example.org/ HTTP/1.1\r\nHost: api.example.org\r\n\r\n")
+                .await
+                .unwrap();
+            let socket = within(f.upstream.accept()).await.unwrap().0;
+            let mut peer = within(f.ca.server("127.0.0.1").accept(socket))
+                .await
+                .unwrap();
+            within(head(&mut peer)).await;
+            if local {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(16)).await;
+                tokio::time::resume();
+            } else {
+                peer.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                peer.flush().await.unwrap();
+            }
+            assert!(within(head(&mut client)).await.starts_with("HTTP/1.1 504"));
+            let expected = if local {
+                "Timeout waiting for HTTP response headers"
+            } else {
+                "504 Gateway Timeout"
+            };
+            assert_eq!(f.owner.routing_errors()[0]["reason"], expected);
+        }
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn profiles_log_remote_connect_504_without_changing_the_client_response() {
+        within(async {
+            let f = office_profile().await;
             let mut client = TcpStream::connect(f.address).await.unwrap();
             client
                 .write_all(b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\n\r\n")
                 .await
                 .unwrap();
-            let mut peer = f
-                .ca
-                .server("127.0.0.1")
-                .accept(f.upstream.accept().await.unwrap().0)
+            let mut peer =
+                f.ca.server("127.0.0.1")
+                    .accept(f.upstream.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+            assert!(head(&mut peer).await.starts_with("CONNECT "));
+            peer.write_all(b"HTTP/1.1 504 Private text\r\nContent-Length: 0\r\n\r\n")
                 .await
                 .unwrap();
+            peer.flush().await.unwrap();
+            assert!(head(&mut client).await.starts_with("HTTP/1.1 502"));
+            assert_eq!(f.owner.routing_errors()[0]["reason"], "504 Gateway Timeout");
+            assert_eq!(f.profile_choices().unwrap()[0]["retry"], true);
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn profiles_log_connect_refusals_with_the_requested_domain() {
+        within(async {
+            let f = office_profile().await;
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            client
+                .write_all(b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\n\r\n")
+                .await
+                .unwrap();
+            let mut peer =
+                f.ca.server("127.0.0.1")
+                    .accept(f.upstream.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
             assert!(head(&mut peer)
                 .await
                 .starts_with("CONNECT api.example.org:443 "));

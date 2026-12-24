@@ -152,6 +152,14 @@ Unclassified frames, earlier listener rejections, DNS requests and private failo
 The proxy stores no client identity, destination, credentials, payload or raw error text in this summary.
 The summary never changes candidate order, deadlines or retry eligibility.
 
+Authenticated GET `/api/quality/details` returns the same snapshot with additional counters when available.
+The optional `exit_io_details` map breaks down `relay.exit_io` by `read`, `write`, `shutdown`, `tls_eof` and `tls_shutdown`.
+Only the first terminal outcome counts. A client-side error recorded first suppresses exit details.
+GET `/api/quality` preserves the original fields and totals. The panel accepts rows without details.
+The routing log keeps its five fields. A setup future tracks its current phase across nested timeouts and retries.
+A local timeout uses a fixed phase label in `reason`. Remote HTTP errors keep their status.
+The panel uses the existing profile choice and retry flag to show unavailability without changing selection.
+
 ## Optional WireGuard gateway
 
 The [gateway](../crates/gateway/src/) uses the same immutable image as the proxy with a separate entry point and UID 10003. It processes WireGuard in userspace on a dedicated transport bridge. It has no host tunnel interface, provider catalog or Docker socket. Two [Unix sockets](../crates/gateway-api/src/ipc.rs) separate control from traffic. Each endpoint verifies its peer's identity.
