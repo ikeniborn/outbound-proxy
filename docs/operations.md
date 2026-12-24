@@ -135,7 +135,9 @@ With rules and forwarding on, check **First choice for new connections** under *
 **Overview** shows **Selected upstream** only when domain rules are off.
 If another tab enables rules, the next profile health update hides the previous selection. Click **Refresh status** to load the new choices.
 The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
-**Retry** means that every member has a known failure. The service can still try those members in priority order.
+**Unavailable** in Overview and Routing means every member of that profile has a known failure.
+**Retry via** names the first member the service will try. The warning clears when a member recovers and the panel refreshes.
+A failed primary with a usable backup shows the backup as the first choice.
 **No upstream** means the profile has no members. **No data** means a current choice is unavailable.
 VPN DNS uses this order for every matching question. Use **Check upstreams** for all members. Use **Check internet** for the first choice and its exit IP. The global selection still handles automatic failover probes. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
 
@@ -158,6 +160,12 @@ To return published endpoints and Docker clients to the selected upstream, click
 3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The totals reflect visible rows. Unknown names do not increase the domain count.
 4. Select **Errors** to inspect up to 100 recent routing failures since restart, including VPN DNS failures. Each entry shows the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429.
 5. For a failed DIRECT domain, choose a profile in the row, review the domain in the editor and save. For a failed profile, check its members and their availability in **Routing**.
+
+For a local timeout, **Reason** identifies the operation in progress when the setup budget expired.
+Possible stages include address lookup, TCP, TLS, VLESS setup, proxy CONNECT, DNS resolver TLS, DNS query and HTTP response headers.
+A VPN DNS entry can show a TLS timeout while opening the proxy connection, before the resolver receives a question.
+The log preserves a final HTTP error from CONNECT or DNS over HTTPS even when the client receives a generic failure.
+For example, a remote 504 appears as **504 Gateway Timeout**. The phase alone cannot identify the device that caused a delay.
 
 **Clear analytics** is available in the three statistical reports. It clears client data, domain attempts and connection quality, including hidden rows, after confirmation. The separate error log survives this action. A service restart clears the log.
 
@@ -196,6 +204,14 @@ Switch back to **Domain attempts** to inspect individual destinations. Both doma
 | Transfer results | Each established connection has one outcome. HTTP 403, 407 and 5xx are an overlapping subset. A complete error response can have a normal end. |
 | Transfer errors | The numerator includes client I/O errors, exit I/O errors and interrupted transfers with an unknown side. The denominator includes all ended transfers. |
 | Mean duration | The elapsed time from setup success to termination, averaged over ended transfers. It includes idle time. |
+
+Read the breakdown beside **Exit I/O**. Each detail is part of the total.
+Read and write identify the failed operation on the exit stream. Write includes flushing buffered bytes.
+**Unexpected TLS end** means the service saw an unexpected end while reading the outer TLS stream.
+This can occur after a complete response if the peer omits the TLS close notification.
+**TLS shutdown** identifies a failure while closing the local TLS write channel.
+**Exit shutdown** covers shutdown of a direct socket or a local helper connection.
+Check the client result before concluding that a transfer failed.
 
 A timeout on the first member followed by a working backup contributes one retry and one transfer.
 Idle expiry, observed VPN client closure and cancellation during route changes are separate from transfer errors.

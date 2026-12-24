@@ -58,6 +58,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 1.1rem; height: 1.1
 #profile-status h3 { font-size: 1rem; margin: 0; }
 #profile-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .6rem; margin: .55rem 0; }
 #profile-choices div { padding: .6rem .8rem; border-radius: .45rem; background: #eef6f4; overflow-wrap: anywhere; }
+#profile-choices .unavailable { background: #fff0ec; }
 #profile-choices dd, .preferred { color: var(--accent); }
 #profile-choices .failed, .preferred.failed { color: #a33324; }
 .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 1rem;

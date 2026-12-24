@@ -60,6 +60,7 @@ struct Routing {
 impl Routing {
     async fn connect(&self, target: &Authority) -> Result<Stream, Error> {
         bounded(SETUP, async {
+            transport::Phase::Lookup.enter();
             let addresses =
                 tokio::net::lookup_host((target.host(), target.port_u16().unwrap_or(80)))
                     .await
@@ -70,6 +71,7 @@ impl Routing {
                 _ => None,
             });
             let address = allowed.next().ok_or(Error::Upstream)?;
+            transport::Phase::Tcp.enter();
             TcpStream::connect(address)
                 .await
                 .map(Stream::direct)
@@ -490,7 +492,7 @@ async fn serve(
             profile,
             upstream: selected.as_deref(),
         };
-        let result = relay(
+        let (result, phase) = transport::track_setup(relay(
             request,
             entry,
             transport,
@@ -498,9 +500,10 @@ async fn serve(
             observation,
             enabled,
             &mut attempt,
-        )
+        ))
         .await;
         let received = result.is_ok();
+        let timed_out = matches!(result, Err(Error::Timeout));
         let reply = match result {
             Ok(reply) => reply,
             Err(Error::Timeout) => {
@@ -532,7 +535,8 @@ async fn serve(
             }
             transport.analytics.record(&attempt, !failed);
             if failed && enabled.is_some() {
-                transport.record_failure(route.source, &host, profile, &status.to_string());
+                let reason = phase.reason(timed_out, status);
+                transport.record_failure(route.source, &host, profile, &reason);
             }
         }
         Ok::<_, Infallible>(reply)
@@ -567,6 +571,7 @@ async fn serve(
                 .await
                 .is_err()
         {
+            observation.exit_io(upstream.failure);
             return End::ExitIo;
         }
     }
@@ -789,7 +794,10 @@ async fn relay<'a>(
     tokio::pin!(send);
     let response = tokio::select! {
         response = &mut send => response,
-        _ = uploaded => bounded(SETUP, send).await,
+        _ = uploaded => {
+            transport::Phase::HttpHeaders.enter();
+            bounded(SETUP, send).await
+        },
     };
     // The request may already have reached the origin. Only influence the next connection.
     if let Some(channel) = member {

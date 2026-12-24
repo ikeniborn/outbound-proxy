@@ -56,6 +56,61 @@ pub async fn probe(entry: &Entry) -> Result<(), Error> {
     Transport::system()?.probe(entry).await
 }
 
+// A deadline can expire outside the operation it interrupts. Scope the last
+// phase to one setup future, including nested DNS tunnels and member retries.
+tokio::task_local! {
+    static PHASE: std::cell::Cell<Phase>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    Setup,
+    Lookup,
+    Tcp,
+    Tls,
+    Connect,
+    Vless,
+    HttpHeaders,
+    ResolverTls,
+    DnsQuery,
+    RemoteStatus(StatusCode),
+}
+
+impl Phase {
+    pub(crate) fn enter(self) {
+        // Private probes and non-routing calls do not produce routing errors.
+        let _ = PHASE.try_with(|phase| phase.set(self));
+    }
+
+    pub(crate) fn reason(self, timed_out: bool, fallback: impl ToString) -> String {
+        match self {
+            // Routing may normalize a remote refusal or retry it. Keep only the
+            // final status code, never the peer's reason phrase or headers.
+            Self::RemoteStatus(status) => return status.to_string(),
+            _ if !timed_out => return fallback.to_string(),
+            Self::Setup => "Timeout during connection setup",
+            Self::Lookup => "Timeout during address lookup",
+            Self::Tcp => "Timeout during TCP connection",
+            Self::Tls => "Timeout during TLS handshake",
+            Self::Connect => "Timeout during proxy CONNECT",
+            Self::Vless => "Timeout during VLESS setup",
+            Self::HttpHeaders => "Timeout waiting for HTTP response headers",
+            Self::ResolverTls => "Timeout during DNS resolver TLS handshake",
+            Self::DnsQuery => "Timeout during DNS query",
+        }
+        .to_owned()
+    }
+}
+
+pub(crate) async fn track_setup<F: Future>(operation: F) -> (F::Output, Phase) {
+    PHASE
+        .scope(std::cell::Cell::new(Phase::Setup), async {
+            let result = operation.await;
+            (result, PHASE.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 pub(crate) async fn bounded<T>(
     duration: Duration,
     operation: impl Future<Output = Result<T, Error>>,
@@ -71,7 +126,7 @@ pub(crate) enum Prepared {
 }
 
 impl Transport {
-    // Visible only in the authenticated routing dialog. Never retain a URL, header or payload.
+    // Visible only in authenticated routing data. Never retain a URL, header or payload.
     pub(crate) fn record_failure(
         &self,
         source: &str,
@@ -214,12 +269,15 @@ impl Transport {
         if endpoint.vless.is_some() {
             return Err(Error::InvalidUri);
         }
+        Phase::Lookup.enter();
         let addresses = crate::upstream_dns::resolve(&endpoint.host, endpoint.port)
             .await
             .map_err(|_| Error::Upstream)?;
+        Phase::Tcp.enter();
         let tcp = TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|_| Error::Upstream)?;
+        Phase::Tls.enter();
         self.tls(&endpoint.host, tcp).await
     }
 
@@ -231,9 +289,11 @@ impl Transport {
         &self,
         entry: &Entry,
     ) -> Result<(Stream, Option<HeaderValue>), Error> {
+        Phase::Setup.enter();
         let endpoint = parse_uri(&entry.uri)?;
         let channel = self.channels.get(entry);
         if let Some(vless) = &endpoint.vless {
+            Phase::Vless.enter();
             let stream = bounded(SETUP, channel.vless(vless)).await?;
             return Ok((stream, None));
         }
@@ -398,6 +458,7 @@ pub(crate) async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     target: &str,
     auth: Option<HeaderValue>,
 ) -> Result<(StatusCode, http1::Parts<TokioIo<S>>), Error> {
+    Phase::Connect.enter();
     let mut request = Request::connect(target).header(HOST, target);
     if let Some(auth) = auth {
         request = request.header(PROXY_AUTHORIZATION, auth);
@@ -421,6 +482,9 @@ pub(crate) async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
         _ = std::future::poll_fn(|cx| connection.poll_without_shutdown(cx)) => reply.await,
     }
     .map_err(|_| Error::Upstream)?;
+    if !response.status().is_success() {
+        Phase::RemoteStatus(response.status()).enter();
+    }
     Ok((response.status(), connection.into_parts()))
 }
 
@@ -501,11 +565,12 @@ mod tests {
                     .unwrap();
                 tls.flush().await.unwrap();
             };
-            let (result, ()) = tokio::join!(open(), async {
+            let ((result, phase), ()) = tokio::join!(track_setup(open()), async {
                 reply(&primary, 502).await;
                 reply(&backup, 200).await;
             });
             assert!(matches!(result, Ok(Prepared::Tunnel(StatusCode::OK, ..))));
+            assert!(matches!(phase, Phase::Connect));
             let rows = serde_json::to_value(transport.analytics.rows()).unwrap();
             assert_eq!(rows.as_array().unwrap().len(), 2);
             assert_eq!(rows[0]["upstream"], "two");
@@ -517,11 +582,12 @@ mod tests {
                 result,
                 Ok(Prepared::Tunnel(StatusCode::FORBIDDEN, ..))
             ));
-            let (result, ()) = tokio::join!(open(), async {
+            let ((result, phase), ()) = tokio::join!(track_setup(open()), async {
                 reply(&backup, 503).await;
-                reply(&primary, 503).await;
+                reply(&primary, 504).await;
             });
             assert!(result.is_err());
+            assert_eq!(phase.reason(false, Error::Upstream), "504 Gateway Timeout");
             assert!(timeout(Duration::from_millis(50), other.accept())
                 .await
                 .is_err());
