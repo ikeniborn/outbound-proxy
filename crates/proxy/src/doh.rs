@@ -232,10 +232,13 @@ impl Resolver {
             let response = response.await.map_err(|_| Error::Upstream)?;
             let headers = response.headers();
             let mut types = headers.get_all(CONTENT_TYPE).iter();
-            if response.status() != StatusCode::OK
-                || !types
-                    .next()
-                    .is_some_and(|t| t.as_bytes().eq_ignore_ascii_case(MEDIA.as_bytes()))
+            if response.status() != StatusCode::OK {
+                transport::Phase::RemoteStatus(response.status()).enter();
+                return Err(Error::Upstream);
+            }
+            if !types
+                .next()
+                .is_some_and(|t| t.as_bytes().eq_ignore_ascii_case(MEDIA.as_bytes()))
                 || types.next().is_some()
                 || headers.contains_key(CONTENT_LENGTH) && headers.contains_key(TRANSFER_ENCODING)
             {

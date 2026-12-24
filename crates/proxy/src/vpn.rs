@@ -201,11 +201,7 @@ impl Gateway {
         });
         let (result, phase) = transport::track_setup(query).await;
         if let Err(error) = &result {
-            let reason = if *error == Error::Timeout {
-                phase.timeout().to_owned()
-            } else {
-                error.to_string()
-            };
+            let reason = phase.reason(*error == Error::Timeout, error);
             self.transport
                 .record_failure("VPN DNS", &host, profile, &reason);
         }
@@ -394,13 +390,9 @@ impl Gateway {
             };
             self.transport.analytics.record(&attempt, result.is_ok());
             result.inspect_err(|error| {
-                let reason = if error.get_ref().and_then(|e| e.downcast_ref::<Error>())
-                    == Some(&Error::Timeout)
-                {
-                    phase.timeout().to_owned()
-                } else {
-                    error.to_string()
-                };
+                let timed_out = error.get_ref().and_then(|e| e.downcast_ref::<Error>())
+                    == Some(&Error::Timeout);
+                let reason = phase.reason(timed_out, error);
                 self.transport
                     .record_failure("VPN", attempt.host, profile, &reason);
             })?
@@ -1536,6 +1528,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn vpn_reports_remote_504_for_connect_and_dns_responses() {
+        within(async {
+            let first = Fixture::new().await;
+            let mut second = Fixture::new().await;
+            Arc::make_mut(&mut second.entry).name = "other".into();
+            let gate = gateway(first.ca.transport());
+            let mut routes = profile_dns_routes(&first, &second);
+            let refusal = b"HTTP/1.1 504 Private text\r\nContent-Length: 0\r\n\r\n";
+            let mut tcp = authorized(&routes, gate.transport.clone(), "93.184.216.34:80");
+            assert_eq!(read_frame::<Ack>(&mut tcp).await.unwrap(), Ack::Tcp);
+            tcp.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                .await
+                .unwrap();
+            let mut peer = first.proxy().await;
+            assert!(head(&mut peer).await.starts_with("CONNECT "));
+            peer.write_all(refusal).await.unwrap();
+            peer.flush().await.unwrap();
+            assert_eq!(tcp.read(&mut [0]).await.unwrap(), 0);
+            let (mut client, _grant) = dns_request(&routes, gate.clone()).await;
+            let mut server = dns_server(&first).await;
+            dns_query(&mut server, QUERY).await;
+            server.write_all(refusal).await.unwrap();
+            server.flush().await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            let errors = gate.transport.routing_errors();
+            assert_eq!(errors.len(), 2);
+            for row in errors {
+                assert_eq!(row["reason"], "504 Gateway Timeout");
+            }
+            routes.pause();
+            routes.drain().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn vpn_dns_cannot_fall_back_to_another_profile() {
         within(async {
             let first = Fixture::new().await;
@@ -1555,6 +1583,7 @@ pub(crate) mod tests {
             second.no_extra_connections().await;
             let errors = gate.transport.routing_errors();
             assert_eq!(errors[0]["profile"], "special");
+            assert_eq!(errors[0]["reason"], "503 Service Unavailable");
             routes.pause();
             routes.drain().await;
         })

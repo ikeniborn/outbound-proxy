@@ -164,7 +164,8 @@ To return published endpoints and Docker clients to the selected upstream, click
 For a local timeout, **Reason** identifies the operation in progress when the setup budget expired.
 Possible stages include address lookup, TCP, TLS, VLESS setup, proxy CONNECT, DNS resolver TLS, DNS query and HTTP response headers.
 A VPN DNS entry can show a TLS timeout while opening the proxy connection, before the resolver receives a question.
-A received HTTP 504 retains its status. The phase alone cannot identify the device that caused a delay.
+The log preserves a final HTTP error from CONNECT or DNS over HTTPS even when the client receives a generic failure.
+For example, a remote 504 appears as **504 Gateway Timeout**. The phase alone cannot identify the device that caused a delay.
 
 **Clear analytics** is available in the three statistical reports. It clears client data, domain attempts and connection quality, including hidden rows, after confirmation. The separate error log survives this action. A service restart clears the log.
 

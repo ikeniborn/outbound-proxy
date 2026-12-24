@@ -1534,6 +1534,33 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
+    async fn profiles_log_remote_connect_504_without_changing_the_client_response() {
+        within(async {
+            let f = office_profile().await;
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            client
+                .write_all(b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\n\r\n")
+                .await
+                .unwrap();
+            let mut peer =
+                f.ca.server("127.0.0.1")
+                    .accept(f.upstream.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+            assert!(head(&mut peer).await.starts_with("CONNECT "));
+            peer.write_all(b"HTTP/1.1 504 Private text\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+            assert!(head(&mut client).await.starts_with("HTTP/1.1 502"));
+            assert_eq!(f.owner.routing_errors()[0]["reason"], "504 Gateway Timeout");
+            assert_eq!(f.profile_choices().unwrap()[0]["retry"], true);
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn profiles_log_connect_refusals_with_the_requested_domain() {
         within(async {
             let f = office_profile().await;

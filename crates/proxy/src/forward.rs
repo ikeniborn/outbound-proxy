@@ -535,11 +535,7 @@ async fn serve(
             }
             transport.analytics.record(&attempt, !failed);
             if failed && enabled.is_some() {
-                let reason = if timed_out {
-                    phase.timeout().to_owned()
-                } else {
-                    status.to_string()
-                };
+                let reason = phase.reason(timed_out, status);
                 transport.record_failure(route.source, &host, profile, &reason);
             }
         }
