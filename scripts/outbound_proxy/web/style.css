@@ -98,6 +98,9 @@ dialog h2 { margin-bottom: 1rem; }
 .uri-input { display: flex; gap: .5rem; }
 #uri { margin: 0; }
 #uri-help { display: block; margin: .4rem 0 1rem; }
+#uri-examples { display: block; margin: -.25rem 0 1rem; padding: .75rem; background: #eef5f4; border-radius: .5rem; }
+#uri-examples code { display: block; color: #142b36; font-size: .77rem; overflow-wrap: anywhere; margin-bottom: .5rem; }
+#uri-examples span:not(:last-child) { font-weight: 600; color: var(--accent); }
 #client-help summary { font-size: .83rem; color: var(--accent); cursor: pointer; }
 #analytics-details > details, #analytics-details > small { display: block; margin: .7rem 0; }
 #analytics .routing-actions { margin: 1rem 0; }
@@ -238,6 +241,7 @@ dialog h2 { margin-bottom: 1rem; }
   #wg-devices button { min-height: 2.6rem; margin: 0; }
 }
 @media (max-width: 34rem) {
+  #editor { padding: .9rem; }
   .wrap { padding-inline: .65rem; }
   header .wrap { gap: .5rem; }
   h1 { font-size: 1.15rem; }

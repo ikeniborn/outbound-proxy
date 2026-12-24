@@ -360,6 +360,15 @@
         <button type="button" id="uri-show" aria-controls="uri">Show</button>
       </div>
       <small id="uri-help"></small>
+      <small id="uri-examples" hidden>
+        <span>Domain · system DNS</span>
+        <code>https://user:pass@<wbr>proxy.example:443</code>
+        <span>IPv4 · certificate for the IP address</span>
+        <code>https://user:pass@<wbr>192.0.2.10:443</code>
+        <span>IPv4 + sni · certificate for a domain</span>
+        <code>https://user:pass@<wbr>192.0.2.10:443<wbr>?sni=proxy.example</code>
+        <span>Both IPv4 formats skip DNS for the proxy address.</span>
+      </small>
       <label id="editor-routing" hidden>Routing profile<select id="editor-profile"></select></label>
       <div class="dialog-actions"><button type="button" id="cancel">Cancel</button>
         <button type="submit" class="primary">Save upstream</button></div>
