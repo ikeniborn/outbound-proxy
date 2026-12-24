@@ -36,6 +36,12 @@ Xray runs inside the proxy container. The Unix socket keeps its HTTP listener pr
 
 If setup fails, the request fails. The relay never replays an interrupted request or switches to DIRECT on upstream failure.
 
+## Optional authenticated HTTPS ingress
+
+The [secure listener](secure-proxy.md) binds TCP 18443 on the forwarding interface when configured with forwarding and routing enabled. The service loads its TLS identity after dropping privileges. It verifies the client chain and exact allowed leaf before processing a request. The private HTTP source list does not authorize this socket.
+
+The listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. The listener never selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel reports aggregate attempts under `Secure`.
+
 ## Optional routing profiles
 
 The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. A disabled suffix resolves to DIRECT before wildcard fallback. A disabled wildcard contributes no route. The startup migration never replaces explicitly disabled profiles with a legacy wildcard. The installer includes routing settings in restore checks. CLI status omits them.
