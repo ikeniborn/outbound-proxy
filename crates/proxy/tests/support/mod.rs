@@ -19,6 +19,9 @@ pub struct Ca {
 impl Ca {
     pub fn new() -> Self {
         let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Test Root");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().unwrap();
         let root = params.self_signed(&key).unwrap();
@@ -29,12 +32,17 @@ impl Ca {
         }
     }
 
-    pub fn server(&self, name: &str) -> TlsAcceptor {
+    pub fn issue(&self, name: &str) -> (rcgen::Certificate, KeyPair) {
         let key = KeyPair::generate().unwrap();
         let leaf = CertificateParams::new(vec![name.to_string()])
             .unwrap()
             .signed_by(&key, &self.issuer)
             .unwrap();
+        (leaf, key)
+    }
+
+    pub fn server(&self, name: &str) -> TlsAcceptor {
+        let (leaf, key) = self.issue(name);
         let config = ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))

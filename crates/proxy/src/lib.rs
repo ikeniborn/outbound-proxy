@@ -14,6 +14,7 @@ pub mod operations;
 pub mod panel;
 mod quality;
 pub mod runtime;
+mod secure;
 pub mod store;
 pub mod transport;
 mod upstream;
