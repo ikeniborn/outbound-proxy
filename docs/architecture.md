@@ -29,7 +29,7 @@ flowchart TD
 
 The forwarding listener checks the source address before accepting a request. Each admitted session handles one HTTP transaction or one CONNECT tunnel. The [relay](../crates/proxy/src/forward.rs) validates HTTP framing. The [transport](../crates/proxy/src/transport.rs) opens the selected path.
 
-- **HTTPS proxy.** The service verifies the provider certificate and hostname before sending proxy credentials. HTTP requests use absolute URLs. CONNECT creates a tunnel for the client's encrypted traffic.
+- **HTTPS proxy.** The service verifies the provider certificate before sending proxy credentials. For a [fixed IPv4 link](operations.md#add-an-upstream-and-verify-the-route), the numeric host controls the TCP destination. An optional `sni` name controls both TLS SNI and certificate verification. HTTP requests use absolute URLs. CONNECT creates a tunnel for the client's encrypted traffic.
 - **VLESS.** The service starts [Xray](../crates/proxy/src/upstream.rs) on demand. It passes settings on standard input and speaks HTTP proxy protocol over a private Unix socket. Xray connects to the VLESS server over TCP with TLS or REALITY. Vision is optional with REALITY.
 
 Xray runs inside the proxy container. The Unix socket keeps its HTTP listener private and avoids publishing another port. Overlapping connections for one VLESS link share the helper. The process exits when the last stream closes. A new connection can incur startup time. The image includes the [pinned executable and license](image-channels.md#vless-runtime).
@@ -117,7 +117,7 @@ The first passing eligible candidate wins. If no candidate passes, the current s
 
 Authenticated POST `/api/routing/health` accepts the saved generation and profile name. The owner checks both and queues all members on the existing worker. The panel polls `/api/health` for individual results. With active rules, the owner reads the catalog generation and measurements under the same lock. During a write, a poll can return byte counters without a verified generation. The panel only shows profile measurements and choices for the displayed generation. A changed endpoint, profile, DNS policy or test domain invalidates the old measurement. A test-domain change preserves live sessions and byte totals.
 
-The [HTTPS upstream resolver](../crates/proxy/src/upstream_dns.rs) runs in the blocking pool for forwarding and TCP health measurements.
+The [HTTPS upstream resolver](../crates/proxy/src/upstream_dns.rs) returns numeric IPv4 endpoints directly for forwarding and TCP health measurements. Only hostnames enter the blocking pool.
 When Linux reports no IPv6 address outside loopback in `/proc/net/if_inet6`, the resolver requests IPv4 addresses only.
 This prevents a lost AAAA reply from delaying a usable A record. An unreadable interface list or another IPv6 address preserves system address selection.
 Each lookup checks the current namespace. The service tries the returned addresses in order and keeps the original TLS name.

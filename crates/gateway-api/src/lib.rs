@@ -1,5 +1,7 @@
 //! Private contracts shared by the gateway and the proxy.
 
+mod https;
+pub use https::HttpsServer;
 mod vless;
 pub use vless::Vless;
 mod dns;

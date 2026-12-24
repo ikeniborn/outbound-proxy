@@ -7,7 +7,7 @@ Use this optional entrance with a dedicated application profile. It protects req
 Use a candidate image containing this feature. The default installation leaves it off. This example applies to a standalone Linux Compose deployment. The managed installer does not provision this overlay. Keep it separate from installer-managed configuration.
 
 1. Enable forwarding and routing profiles. Assign the test domain to an enabled profile.
-2. Add a provider with a numeric IPv4 endpoint. For HTTPS, require a trusted server certificate with an IP subject alternative name. For VLESS, configure TLS or REALITY with the expected server identity.
+2. Add a provider with a numeric IPv4 endpoint. For HTTPS, use a certificate valid for that IP or [set the verified TLS name](operations.md#add-an-upstream-and-verify-the-route) with `?sni=proxy.example`. For VLESS, configure TLS or REALITY with the expected server identity.
 3. Set the profile or member DNS policy. Confirm that the provider permits numeric CONNECT to the resolver and the destination.
 4. Prepare the following PEM files outside the repository. Restrict access to the service account (UID 10001). Keep the signing keys offline.
 

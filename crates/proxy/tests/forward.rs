@@ -753,3 +753,35 @@ async fn empty_and_chunked_requests_also_bound_the_response_wait() {
     }
     f.no_extra_connections().await;
 }
+
+#[tokio::test]
+async fn fixed_https_authenticates_only_after_verifying_the_named_provider() {
+    within(async {
+        let mut f = Fixture::new().await;
+        std::sync::Arc::make_mut(&mut f.entry).uri = format!(
+            "https://fixture:fixture-pass@{}?sni=Exit.Invalid",
+            f.upstream.local_addr().unwrap()
+        );
+        for name in ["exit.invalid", "wrong.invalid", "127.0.0.1"] {
+            let (mut client, session) = f.session().await;
+            client.write_all(f.connect().as_bytes()).await.unwrap();
+            let socket = f.upstream.accept().await.unwrap().0;
+            let handshake = f.ca.server(name).accept(socket).await;
+            if name == "exit.invalid" {
+                let mut tls = handshake.unwrap();
+                assert_eq!(tls.get_ref().1.server_name(), Some("exit.invalid"));
+                assert!(authenticated(&head(&mut tls).await));
+                tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                tls.flush().await.unwrap();
+                assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+            } else {
+                assert!(handshake.is_err());
+                assert!(head(&mut client).await.starts_with("HTTP/1.1 502"));
+            }
+            drop(client);
+            session.await.unwrap();
+            f.no_extra_connections().await;
+        }
+    })
+    .await;
+}
