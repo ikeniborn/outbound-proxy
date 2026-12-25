@@ -4,6 +4,7 @@ pub mod compose;
 pub mod deploy;
 pub mod gateway;
 pub mod gateway_backup;
+pub mod https;
 pub mod journal;
 pub mod linux;
 pub mod macos;
@@ -62,6 +63,8 @@ pub struct Config {
     pub interface: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<GatewayConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<https::HttpsConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

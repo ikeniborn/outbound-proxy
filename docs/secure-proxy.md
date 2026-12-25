@@ -2,6 +2,9 @@
 
 Use a dedicated application profile. Both entrances protect requests sent through the proxy. Neither controls other processes, extensions, WebRTC or system services. Keep WireGuard for device-wide traffic.
 
+For installer-managed Linux Engine services, use [standalone ports or Traefik](https-proxy-deployment.md).
+The Compose examples below apply to independently managed test installations. Keep them separate from the installer.
+
 ## Prepare a standalone password entrance
 
 Use a dedicated Linux test environment. Keep both entrances off unless explicitly required.
@@ -40,7 +43,7 @@ A valid CONNECT without acceptable credentials receives HTTP 407 and a Basic cha
 The proxy rejects malformed targets and ordinary HTTP with 403. Admission limits can return 503.
 The server accepts up to 100 sessions per entrance. It checks up to two passwords concurrently.
 A failed password check holds one of two slots for the connecting IP for one extra second. Clients behind a shared address share that limit.
-No forwarded header can override the peer address. This release does not provision Traefik or a trusted backend connection.
+No forwarded header can override the peer address. Behind Traefik, all clients share the edge address and its failed-login budget.
 
 ### Issue and revoke passwords
 
@@ -68,7 +71,7 @@ Choose a unique, case-sensitive login of 1–64 ASCII letters, digits, dots, und
 
 ## Prepare a device certificate entrance
 
-Use a candidate image containing this feature. The default installation leaves it off. This example applies to a standalone Linux Compose deployment. The managed installer does not provision this overlay. Keep it separate from installer-managed configuration.
+Use an image containing this feature. The default installation leaves it off. This example applies to a standalone Linux Compose deployment.
 
 1. Enable forwarding and routing profiles. Assign the test domain to an enabled profile.
 2. Add a provider with a numeric IPv4 endpoint. For HTTPS, use a certificate valid for that IP or [set the verified TLS name](operations.md#add-an-upstream-and-verify-the-route) with `?sni=proxy.example`. For VLESS, configure TLS or REALITY with the expected server identity.

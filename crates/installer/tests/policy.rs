@@ -21,6 +21,7 @@ fn local() -> Config {
         subnet: None,
         interface: None,
         gateway: None,
+        https: None,
     }
 }
 
