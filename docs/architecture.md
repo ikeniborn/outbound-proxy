@@ -38,9 +38,12 @@ If setup fails, the request fails. The relay never replays an interrupted reques
 
 ## Optional authenticated HTTPS ingress
 
-The [secure listener](secure-proxy.md) binds TCP 18443 on the forwarding interface when configured with forwarding and routing enabled. The service loads its TLS identity after dropping privileges. It verifies the client chain and exact allowed leaf before processing a request. The private HTTP source list does not authorize this socket.
+The [secure listeners](secure-proxy.md) bind independently on the forwarding interface when forwarding and routing are enabled. The service loads each TLS identity after dropping bootstrap privileges. The private HTTP source list does not authorize either socket.
 
-The listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. The listener never selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel reports aggregate attempts under `Secure`.
+- TCP 18443 requires the client certificate chain and an exact allowed leaf before reading HTTP. A failed handshake cannot switch authentication methods.
+- TCP 18444 requires Basic proxy credentials inside TLS. The [password verifier](../crates/proxy/src/password.rs) checks the account before resolution. A grant covers setup and relay. Each account snapshot preserves the permits of unchanged users. Changing a record cancels its grants.
+
+Each listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel reports aggregate attempts under `Secure`.
 
 ## Optional routing profiles
 

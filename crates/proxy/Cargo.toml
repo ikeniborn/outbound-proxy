@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.23"
 clap.workspace = true
 gateway-api = { version = "=0.1.0", path = "../gateway-api" }

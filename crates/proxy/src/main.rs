@@ -88,6 +88,9 @@ fn start() -> Result<(), Error> {
     if let Some(dir) = environment.get("OP_SECURE_DIR") {
         config.network.enable_secure(Path::new(dir))?;
     }
+    if let Some(dir) = environment.get("OP_PASSWORD_DIR") {
+        config.network.enable_password(Path::new(dir))?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -123,7 +126,26 @@ async fn with_helper(
     }
 }
 
+fn write_record(login: String) -> Result<(), Error> {
+    use std::io::Write;
+    let mut terminal = fs::OpenOptions::new().write(true).open("/dev/tty")?;
+    let (record, password) = proxy::password_record(login)?;
+    writeln!(std::io::stdout().lock(), "{record}")?;
+    writeln!(terminal, "One-time proxy password: {}", password.as_str())?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "password-record") {
+        if let (Some(login), None) = (args.next().and_then(|s| s.into_string().ok()), args.next()) {
+            if write_record(login).is_ok() {
+                return ExitCode::SUCCESS;
+            }
+        }
+        eprintln!("Password record creation failed. Check the login, terminal and output.");
+        return ExitCode::FAILURE;
+    }
     if start().is_ok() {
         ExitCode::SUCCESS
     } else {
