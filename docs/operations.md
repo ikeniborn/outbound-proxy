@@ -83,7 +83,9 @@ To replace the URI, hide the preview and paste a new value. The button then show
 The saved selection, priority and VPN DNS policy follow the new name. An active VPN route refresh can reconnect device flows.
 A duplicate name rejects the entire edit. Replacing the active URI while forwarding requires a successful check.
 
-After a change from the CLI or another tab, choose **Refresh status** before editing. The automatic measurements refresh independently of the saved list order.
+After a change from the CLI or another tab, choose **Refresh status** before selecting or editing an upstream.
+If the panel detects a catalog change when you click **Select**, it reloads the settings without applying your choice.
+The automatic measurements refresh independently of the saved list order.
 
 ## Use VLESS over TCP
 

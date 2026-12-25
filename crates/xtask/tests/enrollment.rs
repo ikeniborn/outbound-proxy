@@ -448,6 +448,39 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn overview_discards_an_initial_choice_completed_in_another_tab() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "A stale setup tab must not overwrite the saved selection before or after a health poll",
+        r###"
+        upstreams = ["first","second"].map(name=>({name,host:name+".test",port:443}));
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
+        for (const poll of [false,true]) {
+          qa.selected = null;
+          qa.generation = "setup";
+          await refresh();
+          const choice = $("#upstream-choice");
+          choice.value = "second";
+          choice.dispatchEvent(new Event("change"));
+          if (!shown("#select-upstream") || $("#select-upstream").disabled) return false;
+          qa.selected = "first";
+          qa.generation = "saved";
+          if (poll) {
+            await refreshHealth();
+            if (shown("#upstream-choice")) return false;
+          }
+          click("#select-upstream");
+          if (!await until(()=>!$("#panel").disabled) || shown("#upstream-choice")) return false;
+          if (!poll && $("#enable").disabled) return false;
+        }
+        return !requests.some(s=>s.includes("/api/action"));
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn traffic_rates_follow_each_device_and_real_elapsed_time() -> Result {
     let browser = fixture("vpn")?;
     check(

@@ -453,6 +453,13 @@ async function saveWithVpnStop(path, data) {
 async function mutate(action) {
   await perform(async () => {
     try {
+      if (action.action === "use") {
+        // Another tab can finish setup between health polls.
+        const current = await request("/api/routing");
+        if (current.generation !== routingPanel.generation() || el("upstream-picker").hidden) {
+          throw new Error(t("Settings changed. Refresh status and try again."));
+        }
+      }
       const state = action.action === "remove" ? await saveWithVpnStop("/api/action", action) : await request("/api/action", action);
       if (!state) return;
       // The public endpoint cannot reveal a change to the saved credentials.
@@ -1013,12 +1020,13 @@ const routingPanel = (() => {
 
   let choices, healthGeneration;
   let profileHealthSeen = false;
-  let hasSelection = false;
+  let needsInitialSelection = false;
   function showSelectionControls() {
     const rulesOff = snapshot?.routing.enabled === false && !profileHealthSeen;
     el("overview-selection").hidden = !rulesOff;
     // Forwarding requires an initial selection even when profiles are already enabled.
-    el("upstream-picker").hidden = !snapshot || (hasSelection && !rulesOff) || upstreamChoice.options.length < 2;
+    const initial = snapshot?.routing.enabled && needsInitialSelection;
+    el("upstream-picker").hidden = !(rulesOff || initial) || upstreamChoice.options.length < 2;
   }
 
   function showChoices() {
@@ -1026,6 +1034,7 @@ const routingPanel = (() => {
     // Profiles and health arrive independently. Even if names are identical,
     // a resolver or credentials may have changed in another tab.
     if (rules?.enabled && healthGeneration !== undefined && healthGeneration !== snapshot.generation) {
+      if (healthGeneration) needsInitialSelection = false;
       choices = measurements = null;
       healthGeneration = undefined;
       discardChecks();
@@ -1248,13 +1257,15 @@ const routingPanel = (() => {
     refresh: load,
     generation: () => snapshot?.generation,
     updateSelection(selected) {
-      hasSelection = Boolean(selected);
+      needsInitialSelection = !selected;
       showSelectionControls();
     },
     updateChoices(next, rows, generation) {
       // Only a new routing read can restore the global selection after a poll
       // reports a generation or profile rows, even if the next poll fails.
       if (rows && generation !== null) profileHealthSeen = true;
+      // Live profile choices imply forwarding already has a saved upstream.
+      if (next) needsInitialSelection = false;
       healthGeneration = generation;
       choices = generation ? next : null;
       measurements = generation ? rows : null;
