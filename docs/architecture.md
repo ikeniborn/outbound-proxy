@@ -82,7 +82,7 @@ The browser sends the profile name and catalog generation. The service selects t
 It releases both locks before testing DNS and Cloudflare HTTPS. Route retirement cancels the probe.
 The service rechecks the generation and member before reporting the result. The legacy WireGuard API shares the concurrency limit and deadline.
 
-The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
+The internal loopback listener retains the standalone route for legacy probes. With rules enabled, a published HTTPS probe can use DIRECT. The installer also checks members of enabled profiles with domains in catalog order until one passes. It rejects a deployment if all candidates fail or the published probe fails. It rechecks the committed generation.
 
 ## Listeners and management
 
@@ -111,7 +111,11 @@ The [managed MiniPC](legacy-minipc.md) has its own Compose override, external vo
 
 The [catalog](../crates/proxy/src/catalog.rs) stores entries in priority order and records the selected name separately. An entry's position is its priority, so two entries cannot tie. Reordering changes the next search and refreshes active domain routes.
 
-A rename updates the selected name when necessary. Leaving the URI blank preserves the credentials and per-entry DNS settings. Replacing the active URI during forwarding requires a successful probe.
+A rename updates the selected name when necessary. Leaving the URI blank preserves the credentials and per-entry DNS settings. During forwarding, an edited URI must pass its own probe if it belongs to an active profile or the selected standalone entry.
+
+With rules on, forwarding activation probes eligible profile members using their own DNS and test domains. It prefers members without known failures and preserves catalog priority within each group. One success permits activation. The operation checks the original generation again before publication.
+
+Older readers require a valid `selected` name while forwarding is enabled. First activation without a name stores the first passing member. Removing that entry stores another member of the same active profile, then a member of another active profile, then any remaining entry, in catalog order. Removing the last entry stops forwarding. The journal commits the reference, membership and member DNS changes together. The panel reads the return route and generation together from `/api/routing`.
 
 ```mermaid
 flowchart TD
@@ -126,9 +130,9 @@ flowchart TD
     fresh -->|Yes| commit["Activate the verified route"]
 ```
 
-The [scheduler](../crates/proxy/src/failover.rs) is opt-in. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
+The [scheduler](../crates/proxy/src/failover.rs) is opt-in. It suspends global failover while domain rules are on and preserves the preference. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
 
-The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. Each candidate uses its own active profile DNS and check domain. VPN devices use the matching profile policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
+The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. Each active profile independently orders its members for TCP and VPN DNS. For controls and examples, see [automatic failover](operations.md#automatic-failover).
 
 ## Measurements and traffic
 

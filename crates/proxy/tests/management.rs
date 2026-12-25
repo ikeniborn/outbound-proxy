@@ -1225,6 +1225,66 @@ async fn routing_edits_bind_new_upstreams_atomically_and_track_catalog_changes()
 }
 
 #[tokio::test]
+async fn panel_removes_the_saved_upstream_only_under_current_profile_rules() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    for name in ["old", "draft", "other", "keep"] {
+        let add =
+            json!({"action":"add","name":name,"uri":format!("https://test:fixture@{name}.test")});
+        server.action(&add.to_string(), &auth, 200).await;
+    }
+    // Seed a verified legacy selection without contacting an upstream.
+    {
+        let store = proxy::store::Store::open(server._dir.path().join("catalog")).unwrap();
+        let mut state = store.load().unwrap();
+        state.selected = Some("old".into());
+        store.commit(&store.stage(&state).unwrap()).unwrap();
+    }
+    let path = "/api/routing";
+    let before = server.get(path, &auth, 200).await.json();
+    let mut remove = json!({"action":"remove","name":"old","generation":before["generation"]});
+    server.action(&remove.to_string(), &auth, 409).await;
+    let enable = json!({"generation":before["generation"],"routing":{"enabled":true,
+        "profiles":[{"name":"all","domains":["*"],"upstreams":["old","keep"]},
+                    {"name":"work","domains":["work.test"],"upstreams":["other"]},
+                    {"name":"draft","domains":[],"upstreams":["draft"]}]}});
+    server.post(path, &enable.to_string(), &auth, 200).await;
+    server.action(&remove.to_string(), &auth, 409).await;
+    let active = server.get(path, &auth, 200).await.json();
+    assert_eq!(active["selected"], "old");
+    remove["generation"] = active["generation"].clone();
+    server.action(&remove.to_string(), "", 403).await;
+    let result = server.action(&remove.to_string(), &auth, 200).await;
+    assert_eq!(result["enabled"], false);
+    // Keep the same profile when possible, even if a different one has higher priority.
+    assert_eq!(result["selected"], "keep");
+    let current = server.get(path, &auth, 200).await.json();
+    assert_eq!(current["selected"], "keep");
+    assert_eq!(current["upstreams"], json!(["draft", "other", "keep"]));
+    assert_eq!(
+        current["routing"]["profiles"][0]["upstreams"],
+        json!(["keep"])
+    );
+    let mut off = json!({"generation":current["generation"],"routing":current["routing"]});
+    off["routing"]["enabled"] = false.into();
+    remove["name"] = "keep".into();
+    remove["generation"] = current["generation"].clone();
+    let next = server.action(&remove.to_string(), &auth, 200).await;
+    assert_eq!(next["selected"], "other");
+    // A previous confirmation named "keep". It must not activate "other".
+    server.post(path, &off.to_string(), &auth, 409).await;
+    let latest = server.get(path, &auth, 200).await.json();
+    assert_eq!(latest["routing"]["enabled"], true);
+    assert_eq!(latest["selected"], "other");
+    let mut off = json!({"generation":latest["generation"],"routing":latest["routing"]});
+    off["routing"]["enabled"] = false.into();
+    server.post(path, &off.to_string(), &auth, 200).await;
+    remove["name"] = "other".into();
+    remove["generation"] = server.get(path, &auth, 200).await.json()["generation"].clone();
+    server.action(&remove.to_string(), &auth, 409).await;
+}
+
+#[tokio::test]
 async fn a_delayed_remove_cannot_delete_a_replacement_with_the_same_name() {
     let server = Fixture::new(None).await;
     let auth = server.session().await;

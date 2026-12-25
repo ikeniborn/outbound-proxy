@@ -296,7 +296,10 @@ function rowFor(entry, index, entries) {
   const button = addButton(t("Check"), () => checkHealth({action: "check", name: entry.name}));
   addButton(t("Edit"), () => openEditor(entry.name));
   const remove = addButton(t("Remove"), () => {
-    if (window.confirm(t("Remove upstream {0}?", entry.name))) {
+    const prompt = entries.length === 1
+      ? t("Remove the last upstream ({0}) and stop forwarding?", entry.name)
+      : t("Remove upstream {0}?", entry.name);
+    if (window.confirm(prompt)) {
       const generation = routingPanel.generation();
       if (!generation) return notice(t("Settings changed. Refresh status and try again."), true);
       mutate({action: "remove", name: entry.name, generation});
@@ -321,15 +324,14 @@ selectUpstream.onclick = () => {
   }
 };
 
-function showSelection(selected) {
+function showSelection(selected, started) {
   el("selected").textContent = selected || t("None");
   upstreamChoice.replaceChildren(new Option(t("Choose an upstream"), ""));
   selectUpstream.disabled = true;
-  for (const {entry, remove} of healthRows) {
-    remove.hidden = remove.disabled = entry.name === selected;
+  for (const {entry} of healthRows) {
     if (entry.name !== selected) upstreamChoice.add(new Option(entry.name, entry.name));
   }
-  routingPanel.updateSelection(selected);
+  routingPanel.updateSelection(selected, started);
 }
 
 function drawBridge(bridge) {
@@ -366,7 +368,6 @@ function draw(state, updatedUpstream) {
   el("enabled").textContent = state.enabled ? t("Enabled") : t("Disabled");
   el("boot").textContent = state.boot_enabled === null ? t("Unknown") : state.boot_enabled ? t("Enabled") : t("Disabled");
   el("pending").hidden = !state.recovery_pending;
-  el("enable").disabled = !state.selected || (state.running && state.enabled && state.boot_enabled);
   el("disable").disabled = state.running === false && !state.enabled && state.boot_enabled === false;
   el("port-form").hidden = Boolean(state.deployment);
   el("host-listeners").hidden = !state.deployment;
@@ -392,7 +393,7 @@ function draw(state, updatedUpstream) {
   }
   healthRows = [];
   el("upstreams").replaceChildren(...state.upstreams.map(rowFor));
-  showSelection(state.selected);
+  showSelection(state.selected, Boolean(state.running && state.enabled && state.boot_enabled));
   routingPanel.updateChoices(null);
   checking(false);
   refreshHealth();
@@ -457,9 +458,9 @@ async function mutate(action) {
   await perform(async () => {
     try {
       if (action.action === "use") {
-        // Another tab can finish setup between health polls.
+        // Another tab can enable profiles between health polls.
         const current = await request("/api/routing");
-        if (current.generation !== routingPanel.generation() || el("upstream-picker").hidden) {
+        if (current.routing.enabled || current.generation !== routingPanel.generation() || el("upstream-picker").hidden) {
           throw new Error(t("Settings changed. Refresh status and try again."));
         }
       }
@@ -1176,7 +1177,7 @@ const routingPanel = (() => {
         message(notice, t("Move these upstreams to another profile first, or turn off domain rules."));
         return;
       }
-      const effect = turnOff ? t("Domain rules will turn off. Active sessions will close.")
+      const effect = turnOff ? rulesOffPrompt()
         : enabled ? t("Its domains may go DIRECT. Active sessions will close.") : "";
       if (window.confirm(t("Remove profile {0}?", profile.name) + " " + effect)) {
         commit(snapshot.generation, {enabled: enabled && !turnOff, profiles: remaining});
@@ -1187,13 +1188,19 @@ const routingPanel = (() => {
 
   let choices, healthGeneration;
   let profileHealthSeen = false;
-  let needsInitialSelection = false;
+  let selectedUpstream, forwardingStarted;
   function showSelectionControls() {
-    const rulesOff = snapshot?.routing.enabled === false && !profileHealthSeen;
+    const routing = snapshot?.routing;
+    const rulesOff = routing?.enabled === false && !profileHealthSeen;
+    const profileReady = routing?.enabled && routing.profiles.some(p =>
+      !p.disabled && p.domains.length && p.upstreams.length);
     el("overview-selection").hidden = !rulesOff;
-    // Forwarding requires an initial selection even when profiles are already enabled.
-    const initial = snapshot?.routing.enabled && needsInitialSelection;
-    el("upstream-picker").hidden = !(rulesOff || initial) || upstreamChoice.options.length < 2;
+    el("upstream-picker").hidden = !rulesOff || upstreamChoice.options.length < 2;
+    el("failover").disabled = !rulesOff;
+    el("enable").disabled = forwardingStarted || !(rulesOff ? selectedUpstream : profileReady);
+    for (const {entry, remove} of healthRows) {
+      remove.hidden = remove.disabled = !(routing?.enabled || (rulesOff && entry.name !== selectedUpstream));
+    }
   }
 
   function showChoices() {
@@ -1201,7 +1208,6 @@ const routingPanel = (() => {
     // Profiles and health arrive independently. Even if names are identical,
     // a resolver or credentials may have changed in another tab.
     if (rules?.enabled && healthGeneration !== undefined && healthGeneration !== snapshot.generation) {
-      if (healthGeneration) needsInitialSelection = false;
       choices = measurements = null;
       healthGeneration = undefined;
       discardChecks();
@@ -1256,6 +1262,7 @@ const routingPanel = (() => {
   async function load(response = request("/api/routing")) {
     snapshot = null;
     profileHealthSeen = false;
+    showSelectionControls();
     clearChecks();
     el("routing-add").disabled = true;
     el("routing-content").hidden = true;
@@ -1407,11 +1414,19 @@ const routingPanel = (() => {
     (host ? domains : name).focus();
   }
 
+  function rulesOffPrompt() {
+    const prompt = snapshot.selected
+      ? t("Turn off rules and use upstream {0} for published endpoints and Docker?", snapshot.selected)
+      : t("Turn off rules? Choose an upstream in Overview before enabling forwarding.");
+    return prompt + " " + t("Active sessions will close.");
+  }
+
   enabled.onclick = () => {
     const routing = snapshot.routing;
-    const prompt = routing.enabled ? t("Turn off rules and use the selected upstream for published endpoints and Docker?")
-      : t("Enable rules for VPN, VPN DNS, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”.");
-    if (window.confirm(prompt + " " + t("Active sessions will close."))) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
+    const prompt = routing.enabled ? rulesOffPrompt()
+      : t("Enable rules for VPN, VPN DNS, published endpoints and Docker? Unmatched and hidden names go DIRECT from this server unless a profile contains “*”.")
+        + " " + t("Active sessions will close.");
+    if (window.confirm(prompt)) commit(snapshot.generation, {...routing, enabled: !routing.enabled});
   };
   el("routing-refresh").onclick = () => perform(refresh);
   el("routing-add").onclick = () => edit(-1);
@@ -1423,16 +1438,15 @@ const routingPanel = (() => {
     edit,
     refresh: load,
     generation: () => snapshot?.generation,
-    updateSelection(selected) {
-      needsInitialSelection = !selected;
+    updateSelection(selected, started) {
+      selectedUpstream = selected;
+      if (started !== undefined) forwardingStarted = started;
       showSelectionControls();
     },
     updateChoices(next, rows, generation) {
       // Only a new routing read can restore the global selection after a poll
       // reports a generation or profile rows, even if the next poll fails.
       if (rows && generation !== null) profileHealthSeen = true;
-      // Live profile choices imply forwarding already has a saved upstream.
-      if (next) needsInitialSelection = false;
       healthGeneration = generation;
       choices = generation ? next : null;
       measurements = generation ? rows : null;

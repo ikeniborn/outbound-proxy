@@ -141,9 +141,9 @@ window.fetch = async (path, opts) => {
   requests.push(JSON.stringify([path, opts]));
   if (path === "/api/session") return Response.json({csrf:"session"});
   if (path === "/api/state") return panelState();
-  if (path === "/api/routing") return Response.json({generation:qa.generation || "empty",routing:qa.routing || {enabled:false,profiles:[]},
+  if (path === "/api/routing") return Response.json({generation:qa.generation || "empty",selected:qa.selected,routing:qa.routing || {enabled:false,profiles:[]},
     upstreams:upstreams.map(u=>u.name),errors:[]});
-  if (path === "/api/health") return Response.json({generation:qa.generation || "empty",rows:qa.health || [],choices:qa.choices});
+  if (path === "/api/health") return Response.json({generation:qa.routing?.enabled ? qa.generation || "empty" : undefined,rows:qa.health || [],choices:qa.choices});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
   if (path === "/api/access") return Response.json({mode:"off"});
   if (path === "/api/action" && opts.method === "POST") {
@@ -381,8 +381,8 @@ fn internet_check_tracks_external_selection() -> Result {
           [...row.querySelectorAll('td:last-child button')].filter(b=>b.getClientRects().length)
             .map(b=>b.textContent).join(',')).join('|');
         click('#nav-upstreams');
-        if (actions() !== 'Check,Edit|Check,Edit,Remove'
-            || !$('[aria-label="Remove first"]').disabled) return false;
+        const all = 'Check,Edit,Remove|Check,Edit,Remove';
+        if (actions() !== all || $('[aria-label="Remove first"]').disabled) return false;
         click('#nav-vpn');
         qa.status.enabled=true; qa.route_id='7'; await wireguard.refresh();
         holdReads = true;
@@ -391,9 +391,14 @@ fn internet_check_tracks_external_selection() -> Result {
         holdReads = false; await wireguard.refresh();
         pendingReads.shift()(); await old;
         click('#nav-upstreams');
-        return $('#selected').textContent === 'second' && !checks.length
-          && actions() === 'Check,Edit,Remove|Check,Edit'
-          && !$('[aria-label="Remove first"]').disabled && $('[aria-label="Remove second"]').disabled;
+        if ($('#selected').textContent !== 'second' || checks.length || actions() !== all
+            || $('[aria-label="Remove second"]').disabled) return false;
+        qa.routing.enabled = false;
+        await refresh();
+        if (actions() !== 'Check,Edit,Remove|Check,Edit' || !$('[aria-label="Remove second"]').disabled) return false;
+        qa.selected = 'first';
+        await wireguard.refresh();
+        return actions() === 'Check,Edit|Check,Edit,Remove' && $('[aria-label="Remove first"]').disabled;
     "#,
     )
 }
@@ -404,12 +409,11 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
     let browser = fixture("overview")?;
     check(
         &browser,
-        "Keep selection out of the catalog and let profiles control active routes after setup",
+        "Use active profiles without a global choice and require selection only with rules off",
         r###"
         const original = window.fetch;
         const changes = [];
         window.fetch = async (path,opts) => {
-          if (path === "/api/health" && !qa.routing.enabled) return Response.json({rows:[]});
           if (path !== "/api/action") return original(path,opts);
           const change = JSON.parse(opts.body);
           changes.push(change);
@@ -427,7 +431,14 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
         if (!shown("#upstream-choice") || !select.disabled || !$("#enable").disabled) return false;
         qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
         await refresh();
-        if (!shown("#upstream-choice") || shown("#selected")) return false;
+        if (shown("#upstream-choice") || shown("#selected") || $("#enable").disabled ||
+            !$("#failover").disabled || changes.length) return false;
+        qa.routing.profiles[0].disabled = true;
+        await refresh();
+        if (!$("#enable").disabled) return false;
+        qa.routing.enabled = false;
+        await refresh();
+        if (!shown("#upstream-choice") || !$("#enable").disabled || $("#failover").disabled) return false;
         const choose = async name => {
           choice.value = name;
           choice.dispatchEvent(new Event("change"));
@@ -435,9 +446,7 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
           select.click();
           return await until(()=>!$("#panel").disabled && qa.selected === name);
         };
-        if (!await choose("second") || shown("#upstream-choice") || $("#enable").disabled) return false;
-        qa.routing.enabled = false;
-        await refresh();
+        if (!await choose("second") || $("#enable").disabled) return false;
         if (!shown("#upstream-choice") || choice.value || !select.disabled || !await choose("first")) return false;
         if ($("#selected").textContent !== "first" || changes.length !== 2 ||
             changes.some(c=>c.action !== "use")) return false;
@@ -453,11 +462,12 @@ fn overview_discards_an_initial_choice_completed_in_another_tab() -> Result {
     let browser = fixture("overview")?;
     check(
         &browser,
-        "A stale setup tab must not overwrite the saved selection before or after a health poll",
+        "A stale standalone tab must not change the selection after profiles become active",
         r###"
         upstreams = ["first","second"].map(name=>({name,host:name+".test",port:443}));
-        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
+        qa.routing = {enabled:false,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
         for (const poll of [false,true]) {
+          qa.routing.enabled = false;
           qa.selected = null;
           qa.generation = "setup";
           await refresh();
@@ -465,6 +475,7 @@ fn overview_discards_an_initial_choice_completed_in_another_tab() -> Result {
           choice.value = "second";
           choice.dispatchEvent(new Event("change"));
           if (!shown("#select-upstream") || $("#select-upstream").disabled) return false;
+          qa.routing.enabled = true;
           qa.selected = "first";
           qa.generation = "saved";
           if (poll) {
@@ -1861,6 +1872,45 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn profile_removal_names_the_new_standalone_route_before_switching_modes() -> Result {
+    let browser = fixture("upstreams")?;
+    check(
+        &browser,
+        "Show the current return route and warn before removing the last upstream",
+        r###"
+        const original = window.fetch;
+        const edits = [], prompts = [];
+        upstreams = ["first","other"].map(name=>({name, host:name+".test", port:443}));
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","other"]}]};
+        qa.generation = "before";
+        qa.forwarding = true;
+        window.confirm = text => { prompts.push(text); return prompts.length === 1; };
+        window.fetch = async (path,opts) => {
+          if (path !== "/api/action") return original(path,opts);
+          edits.push(JSON.parse(opts.body));
+          upstreams.shift();
+          qa.routing.profiles[0].upstreams.shift();
+          qa.selected = "other";
+          qa.generation = "after";
+          return panelState();
+        };
+        await refresh();
+        click('[aria-label="Remove first"]');
+        if (!await until(()=>edits.length === 1 && !$("#panel").disabled)) return false;
+        if (edits[0].action !== "remove" || edits[0].generation !== "before" || edits[0].name !== "first") return false;
+        click('[aria-label="Remove other"]');
+        click("#nav-routing");
+        click("#routing-enabled");
+        click('[aria-label="Remove profile All"]');
+        return prompts.length === 4 && prompts[1].includes("stop forwarding")
+          && prompts[2].includes("upstream other") && prompts[3].includes("upstream other")
+          && edits.length === 1 && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
     let browser = fixture("upstreams")?;
     check(
@@ -1869,6 +1919,11 @@ fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
         r###"
       const original=window.fetch;
       upstreams=[{name:"first",host:"one.example",port:443},{name:"next",host:"two.example",port:443}];
+      qa.routing={enabled:true,profiles:[
+        {name:"All",domains:["*"],upstreams:["next"]},
+        {name:"Draft",domains:[],upstreams:["first"]}
+      ]};
+      qa.selected="next";
       qa.status.enabled=true;
       qa.dns_settings=[{generation:"empty"}];
       const removals=[];

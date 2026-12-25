@@ -223,11 +223,14 @@ impl Host<'_> {
 
     fn route(&self, port: u16, id: &str, live: &Evidence) -> Result<()> {
         self.runner.listener(port)?;
-        if live.profile_routing {
-            // The published probe can use another profile or DIRECT. Check the selection separately.
-            let name = live.view.selected.as_deref().ok_or(STATUS)?;
-            self.run(&["docker", "exec", id, "outbound-proxy", "check", name])
-                .map_err(|_| ROUTE)?;
+        if let Some(members) = &live.profile_members {
+            // The published probe can go DIRECT. Also require a verified active member.
+            if !members.iter().any(|name| {
+                self.run(&["docker", "exec", id, "outbound-proxy", "check", name])
+                    .is_ok()
+            }) {
+                return Err(ROUTE);
+            }
         }
         let result = self.run(&[
             self.curl(),
@@ -432,7 +435,7 @@ impl Host<'_> {
             }
         }
         self.publish(config)?;
-        if catalog.view.enabled && catalog.profile_routing {
+        if catalog.view.enabled && catalog.profile_members.is_some() {
             self.verify_https(config)?;
         }
         Ok(())

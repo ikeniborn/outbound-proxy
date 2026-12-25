@@ -290,7 +290,12 @@ async fn catalog_actions_are_serialized_redacted_and_notify_committed_entry_chan
     lab.probe(Action::Use("one".into()), &server, 200)
         .await
         .unwrap();
-    assert!(owner.run(Action::Remove("one".into())).await.is_err());
+    let selected_generation = lab.store().current().unwrap();
+    assert_eq!(
+        owner.run(Action::Remove("one".into())).await.unwrap_err(),
+        Error::SelectedUpstream
+    );
+    assert_eq!(lab.store().current().unwrap(), selected_generation);
     assert!(!entries.has_changed().unwrap());
     let two = listener().await;
     let other = entry("one", &two);
@@ -958,6 +963,61 @@ async fn profiled_lab(catch_all: bool) -> (Lab, TcpListener, TcpListener) {
     }
     assert!(lab.owner.run(Action::Boot).await.unwrap().running);
     (lab, server, other)
+}
+
+#[tokio::test]
+async fn profile_removal_ignores_the_global_choice_and_keeps_empty_matches_closed() {
+    within(async {
+        let (lab, remaining, removed) = profiled_lab(true).await;
+        let before = lab.store().current().unwrap();
+        let view = lab
+            .owner
+            .run(Action::RemoveAt {
+                name: "one".into(),
+                generation: before.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(view.running && view.enabled && !view.recovery_pending);
+        assert_ne!(view.selected.as_deref(), Some("one"));
+        let saved = lab.store().load().unwrap();
+        assert_eq!(saved.upstreams.len(), 1);
+        assert!(saved
+            .routing
+            .matching("other.org")
+            .unwrap()
+            .upstreams
+            .is_empty());
+        assert_eq!(
+            saved.routing.matching("example.com").unwrap().upstreams,
+            ["two"]
+        );
+        assert_eq!(
+            lab.owner
+                .run(Action::RemoveAt {
+                    name: "two".into(),
+                    generation: before,
+                })
+                .await
+                .unwrap_err(),
+            Error::InvalidGeneration
+        );
+        assert!(lab.owner.run(Action::Boot).await.unwrap().running);
+        let connect = |host: &'static str| async move {
+            let mut socket = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+            let request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
+            socket
+        };
+        let mut denied = connect("other.org").await;
+        assert!(head(&mut denied).await.starts_with("HTTP/1.1 502"));
+        quiet(&remaining).await;
+        let _connected = connect("example.com").await;
+        lab.receive(&remaining).await;
+        quiet(&removed).await;
+        lab.owner.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]

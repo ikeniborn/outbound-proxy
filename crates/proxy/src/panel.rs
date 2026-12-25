@@ -539,6 +539,8 @@ impl Panel {
                 _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
                 Ok(view) if view.routing.is_some() => {
                     let mut data = json!(view.routing);
+                    // Bind the rules-off confirmation to the same catalog generation.
+                    data["selected"] = json!(view.selected);
                     data["dns_default"] = json!(view
                         .dns
                         .iter()

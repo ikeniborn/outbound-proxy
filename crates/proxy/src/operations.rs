@@ -233,7 +233,21 @@ struct Probe {
 
 enum Check {
     Candidate { item: usize, publish: bool },
+    Profiles,
     Active(std::net::SocketAddr),
+}
+
+impl Check {
+    fn forwarding(state: &State) -> Result<Self, Error> {
+        if state.routing.enabled {
+            return Ok(Self::Profiles);
+        }
+        let name = state.selected.as_deref().ok_or(Error::MissingSelection)?;
+        Ok(Self::Candidate {
+            item: index(state, name)?,
+            publish: true,
+        })
+    }
 }
 
 enum Step {
@@ -702,6 +716,29 @@ impl Owner {
         .map(|_| ())
     }
 
+    // Probe active members outside the lock, each with its own profile DNS and test domain.
+    async fn verify_profiles(&self, state: &State, source: &str) -> Result<String, Error> {
+        let transport = &self.0.transport;
+        let mut members: Vec<_> = state
+            .upstreams
+            .iter()
+            .filter(|entry| state.routing.active_member(&entry.name))
+            .collect();
+        members.sort_by_cached_key(|entry| transport.channels.get(entry).unavailable());
+        for entry in members {
+            self.ensure_current(source).await?;
+            if self
+                .target(state, entry)
+                .probe(transport, None)
+                .await
+                .is_ok()
+            {
+                return Ok(entry.name.clone());
+            }
+        }
+        Err(Error::CandidateFailed)
+    }
+
     pub async fn run(&self, action: Action) -> Result<View, Error> {
         let (transition, enabled) = if self.vpn_installed()
             && matches!(action, Action::Remove(_) | Action::RemoveAt { .. })
@@ -729,6 +766,17 @@ impl Owner {
                     .await
                     .map(|()| publish)
                     .map_err(|_| Error::CandidateFailed),
+                Check::Profiles => self
+                    .verify_profiles(&probe.candidate, &probe.source)
+                    .await
+                    .map(|name| {
+                        // Legacy readers require a stored name whenever forwarding is on.
+                        if probe.candidate.selected.is_none() {
+                            probe.candidate.routing.inherit_dns(&Default::default());
+                            probe.candidate.selected = Some(name);
+                        }
+                        true
+                    }),
                 Check::Active(address) => failover::select(
                     &probe.candidate,
                     address,
@@ -830,8 +878,7 @@ fn begin(
         _ => store.read(&source)?,
     };
     let mut effect = None;
-    let mut verify = false;
-    let mut publish = true;
+    let mut check = None;
     match action {
         Action::Boot | Action::Disable | Action::Recover => {
             if state.port == FORWARD_PORT && (!state.docker || routes.network.docker_supported()) {
@@ -877,7 +924,17 @@ fn begin(
                 return Ok(None);
             }
             if let Some(uri) = changed {
-                verify = state.enabled && selected;
+                let active = if state.routing.enabled {
+                    state.routing.active_member(&name)
+                } else {
+                    selected
+                };
+                if state.enabled && active {
+                    check = Some(Check::Candidate {
+                        item,
+                        publish: true,
+                    });
+                }
                 *entry = Entry {
                     name,
                     uri,
@@ -901,7 +958,8 @@ fn begin(
         }
         Action::Remove(name) | Action::RemoveAt { name, .. } => {
             let item = index(&state, &name)?;
-            if state.selected.as_ref() == Some(&name) {
+            let selected = state.selected.as_ref() == Some(&name);
+            if selected && !state.routing.enabled {
                 return Err(Error::SelectedUpstream);
             }
             state.upstreams.remove(item);
@@ -911,27 +969,48 @@ fn begin(
                 profile.member_dns.remove(&name);
             }
             check_profile_loss(&before, &state.routing, gateway_enabled)?;
+            if selected {
+                // Preserve the old catalog format. Prefer a peer of the removed
+                // member, then another active profile, in catalog priority order.
+                let peers = before
+                    .profiles
+                    .iter()
+                    .find(|p| !p.disabled && !p.domains.is_empty() && p.upstreams.contains(&name));
+                state.selected = state
+                    .upstreams
+                    .iter()
+                    .min_by_key(|entry| {
+                        if peers.is_some_and(|p| p.upstreams.contains(&entry.name)) {
+                            0
+                        } else if state.routing.active_member(&entry.name) {
+                            1
+                        } else {
+                            2
+                        }
+                    })
+                    .map(|e| e.name.clone());
+                if state.selected.is_none() && state.enabled {
+                    state.enabled = false;
+                    effect = Some(Effect::Forwarding);
+                }
+            }
         }
         Action::Check(name) => {
-            let item = index(&state, &name)?;
-            return Ok(Some(Probe {
-                source,
-                candidate: state,
-                check: Check::Candidate {
-                    item,
-                    publish: false,
-                },
-            }));
+            check = Some(Check::Candidate {
+                item: index(&state, &name)?,
+                publish: false,
+            });
         }
         Action::Use(name) => {
-            index(&state, &name)?;
-            publish = state.enabled || state.selected.as_ref() != Some(&name);
+            check = Some(Check::Candidate {
+                item: index(&state, &name)?,
+                publish: state.enabled || state.selected.as_ref() != Some(&name),
+            });
             state.selected = Some(name);
-            verify = true;
         }
         Action::Enable => {
             state.enabled = true;
-            verify = true;
+            check = Some(Check::forwarding(&state)?);
         }
         Action::Docker(on) => {
             if !routes.network.docker_supported() {
@@ -940,7 +1019,9 @@ fn begin(
             if state.docker == on {
                 return Ok(None);
             }
-            verify = state.enabled;
+            if state.enabled {
+                check = Some(Check::forwarding(&state)?);
+            }
             state.docker = on;
         }
         Action::Failover(on) => {
@@ -951,35 +1032,31 @@ fn begin(
             state.failover = on;
         }
         Action::Tick => {
-            if !state.enabled || !state.failover {
+            if !state.enabled || !state.failover || state.routing.enabled {
                 return Ok(None);
             }
             if !routes.running() {
                 return Err(Error::RecoveryFailed);
             }
-            let check = Check::Active(routes.network.active_address());
-            return Ok(Some(Probe {
-                source,
-                candidate: state,
-                check,
-            }));
+            check = Some(Check::Active(routes.network.active_address()));
         }
         Action::Status | Action::List | Action::Port => unreachable!(),
+    }
+    if let Some(check) = check {
+        // Validate replacement URIs before probing. Initial profile activation
+        // fills the legacy name after the first success, before staging.
+        if matches!(check, Check::Candidate { .. }) {
+            state.validate()?;
+        }
+        return Ok(Some(Probe {
+            source,
+            candidate: state,
+            check,
+        }));
     }
     state.validate()?;
     if state.enabled && state.routing.enabled && effect.is_none() {
         effect = Some(Effect::Forwarding);
-    }
-    if verify {
-        let item = index(
-            &state,
-            state.selected.as_deref().ok_or(Error::MissingSelection)?,
-        )?;
-        return Ok(Some(Probe {
-            source,
-            candidate: state,
-            check: Check::Candidate { item, publish },
-        }));
     }
     activation::publish(store, routes, &source, &state, effect)?;
     Ok(None)
@@ -1743,6 +1820,80 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
+    async fn removing_selected_profile_member_keeps_vpn_and_clears_only_its_dns() {
+        let f = Fixture::with_vpn().await;
+        let standby = listener().await;
+        f.owner
+            .run(Action::Add(Entry {
+                name: "standby".into(),
+                uri: format!("https://test:synthetic@{}", standby.local_addr().unwrap()),
+                dns: Default::default(),
+            }))
+            .await
+            .unwrap();
+        let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+        edit.routing = serde_json::from_value(serde_json::json!({
+            "enabled":true, "profiles":[
+                {"name":"devices","domains":["*"],"upstreams":["selected","standby"],
+                 "member_dns":{
+                     "selected":{"protocol":"dot","addresses":["8.8.8.8"],"tls_name":"old.test"},
+                     "standby":{"protocol":"dot","addresses":["8.8.4.4"],"tls_name":"new.test"}
+                 }}
+            ]
+        }))
+        .unwrap();
+        f.owner
+            .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        let remove = |name: &'static str, enabled| {
+            f.owner.locked(move |store, routes| {
+                begin(store, routes, Action::Remove(name.into()), Ok(enabled))
+            })
+        };
+        remove("selected", true).await.unwrap();
+        let view = f.owner.run(Action::Status).await.unwrap();
+        assert!(view.running && view.profile_ready());
+        let saved = view.routing.unwrap();
+        let profile = &saved.routing.profiles[0];
+        assert_eq!(profile.upstreams, ["standby"]);
+        assert_eq!(profile.member_dns.len(), 1);
+        assert_eq!(profile.member_dns["standby"].tls_name, "new.test");
+        assert_eq!(f.profile_choices().unwrap()[0]["upstream"], "standby");
+        let mut client = f.vpn_request();
+        assert_eq!(
+            gateway_api::read_frame::<gateway_api::Ack>(&mut client)
+                .await
+                .unwrap(),
+            gateway_api::Ack::Tcp
+        );
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+            .await
+            .unwrap();
+        let _peer = within(f.upstream_connect(&standby, "8.8.8.8:443")).await;
+        assert!(matches!(
+            remove("standby", true).await,
+            Err(Error::VpnMustStop)
+        ));
+        assert_eq!(
+            f.owner
+                .run(Action::Status)
+                .await
+                .unwrap()
+                .routing
+                .unwrap()
+                .generation,
+            saved.generation
+        );
+        remove("standby", false).await.unwrap();
+        let empty = f.owner.run(Action::Boot).await.unwrap();
+        assert!(empty.upstreams.is_empty() && empty.selected.is_none());
+        assert!(!empty.running && !empty.enabled && !empty.profile_ready());
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn removing_the_only_member_with_domains_requires_a_stopped_gateway() {
         let f = Fixture::with_vpn().await;
         f.owner
@@ -1895,6 +2046,169 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
+    async fn profile_enable_verifies_members_without_a_saved_selection() {
+        within(async {
+            let f = Fixture::new().await;
+            {
+                let store = Store::open(f._root.path().join("catalog")).unwrap();
+                let mut state = store.load().unwrap();
+                state.selected = None;
+                state.enabled = false;
+                store.commit(&store.stage(&state).unwrap()).unwrap();
+            }
+            f.profile_site().await;
+            let before = f.owner.run(Action::Status).await.unwrap();
+            assert!(before.profile_ready() && !before.running && before.selected.is_none());
+            tokio::join!(
+                async {
+                    assert_eq!(
+                        f.owner.run(Action::Enable).await.unwrap_err(),
+                        Error::CandidateFailed
+                    );
+                },
+                f.site_reply(&f.upstream, 403)
+            );
+            let failed = f.owner.run(Action::Status).await.unwrap();
+            assert!(!failed.enabled && !failed.running && failed.selected.is_none());
+            let (started, ()) =
+                tokio::join!(f.owner.run(Action::Enable), f.site_reply(&f.upstream, 204));
+            assert!(started.unwrap().running);
+            assert!(f.owner.run(Action::Boot).await.unwrap().running);
+            assert_eq!(f.profile_choices().unwrap()[0]["upstream"], "selected");
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failing_saved_route_does_not_block_a_healthy_profile_member_on_enable() {
+        within(async {
+            let (f, standby) = profile_with_standby().await;
+            f.owner.run(Action::Disable).await.unwrap();
+            tokio::join!(
+                async {
+                    assert!(f.owner.run(Action::Enable).await.unwrap().running);
+                },
+                async {
+                    f.site_reply(&f.upstream, 503).await;
+                    f.site_reply(&standby, 200).await;
+                }
+            );
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn profile_removal_recovers_the_members_and_legacy_name_together() {
+        let (f, _standby) = profile_with_standby().await;
+        let remove = || Action::Remove("selected".into());
+        assert_eq!(f.fail(remove(), Fault::Rename).await, Error::ChangeFailed);
+        let before = f.owner.run(Action::Status).await.unwrap();
+        assert!(before.running && !before.recovery_pending);
+        assert_eq!(before.selected.as_deref(), Some("selected"));
+        assert_eq!(
+            before.routing.unwrap().routing.profiles[0].upstreams,
+            ["selected", "standby"]
+        );
+        assert_eq!(
+            f.fail(remove(), Fault::Cleanup).await,
+            Error::RecoveryFailed
+        );
+        assert!(f.owner.run(Action::Status).await.unwrap().recovery_pending);
+        let after = f.owner.run(Action::Recover).await.unwrap();
+        assert!(after.running && !after.recovery_pending);
+        assert_eq!(after.selected.as_deref(), Some("standby"));
+        assert_eq!(
+            after.routing.unwrap().routing.profiles[0].upstreams,
+            ["standby"]
+        );
+        f.owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn profile_enable_cannot_restore_an_entry_removed_during_a_probe() {
+        within(async {
+            let (f, _standby) = profile_with_standby().await;
+            f.owner.run(Action::Disable).await.unwrap();
+            let (start, removed) = tokio::join!(f.owner.run(Action::Enable), async {
+                let (probe, _) = f.upstream.accept().await.unwrap();
+                let view = f
+                    .owner
+                    .run(Action::Remove("selected".into()))
+                    .await
+                    .unwrap();
+                drop(probe);
+                view
+            });
+            assert_eq!(start.unwrap_err(), Error::InvalidGeneration);
+            let latest = f.owner.run(Action::Status).await.unwrap();
+            assert!(!latest.enabled && !latest.running);
+            assert_eq!(latest.selected.as_deref(), Some("standby"));
+            assert_eq!(
+                latest.routing.unwrap().generation,
+                removed.routing.unwrap().generation
+            );
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn uri_checks_follow_active_members_instead_of_the_saved_name() {
+        within(async {
+            let (f, _standby) = profile_with_standby().await;
+            let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
+            edit.routing.profiles[0].upstreams = vec!["standby".into()];
+            edit.routing.profiles.push(
+                serde_json::from_value(serde_json::json!({
+                    "name":"draft","domains":[],"upstreams":["selected"]
+                }))
+                .unwrap(),
+            );
+            f.owner
+                .configure_routing(edit, tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            let replacement = listener().await;
+            let update = |name: &str| Action::Update {
+                name: name.into(),
+                new_name: None,
+                uri: Some(format!(
+                    "https://test:synthetic@{}",
+                    replacement.local_addr().unwrap()
+                )),
+            };
+            let generation = f
+                .owner
+                .run(Action::Status)
+                .await
+                .unwrap()
+                .routing
+                .unwrap()
+                .generation;
+            let (result, ()) = tokio::join!(
+                f.owner.run(update("standby")),
+                f.site_reply(&replacement, 503)
+            );
+            assert_eq!(result.unwrap_err(), Error::CandidateFailed);
+            assert_eq!(
+                f.owner
+                    .run(Action::Status)
+                    .await
+                    .unwrap()
+                    .routing
+                    .unwrap()
+                    .generation,
+                generation
+            );
+            assert!(f.owner.run(update("selected")).await.unwrap().running);
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn profile_availability_checks_dns_tls_and_status_on_the_requested_member() {
         within(async {
             let f = Fixture::new().await;
@@ -1902,7 +2216,7 @@ check_domain: "example.com".into(),
             f.owner.run(Action::Failover(true)).await.unwrap();
             for (action, status) in [
                 (Action::Check("selected".into()), 302),
-                (Action::Tick, 204),
+                (Action::Enable, 204),
                 (Action::Use("selected".into()), 403),
             ] {
                 let (result, ()) =
@@ -1970,7 +2284,7 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
-    async fn profile_availability_failover_uses_the_alternate_profile_site_and_dns() {
+    async fn profile_activation_uses_each_profiles_site_and_dns_and_suspends_global_failover() {
         let (f, standby) = profile_with_standby().await;
         let mut edit = *f.owner.run(Action::Status).await.unwrap().routing.unwrap();
         edit.routing.profiles[0].upstreams = vec!["standby".into()];
@@ -1982,20 +2296,26 @@ check_domain: "example.com".into(),
             .await
             .unwrap();
         f.owner.run(Action::Failover(true)).await.unwrap();
-        let owner = f.owner.clone();
-        let tick = tokio::spawn(async move { owner.run(Action::Tick).await });
-        drop(within(f.upstream_connect(&f.upstream, "1.1.1.1:443")).await);
-        assert!(timeout(Duration::from_millis(100), f.upstream.accept())
-            .await
-            .is_err());
-        advance(3).await;
+        assert!(matches!(*f.owner.0.schedule.borrow(), Schedule::Off));
+        let tick = within(f.owner.run(Action::Tick)).await.unwrap();
+        assert!(tick.failover && tick.running);
+        f.owner.run(Action::Disable).await.unwrap();
         within(async {
-            drop(f.upstream_connect(&f.upstream, "1.1.1.1:443").await);
-            f.site_reply(&standby, 307).await;
-            assert_eq!(
-                tick.await.unwrap().unwrap().selected.as_deref(),
-                Some("standby")
-            );
+            let (started, ()) = tokio::join!(f.owner.run(Action::Enable), async {
+                drop(f.upstream_connect(&f.upstream, "1.1.1.1:443").await);
+                f.site_reply(&standby, 307).await;
+            });
+            let view = started.unwrap();
+            assert!(view.running && view.failover);
+            assert!(matches!(*f.owner.0.schedule.borrow(), Schedule::Off));
+            assert_eq!(f.profile_choices().unwrap()[0]["upstream"], "standby");
+            let mut off = *view.routing.unwrap();
+            off.routing.enabled = false;
+            f.owner
+                .configure_routing(off, tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(matches!(*f.owner.0.schedule.borrow(), Schedule::Active(_)));
             f.owner.shutdown().await;
         })
         .await;
