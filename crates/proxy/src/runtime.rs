@@ -37,6 +37,7 @@ struct Endpoint {
 #[derive(Clone)]
 pub struct Network {
     secure: Vec<(u16, Arc<crate::secure::Identity>)>,
+    backend: Option<Endpoint>,
     management: Endpoint,
     forward: Endpoint,
     client: Option<Endpoint>,
@@ -81,6 +82,7 @@ impl Network {
         for endpoint in [&self.forward, &self.management]
             .into_iter()
             .chain(&self.client)
+            .chain(&self.backend)
         {
             policy.excluded.push(endpoint.ip.into());
             policy.excluded.extend(&endpoint.sources);
@@ -91,18 +93,27 @@ impl Network {
 
     /// Load the optional ingress identity after dropping the bootstrap privileges.
     pub fn enable_secure(&mut self, dir: &std::path::Path) -> Result<(), Error> {
-        self.set_identity(18443, crate::secure::Identity::devices(dir)?);
-        Ok(())
+        self.set_identity(18443, crate::secure::Identity::devices(dir)?)
     }
 
     pub fn enable_password(&mut self, dir: &std::path::Path) -> Result<(), Error> {
-        self.set_identity(18444, crate::secure::Identity::password(dir)?);
-        Ok(())
+        self.set_identity(
+            18444,
+            crate::secure::Identity::password(dir, self.backend.is_some())?,
+        )
     }
 
-    fn set_identity(&mut self, port: u16, identity: crate::secure::Identity) {
+    fn set_identity(&mut self, port: u16, identity: crate::secure::Identity) -> Result<(), Error> {
+        if self
+            .secure
+            .iter()
+            .any(|(old, other)| *old != port && identity.shares_client_authority(other))
+        {
+            return Err(Error::InvalidSettings);
+        }
         self.secure.retain(|(old, _)| *old != port);
         self.secure.push((port, Arc::new(identity)));
+        Ok(())
     }
 
     pub fn vpn_installed(&self) -> bool {
@@ -150,6 +161,26 @@ impl Network {
                 })
             }
         };
+        let backend = match (env.get("OP_HTTPS_BACKEND_IP"), env.get("OP_HTTPS_PEER_IP")) {
+            (None, None) => None,
+            (Some(bind), Some(peer)) => {
+                let ip = address(bind)?;
+                let peer = address(peer)?;
+                if ip == peer
+                    || [&management, &forward]
+                        .into_iter()
+                        .chain(&client)
+                        .any(|endpoint| [ip, peer].contains(&endpoint.ip))
+                {
+                    return Err(Error::Network);
+                }
+                Some(Endpoint {
+                    ip,
+                    sources: vec![peer.into()],
+                })
+            }
+            _ => return Err(Error::Network),
+        };
         let host_port = match env.get("OP_HOST_PORT") {
             Some(raw) => raw.parse().map_err(|_| Error::InvalidPort)?,
             None => FORWARD_PORT,
@@ -174,6 +205,7 @@ impl Network {
         Ok(Self {
             vpn,
             secure: Vec::new(),
+            backend,
             management,
             forward,
             client,
@@ -194,6 +226,7 @@ impl Network {
         if forward_port == 0
             || !self.management.ip.is_loopback()
             || !self.forward.ip.is_loopback()
+            || self.backend.as_ref().is_some_and(|b| !b.ip.is_loopback())
             || self
                 .client
                 .as_ref()
@@ -281,8 +314,15 @@ impl Endpoint {
 }
 
 impl Listener {
-    // Each TLS entrance authenticates independently of the private HTTP source ACL.
-    async fn serve_secure(self: Arc<Self>, gateway: Arc<crate::secure::Gateway>) {
+    // On the private bridge both TLS entrances accept only the selected edge.
+    async fn serve_secure(self: Arc<Self>, gateway: Arc<crate::secure::Gateway>, backend: bool) {
+        let accept = || async {
+            if backend {
+                self.accept(false).await
+            } else {
+                self.socket.accept().await.map(|p| p.0)
+            }
+        };
         let mut sessions = JoinSet::new();
         let passwords = gateway.identity.passwords();
         let mut refresh = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -297,8 +337,8 @@ impl Listener {
                     if let Some(accounts) = passwords { accounts.refresh().await; }
                 }
                 _ = sessions.join_next(), if !sessions.is_empty() => {}
-                result = self.socket.accept(), if sessions.len() < 100 => {
-                    let Ok((tcp, _)) = result else {
+                result = accept(), if sessions.len() < 100 => {
+                    let Ok(tcp) = result else {
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         continue;
                     };
@@ -549,7 +589,9 @@ impl Routes {
                     Some((listener, _)) => listener.clone(),
                     None => Arc::new(
                         self.network
-                            .forward
+                            .backend
+                            .as_ref()
+                            .unwrap_or(&self.network.forward)
                             .bind(*port)
                             .map_err(|_| Error::Network)?,
                     ),
@@ -643,8 +685,11 @@ impl Routes {
                         routes: route.routing.clone(),
                         policy: route.policy.clone(),
                     });
-                    self.secure_tasks
-                        .spawn(listener.clone().serve_secure(gateway));
+                    self.secure_tasks.spawn(
+                        listener
+                            .clone()
+                            .serve_secure(gateway, self.network.backend.is_some()),
+                    );
                 }
             }
             let Some(vpn) = &mut self.vpn else { return };

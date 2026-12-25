@@ -36,6 +36,7 @@ fn config(image: &str) -> Config {
         subnet: None,
         interface: None,
         gateway: None,
+        https: None,
     }
 }
 

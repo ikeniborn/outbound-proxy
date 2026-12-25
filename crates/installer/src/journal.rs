@@ -559,6 +559,7 @@ mod tests {
                 subnet: None,
                 interface: None,
                 gateway: None,
+                https: None,
             };
             pending.active = Some(config(18888));
             pending.pending = Some(config(19999));

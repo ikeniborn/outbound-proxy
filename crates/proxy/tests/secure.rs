@@ -493,3 +493,99 @@ async fn password_challenge_and_targeted_revocation() {
     }
     owner.shutdown().await;
 }
+
+#[tokio::test]
+async fn backend_requires_the_edge_peer_and_service_certificate_before_a_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let ca = Ca::new();
+    let service = Ca::new();
+    let (leaf, key) = ca.issue("127.0.0.7");
+    for (name, bytes) in [
+        ("server.pem", pem("CERTIFICATE", leaf.der())),
+        ("server.key", pem("PRIVATE KEY", &key.serialize_der())),
+        ("accounts.jsonl", record("alice", "first").to_string()),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let upstream = listener().await;
+    let mut env: std::collections::HashMap<String, String> = [
+        ("OP_MANAGEMENT_IP", "127.0.0.6"),
+        ("OP_FORWARD_IP", "127.0.0.6"),
+        ("OP_MANAGEMENT_SOURCES", "127.0.0.1/32"),
+        ("OP_FORWARD_SOURCES", "127.0.0.1/32"),
+        ("OP_HTTPS_BACKEND_IP", "127.0.0.7"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    assert!(Network::configured(&env).is_err());
+    env.insert("OP_HTTPS_PEER_IP".into(), "127.0.0.1".into());
+    let mut network = Network::configured(&env)
+        .unwrap()
+        .loopback_only(listener().await.local_addr().unwrap().port(), 0)
+        .unwrap();
+    assert!(network.enable_password(root).is_err());
+    fs::write(root.join("client-ca.pem"), &service.pem).unwrap();
+    network.enable_password(root).unwrap();
+    let device = ca.issue("device.test");
+    fs::write(root.join("devices.pem"), pem("CERTIFICATE", device.0.der())).unwrap();
+    assert!(network.enable_secure(root).is_err());
+    fs::write(root.join("client-ca.pem"), &ca.pem).unwrap();
+    network.enable_secure(root).unwrap();
+    let owner = Owner::new(root.join("catalog"), network, ca.transport());
+    let store = Store::open(root.join("catalog")).unwrap();
+    let state = State {
+        enabled: true,
+        selected: Some("numeric".into()),
+        upstreams: vec![Entry {
+            name: "numeric".into(),
+            uri: format!(
+                "https://fixture:fixture-pass@{}",
+                upstream.local_addr().unwrap()
+            ),
+            dns: Default::default(),
+        }],
+        routing: serde_json::from_value(json!({"enabled":true,"profiles":[
+            {"name":"default","domains":["site.test"],"upstreams":["numeric"]}
+        ]}))
+        .unwrap(),
+        ..State::default()
+    };
+    store.commit(&store.stage(&state).unwrap()).unwrap();
+    drop(store);
+    assert!(owner.run(Action::Boot).await.unwrap().running);
+    assert!(TcpStream::connect("127.0.0.6:18444").await.is_err());
+    for (peer, cert, allowed) in [
+        ("127.0.0.1:0", None, false),
+        ("127.0.0.1:0", Some(device), false),
+        ("127.0.0.8:0", Some(service.issue("edge.test")), false),
+        ("127.0.0.1:0", Some(service.issue("edge.test")), true),
+    ] {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(peer.parse().unwrap()).unwrap();
+        let tcp = socket
+            .connect("127.0.0.7:18444".parse().unwrap())
+            .await
+            .unwrap();
+        let result = within(async {
+            let mut tls = client(&ca, cert)
+                .connect("127.0.0.7".parse::<std::net::IpAddr>().unwrap().into(), tcp)
+                .await?;
+            tls.write_all(b"CONNECT site.test:443 HTTP/1.1\r\nHost: site.test:443\r\n\r\n")
+                .await?;
+            let mut reply = [0; 12];
+            tls.read_exact(&mut reply).await?;
+            Ok::<_, std::io::Error>(reply)
+        })
+        .await;
+        if allowed {
+            assert_eq!(&result.unwrap(), b"HTTP/1.1 407");
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    owner.shutdown().await;
+}

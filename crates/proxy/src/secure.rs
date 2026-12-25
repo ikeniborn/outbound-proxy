@@ -24,6 +24,7 @@ use tokio_rustls::{server::TlsStream, TlsAcceptor};
 pub(crate) struct Identity {
     tls: TlsAcceptor,
     access: Access,
+    client_roots: Arc<RootCertStore>,
 }
 
 enum Access {
@@ -31,13 +32,36 @@ enum Access {
     Password(Passwords),
 }
 
+enum Entrance {
+    Devices,
+    Password,
+    Backend,
+}
+
 impl Identity {
-    pub fn devices(dir: &Path) -> Result<Self, Error> {
-        Self::load(dir, true)
+    pub fn shares_client_authority(&self, other: &Self) -> bool {
+        self.client_roots.roots.iter().any(|a| {
+            other
+                .client_roots
+                .roots
+                .iter()
+                .any(|b| a.subject_public_key_info == b.subject_public_key_info)
+        })
     }
 
-    pub fn password(dir: &Path) -> Result<Self, Error> {
-        Self::load(dir, false)
+    pub fn devices(dir: &Path) -> Result<Self, Error> {
+        Self::load(dir, Entrance::Devices)
+    }
+
+    pub fn password(dir: &Path, backend: bool) -> Result<Self, Error> {
+        Self::load(
+            dir,
+            if backend {
+                Entrance::Backend
+            } else {
+                Entrance::Password
+            },
+        )
     }
 
     pub fn passwords(&self) -> Option<&Passwords> {
@@ -47,7 +71,7 @@ impl Identity {
         }
     }
 
-    fn load(dir: &Path, devices: bool) -> Result<Self, Error> {
+    fn load(dir: &Path, entrance: Entrance) -> Result<Self, Error> {
         if !dir.is_absolute() {
             return Err(Error::InvalidSettings);
         }
@@ -61,27 +85,31 @@ impl Identity {
         let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|_| Error::InvalidSettings)?;
-        let (builder, access) = if devices {
-            let mut roots = RootCertStore::empty();
+        let mut roots = RootCertStore::empty();
+        if !matches!(entrance, Entrance::Password) {
             for ca in certs("client-ca.pem")? {
                 roots.add(ca).map_err(|_| Error::InvalidSettings)?;
             }
-            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|_| Error::InvalidSettings)?;
+        }
+        let client_roots = Arc::new(roots);
+        let builder = if matches!(entrance, Entrance::Password) {
+            builder.with_no_client_auth()
+        } else {
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(client_roots.clone(), provider)
+                    .build()
+                    .map_err(|_| Error::InvalidSettings)?;
+            builder.with_client_cert_verifier(verifier)
+        };
+        let devices = matches!(entrance, Entrance::Devices);
+        let access = if devices {
             let devices = certs("devices.pem")?;
             if devices.is_empty() {
                 return Err(Error::InvalidSettings);
             }
-            (
-                builder.with_client_cert_verifier(verifier),
-                Access::Devices(devices),
-            )
+            Access::Devices(devices)
         } else {
-            (
-                builder.with_no_client_auth(),
-                Access::Password(Passwords::new(dir)?),
-            )
+            Access::Password(Passwords::new(dir)?)
         };
         let key_path = dir.join("server.key");
         let key = if devices {
@@ -97,6 +125,7 @@ impl Identity {
         Ok(Self {
             tls: TlsAcceptor::from(Arc::new(config)),
             access,
+            client_roots,
         })
     }
 }

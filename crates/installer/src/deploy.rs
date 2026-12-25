@@ -431,7 +431,11 @@ impl Host<'_> {
                 return Err(STATUS);
             }
         }
-        self.publish(config)
+        self.publish(config)?;
+        if catalog.view.enabled && catalog.profile_routing {
+            self.verify_https(config)?;
+        }
+        Ok(())
     }
 
     // Only the first pending transaction may inspect a newly created, unpinned volume.
@@ -526,6 +530,9 @@ impl Host<'_> {
             "container":null
         });
         if let Some(active) = &record.active {
+            if let Some(routes) = crate::https::manual_routes(active) {
+                report["manual_routes"] = routes;
+            }
             if self.platform == Platform::Windows
                 && active.lan.is_some()
                 && record.pending.is_none()
@@ -554,6 +561,9 @@ impl Host<'_> {
     ) -> Result<String> {
         journal.clear_preference()?;
         if let Some(target) = record.pending.clone().or_else(|| record.active.clone()) {
+            if record.pending.is_none() {
+                crate::https::check_removal(&target, self.owner)?;
+            }
             if record.pending.is_none() && target.gateway.is_some() {
                 self.existing_endpoints(&target, record.gateway_volume.as_ref())?;
             }
@@ -719,6 +729,7 @@ pub fn execute(
         }
         host.gateway_preflight(&mut candidate, active)?;
         host.image(&candidate.image, images.from_tag)?;
+        host.https_preflight(&candidate, active)?;
         gateway_backup::check_executable(&host, &candidate.image)?;
         let mut proxy = candidate.clone();
         proxy.gateway = None;

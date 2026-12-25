@@ -74,7 +74,7 @@ async fn serve(network: Network, channel: Option<UnixStream>) -> Result<(), Erro
     result
 }
 
-fn start() -> Result<(), Error> {
+fn start(check_https: bool) -> Result<(), Error> {
     let environment = env::vars_os()
         .filter(|(key, _)| key.as_encoded_bytes().starts_with(b"OP_"))
         .map(|(key, value)| {
@@ -90,6 +90,13 @@ fn start() -> Result<(), Error> {
     }
     if let Some(dir) = environment.get("OP_PASSWORD_DIR") {
         config.network.enable_password(Path::new(dir))?;
+    }
+    if check_https {
+        if !environment.contains_key("OP_PASSWORD_DIR") {
+            return Err(Error::InvalidSettings);
+        }
+        println!("https-v1");
+        return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -137,7 +144,8 @@ fn write_record(login: String) -> Result<(), Error> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "password-record") {
+    let command = args.next();
+    if command.as_deref() == Some("password-record".as_ref()) {
         if let (Some(login), None) = (args.next().and_then(|s| s.into_string().ok()), args.next()) {
             if write_record(login).is_ok() {
                 return ExitCode::SUCCESS;
@@ -146,7 +154,7 @@ fn main() -> ExitCode {
         eprintln!("Password record creation failed. Check the login, terminal and output.");
         return ExitCode::FAILURE;
     }
-    if start().is_ok() {
+    if start(command.as_deref() == Some("check-https".as_ref())).is_ok() {
         ExitCode::SUCCESS
     } else {
         eprintln!("Container startup failed. Check the deployment settings and permissions.");

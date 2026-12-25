@@ -44,6 +44,13 @@ For offline use, [load the verified platform image](image-channels.md#review-an-
 
 Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add an HTTPS or [VLESS](operations.md#use-vless-over-tcp) upstream, check it, select it, and enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover requires separate operator opt-in.
 
+## Install the optional HTTPS proxy
+
+On a native Linux Engine build with HTTPS support, follow the [deployment guide](https-proxy-deployment.md).
+The installer can publish explicit standalone ports or connect to Traefik over a private bridge.
+Both entrances start disabled. Omit the HTTPS options during upgrades to retain the selected settings.
+Use the matching installer and image. Older release wrappers lack these options.
+
 ## Install the optional WireGuard gateway
 
 Use a native Linux Docker Engine host with a local system socket, systemd and nftables.
@@ -146,7 +153,8 @@ A concurrent on/off change in this interval can be overwritten.
 On POSIX keep private directories at 0700, executables at 0700 and private data at 0600.
 On Windows keep access restricted to the operator, Administrators and SYSTEM. Avoid shared paths, links and redirected state.
 Do not edit `deployment.json`. It records the active, previous and pending deployment settings.
-The catalog and credentials live in the Docker volume.
+The catalog volume holds the upstream credentials. Keep HTTPS account and certificate directories separately.
+Retain the current grants during rollback. Check the [owned route and recovery rules](https-proxy-deployment.md#upgrade-rotate-and-recover).
 
 1. Before an upgrade, save the active settings privately. Retain the active and previous images locally. Retain the new reviewed image and checkout too.
 2. Keep the private `installer-<host-sha256>` directory intact. It contains the verified executable and the `utility-image` receipt. The Linux boot unit uses the matching checksum file.
