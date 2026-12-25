@@ -65,6 +65,12 @@ Open **Routing** for profiles and DNS, **Upstreams** for the catalog, and **VPN*
 Open **Settings** for listeners, automatic failover and the Docker bridge. Open **Analytics** for client routes, totals or connection quality.
 Use Tab and Enter or Space to switch screens. Changing screens does not apply settings.
 
+In **Upstreams**, each row offers **Check** and **Edit**. **Remove** is available only for entries other than the selected upstream.
+Before enabling forwarding for the first time, choose an upstream in **Overview** and click **Select**.
+With domain rules off, you can use the same controls to switch to another upstream.
+With rules on and a saved selection, the controls disappear. Profiles choose their members automatically.
+To change the global selection without disabling rules, use the [CLI](#add-an-upstream-and-verify-the-route).
+
 The separate [profile internet check](#check-internet-for-a-profile) uses the first choice of one active profile.
 
 Select **English** or **Русский** in the header. The browser stores only the language preference for this feature.
@@ -483,7 +489,7 @@ Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.
 With WireGuard installed, the search skips entries whose saved VPN DNS settings differ from the active entry, even when the gateway is off.
-The first compatible verified alternate becomes active. If none qualify, the saved selection remains. A recovered higher-priority entry never preempts a healthy route. Use **Select** to switch back manually.
+The first compatible verified alternate becomes active. If none qualify, the saved selection remains. A recovered higher-priority entry never preempts a healthy route. With domain rules off, use **Overview** to switch back manually.
 Disabling forwarding suspends automatic checks. Hourly measurements and manual checks remain independent.
 
 For example, arrange `office`, `backup` and `travel` in that order. If `travel` is selected and fails twice, the search starts at `office`. A healthy `backup` wins if `office` fails or has incompatible VPN DNS settings. See the [selection diagram](architecture.md#selection-and-failover).
