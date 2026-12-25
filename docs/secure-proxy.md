@@ -131,6 +131,7 @@ services:
 ### Recover account access
 
 Use one running writer. Never edit the mounted snapshot by hand. Missing, unsafe or changed input withdraws all password grants.
+If the panel reports an unavailable account file, check its permissions, size and contents before retrying. Refresh status after recovery.
 After a write failure, check the current revision and authorized logins before retrying. Keep inbound access closed while reconciling uncertain state.
 Restore the exact approved file and permissions, or restart with a verified current snapshot. Never restore superseded grants from a catalog backup.
 For a rollback to file management, keep the legacy file empty until you have prepared the current permitted records offline.

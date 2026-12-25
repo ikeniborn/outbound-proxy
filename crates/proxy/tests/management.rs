@@ -529,6 +529,40 @@ async fn access_is_private_versioned_and_only_discloses_new_passwords() {
     server.post(url, reset, &auth, 409).await;
 }
 
+#[tokio::test]
+async fn oversized_private_store_is_unavailable_even_for_valid_requests() {
+    let dir = private_dir();
+    let file = dir.path().join("accounts.json");
+    let empty = r#"{"revision":0,"accounts":[]}"#;
+    fs::write(&file, empty).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = Fixture::with_accounts(None, Some(dir.path())).await;
+    let auth = server.session().await;
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+
+    let create = r#"{"login":"alice","revision":"0","change":{"action":"create","label":"","limit":1,"expires":null}}"#;
+    for reply in [
+        server.get("/api/access", &auth, 503).await,
+        server.post("/api/access", create, &auth, 503).await,
+    ] {
+        assert_eq!(
+            reply.json(),
+            json!({"error":"Check the private account file before retrying."})
+        );
+    }
+    assert_eq!(fs::metadata(&file).unwrap().len(), 1024 * 1024 + 1);
+    fs::write(&file, empty).unwrap();
+    assert_eq!(
+        server.get("/api/access", &auth, 200).await.json()["revision"],
+        "0"
+    );
+}
+
 impl Reply {
     fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap()

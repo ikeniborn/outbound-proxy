@@ -124,7 +124,7 @@ fn contents(root: &Directory) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX {
-        return Err(Error::InvalidSettings);
+        return Err(Error::UnsafeStorage);
     }
     Ok(bytes)
 }

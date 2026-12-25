@@ -1272,12 +1272,13 @@ fn password_access_handles_stale_changes_and_clears_one_time_credentials() -> Re
         let view = {mode:"managed", accounts:[], revision:"0"};
         const old = window.fetch, sends = [];
         const once = "one-time-test-value";
-        let pending, stale = false, lost = false, expired = false;
+        let pending, stale = false, lost = false, expired = false, unavailable = false;
         window.confirm = () => true;
         window.fetch = async (path, opts) => {
           if (path !== "/api/access") return old(path, opts);
           if (opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
           if (expired) return Response.json({}, {status:403});
+          if (unavailable) return Response.json({error:"Check the private account file before retrying."}, {status:503});
           if (opts.method === "GET") return Response.json(view);
           const edit = JSON.parse(opts.body);
           sends.push(edit);
@@ -1328,6 +1329,12 @@ fn password_access_handles_stale_changes_and_clears_one_time_credentials() -> Re
         click('#access-rows [data-action="reset"]');
         if (!await until(()=>$("#access-message").textContent.includes("Change unconfirmed.")) || sends.length!==5) return false;
         if (JSON.stringify([sends,requests,sessionStorage,localStorage]).includes(once)) return false;
+        lost = false;
+        unavailable = true;
+        click('#access-rows [data-action="suspend"]');
+        if (!await until(()=>$("#access-message").textContent.includes("Check the private account file") && !$("#panel").disabled)) return false;
+        if (shown("#access-add") || shown("#access-table") || $("#access-rows").children.length) return false;
+        unavailable = false;
         expired = true;
         click("#refresh");
         if (!await until(()=>$("#panel").hidden && !$("#access-rows").children.length && $("#notice").textContent.includes("expired"))) return false;

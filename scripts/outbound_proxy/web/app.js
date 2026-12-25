@@ -765,6 +765,7 @@ const passwordAccess = (() => {
 
   async function load() {
     const current = ++epoch;
+    rows.replaceChildren();
     add.hidden = el("access-table").hidden = true;
     message.textContent = t("Working…");
     try {
@@ -800,7 +801,7 @@ const passwordAccess = (() => {
       } catch (failure) {
         if (!csrf) throw failure;
         if (current !== epoch) return;
-        if (failure.status === 409 || !failure.status) {
+        if (failure.status === 409 || failure.status === 503 || !failure.status) {
           editor.close();
           await load();
         }
