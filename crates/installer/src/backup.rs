@@ -162,12 +162,8 @@ fn endpoint(entry: &Entry) -> Result<(Upstream, [u8; 32])> {
     {
         return Err(INVALID);
     }
-    let authority = authority.strip_suffix('#').unwrap_or(authority);
-    let (user, server) = authority
-        .strip_suffix('?')
-        .unwrap_or(authority)
-        .split_once('@')
-        .ok_or(INVALID)?;
+    let (user, server) = authority.split_once('@').ok_or(INVALID)?;
+    let server = gateway_api::HttpsServer::parse(server).ok_or(INVALID)?;
     let (username, password) = user.split_once(':').ok_or(INVALID)?;
     let mut digest = Sha256::new();
     for field in [username, password] {
@@ -182,15 +178,14 @@ fn endpoint(entry: &Entry) -> Result<(Upstream, [u8; 32])> {
         digest.update(decoded.as_slice());
         digest.update([0]);
     }
-    let (host, port) = server.split_once(':').unwrap_or((server, "443"));
-    if !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(INVALID);
+    if let Some(name) = server.sni {
+        digest.update(name.as_bytes());
     }
     Ok((
         Upstream {
             name: entry.name.clone(),
-            host: host.to_ascii_lowercase(),
-            port: port.parse().map_err(|_| INVALID)?,
+            host: server.host,
+            port: server.port,
         },
         digest.finalize().into(),
     ))
@@ -573,6 +568,25 @@ pub fn snapshot(volume: &str, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn fixed_https_names_are_checked_and_part_of_the_backup_identity() {
+        let mut data = serde_json::json!({"selected":null,"enabled":false,"docker":false,"failover":false,
+            "port":18888,"interval":60,"upstreams":[
+                {"name":"one","uri":"https://u:p@192.0.2.1?sni=Proxy.Example"},
+                {"name":"two","uri":"https://u:p@192.0.2.1:443?sni=other.example"}]});
+        let read = |state: &serde_json::Value| decode(&serde_json::to_vec(state).unwrap(), "gen");
+        let before = read(&data).unwrap();
+        assert_eq!(before.view.upstreams[0].host, "192.0.2.1");
+        for server in [
+            "192.0.2.1?sni=proxy.example",
+            "example.org?sni=proxy.example",
+            "192.0.2.1?sni=",
+        ] {
+            data["upstreams"][1]["uri"] = format!("https://u:p@{server}").into();
+            assert!(read(&data).is_err());
+        }
+    }
 
     #[test]
     fn only_a_copy_of_the_selected_resolver_can_fill_a_legacy_profile() {

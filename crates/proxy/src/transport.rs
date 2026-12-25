@@ -278,7 +278,7 @@ impl Transport {
             .await
             .map_err(|_| Error::Upstream)?;
         Phase::Tls.enter();
-        self.tls(&endpoint.host, tcp).await
+        self.tls(endpoint.tls_name(), tcp).await
     }
 
     pub async fn connect(&self, entry: &Entry) -> Result<TlsStream<TcpStream>, Error> {
@@ -311,7 +311,7 @@ impl Transport {
             bounded(MEASURE, self.probe(entry)).await?;
             return Ok(start.elapsed());
         }
-        let tls = bounded(MEASURE, self.tls(&endpoint.host, tcp)).await?;
+        let tls = bounded(MEASURE, self.tls(endpoint.tls_name(), tcp)).await?;
         let auth = authorization(&endpoint)?;
         let start = Instant::now();
         let (status, _) = bounded(MEASURE, tunnel(tls, PROBE_TARGET, Some(auth))).await?;
@@ -342,6 +342,31 @@ impl Transport {
 
     /// Keep DNS and HTTPS on this member, including when it is a reserve.
     /// Pin CONNECT to a vetted answer and use the domain only for TLS and Host.
+    pub(crate) async fn resolve_https(
+        &self,
+        entry: &Entry,
+        domain: &str,
+        policy: &gateway_api::Policy,
+        budget: Duration,
+    ) -> Result<std::net::SocketAddrV4, Error> {
+        let mut wire = b"\0\0\x01\0\0\x01\0\0\0\0\0\0".to_vec();
+        for label in domain.split('.') {
+            wire.push(label.len() as u8);
+            wire.extend_from_slice(label.as_bytes());
+        }
+        wire.extend_from_slice(b"\0\0\x01\0\x01");
+        let mut resolver =
+            crate::doh::Resolver::new(self.clone(), Arc::new(entry.clone()), policy)?;
+        // Share the deadline across the configured DNS addresses.
+        let answer = Box::pin(resolver.query_with_pool(&wire, None, budget)).await?;
+        drop(resolver);
+        gateway_api::ipv4_answers(&answer)
+            .into_iter()
+            .map(|ip| std::net::SocketAddrV4::new(ip, 443))
+            .find(|addr| policy.allows_tcp(*addr))
+            .ok_or(Error::Upstream)
+    }
+
     pub(crate) async fn probe_domain(
         &self,
         entry: &Entry,
@@ -360,22 +385,9 @@ impl Transport {
                 ),
                 None => None,
             };
-            let mut wire = b"\0\0\x01\0\0\x01\0\0\0\0\0\0".to_vec();
-            for label in domain.split('.') {
-                wire.push(label.len() as u8);
-                wire.extend_from_slice(label.as_bytes());
-            }
-            wire.extend_from_slice(b"\0\0\x01\0\x01");
-            let mut resolver =
-                crate::doh::Resolver::new(self.clone(), Arc::new(entry.clone()), policy)?;
-            // Share the probe deadline across the configured DNS addresses.
-            let answer = Box::pin(resolver.query_with_pool(&wire, None, budget)).await?;
-            drop(resolver);
-            let target = gateway_api::ipv4_answers(&answer)
-                .into_iter()
-                .map(|ip| std::net::SocketAddrV4::new(ip, 443))
-                .find(|addr| policy.allows_tcp(*addr))
-                .ok_or(Error::Upstream)?
+            let target = self
+                .resolve_https(entry, domain, policy, budget)
+                .await?
                 .to_string();
             if let Some(stream) = frontend {
                 self.check_tunnel(stream, None, Some((&target, domain)))

@@ -83,8 +83,11 @@ fn start() -> Result<(), Error> {
             Ok((key, value))
         })
         .collect::<Result<_, Error>>()?;
-    let config = network::configured(&environment)?;
+    let mut config = network::configured(&environment)?;
     let (channel, helper) = bootstrap::prepare(&config)?.unzip();
+    if let Some(dir) = environment.get("OP_SECURE_DIR") {
+        config.network.enable_secure(Path::new(dir))?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

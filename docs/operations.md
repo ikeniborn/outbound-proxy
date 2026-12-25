@@ -12,6 +12,18 @@ The HTTPS port defaults to 443. Supply a nondefault port explicitly.
 Use the editor or the CLI's hidden prompt. For automation, pass one line on protected standard input.
 Keep the URI out of arguments, logs and shell history.
 
+To connect to a fixed IPv4 address with a DNS certificate, use a link such as
+`https://user:password@192.0.2.10:443?sni=proxy.example`. Replace the example values in the private editor.
+Use exactly one `sni` parameter with the provider's DNS name. Supply a literal IPv4 address before it.
+The proxy sends the name in TLS SNI and verifies the certificate against that name.
+Forwarding, background checks and retries use the saved IP without resolving the TLS name.
+An invalid certificate or an unreachable address fails that attempt. Update the link if the provider moves.
+An IP link without `sni` still requires a certificate valid for the IP. A hostname link still uses system DNS.
+
+This setting does not enable the optional HTTPS listener or change how clients resolve destinations.
+Before downgrading, replace all links containing `?sni=` with compatible links or restore a compatible catalog.
+Older proxy and installer versions reject this format.
+
 These commands use the default Compose project on Linux Engine.
 Use Docker as the Desktop operator on macOS and Windows. Omit `sudo` there.
 If you changed the Compose container naming convention, select the single running service by its project and service labels.
@@ -355,7 +367,7 @@ With WireGuard installed, [automatic failover](#automatic-failover) requires ide
 
 If another tab edits the catalog, the next health poll discards outdated profile results and exit IPs. Choose **Refresh profiles** to reload the settings, upstreams and measurements together.
 
-The test domain does not add a routing rule. Each check uses just that member for both DNS and HTTPS, even if the name matches another profile. A saved legacy Split policy still applies to the test name until the member receives its own provider. The service requests an A record and selects the first permitted public IPv4 address. The proxy host itself still uses the system resolver.
+The test domain does not add a routing rule. Each check uses just that member for both DNS and HTTPS, even if the name matches another profile. A saved legacy Split policy still applies to the test name until the member receives its own provider. The service requests an A record and selects the first permitted public IPv4 address. Only HTTPS upstreams configured by hostname need system DNS for the proxy connection.
 
 The service requests a tunnel to that IP on port 443, validates the site's certificate against the test name and sends an HTTPS GET for `/` with that host. A 2xx or 3xx response passes. The check stops at the headers and never follows a redirect. A DNS error, excluded destination, refused tunnel, invalid certificate, 4xx, 5xx or timeout fails the attempt.
 
@@ -419,7 +431,7 @@ A successful server check cannot establish which resolver a phone used. A resolv
 Apps using their own encrypted DNS can bypass the VPN resolver inside the tunnel. Blocking port 853 cannot identify DNS over HTTPS on port 443.
 For ordinary HTTP and CONNECT clients the upstream normally resolves hostnames it receives.
 Local resolution by clients and system resolution of the upstream's own hostname are separate from VPN DNS.
-On Linux with only loopback IPv6 or an empty IPv6 address list, the proxy [looks up IPv4 addresses](../crates/proxy/src/upstream_dns.rs) for HTTPS upstream connections and TCP health checks.
+On Linux with only loopback IPv6 or an empty IPv6 address list, the proxy [looks up IPv4 addresses](../crates/proxy/src/upstream_dns.rs) for named HTTPS upstream connections and TCP health checks.
 The host IPv6 settings, client DNS questions and VLESS connections stay unchanged.
 
 ### Traffic through the profile

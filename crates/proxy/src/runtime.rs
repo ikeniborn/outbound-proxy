@@ -36,6 +36,7 @@ struct Endpoint {
 
 #[derive(Clone)]
 pub struct Network {
+    secure: Option<Arc<crate::secure::Identity>>,
     management: Endpoint,
     forward: Endpoint,
     client: Option<Endpoint>,
@@ -86,6 +87,12 @@ impl Network {
         }
         policy.excluded.extend(self.lan.map(Ipv4Net::from));
         policy
+    }
+
+    /// Load the optional ingress identity after dropping the bootstrap privileges.
+    pub fn enable_secure(&mut self, dir: &std::path::Path) -> Result<(), Error> {
+        self.secure = Some(Arc::new(crate::secure::Identity::load(dir)?));
+        Ok(())
     }
 
     pub fn vpn_installed(&self) -> bool {
@@ -156,6 +163,7 @@ impl Network {
         };
         Ok(Self {
             vpn,
+            secure: None,
             management,
             forward,
             client,
@@ -263,6 +271,24 @@ impl Endpoint {
 }
 
 impl Listener {
+    // This port uses mTLS instead of the private HTTP source ACL.
+    async fn serve_secure(self: Arc<Self>, gateway: Arc<crate::secure::Gateway>) {
+        let mut sessions = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = sessions.join_next(), if !sessions.is_empty() => {}
+                result = self.socket.accept(), if sessions.len() < 100 => {
+                    let Ok((tcp, _)) = result else {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let gateway = gateway.clone();
+                    sessions.spawn(async move { let _ = gateway.session(tcp).await; });
+                }
+            }
+        }
+    }
+
     async fn accept(&self, forwarding: bool) -> io::Result<TcpStream> {
         loop {
             let (mut socket, peer) = self.socket.accept().await?;
@@ -343,6 +369,7 @@ struct Route {
     policy: gateway_api::Policy,
     checks: tokio::sync::watch::Sender<()>,
     docker: bool,
+    secure: Option<Arc<Listener>>,
     sockets: Vec<(Arc<Listener>, Frontend)>,
 }
 
@@ -368,6 +395,7 @@ pub(crate) struct Routes {
     client: Frontend,
     live: Option<Route>,
     staged: Option<Route>,
+    secure_tasks: JoinSet<()>,
     accepting: JoinSet<()>,
     sessions: Arc<Mutex<JoinSet<()>>>,
 }
@@ -386,6 +414,7 @@ impl Routes {
             health_generation: None,
             live: None,
             staged: None,
+            secure_tasks: JoinSet::new(),
             accepting: JoinSet::new(),
             sessions: Arc::default(),
         }
@@ -487,7 +516,21 @@ impl Routes {
                 &self.client.with_profiles(&routing, &policy, "Docker"),
             )?;
         }
+        let secure = if self.network.secure.is_some() && state.routing.enabled {
+            match self.live.as_ref().and_then(|route| route.secure.clone()) {
+                Some(listener) => Some(listener),
+                None => Some(Arc::new(
+                    self.network
+                        .forward
+                        .bind(18443)
+                        .map_err(|_| Error::Network)?,
+                )),
+            }
+        } else {
+            None
+        };
         Ok(Some(Route {
+            secure,
             entry: Arc::new(entry.clone()),
             routing,
             policy,
@@ -507,6 +550,7 @@ impl Routes {
 
     pub(crate) fn pause(&mut self) {
         self.retire_checks();
+        self.stop_secure();
         if let Some(vpn) = &mut self.vpn {
             vpn.pause();
         }
@@ -521,10 +565,25 @@ impl Routes {
         Handle::current().block_on(old.shutdown());
     }
 
+    fn stop_secure(&mut self) {
+        if !self.secure_tasks.is_empty() {
+            Handle::current().block_on(self.secure_tasks.shutdown());
+        }
+    }
+
     // Publish only after the operation worker has verified the current state
     // and journal. A failed recovery can leave ordinary tunnels alive.
     pub(crate) fn refresh_dns_routes(&mut self, committed: Option<&State>) {
         let running = self.running();
+        if !running
+            || !self
+                .live
+                .as_ref()
+                .zip(committed)
+                .is_some_and(|(route, state)| route.matches(state, &self.network))
+        {
+            self.stop_secure();
+        }
         if committed.is_none() {
             self.retire_checks();
         }
@@ -547,6 +606,18 @@ impl Routes {
                 && dns_changed(&route.routing.rules, &state.routing)
             {
                 route.routing = Arc::new(ProfileRoutes::from_state(state));
+            }
+            if running && route.matches(state, &self.network) && self.secure_tasks.is_empty() {
+                if let (Some(listener), Some(identity)) = (&route.secure, &self.network.secure) {
+                    let gateway = Arc::new(crate::secure::Gateway {
+                        identity: identity.clone(),
+                        transport: self.transport.clone(),
+                        routes: route.routing.clone(),
+                        policy: route.policy.clone(),
+                    });
+                    self.secure_tasks
+                        .spawn(listener.clone().serve_secure(gateway));
+                }
             }
             let Some(vpn) = &mut self.vpn else { return };
             if running && route.matches(state, &self.network) {

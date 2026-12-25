@@ -335,3 +335,29 @@ async fn repeated_bulk_requests_do_not_starve_later_rows() {
     assert!(rows[2]["health"]["connect"].is_number());
     worker.abort();
 }
+
+#[tokio::test]
+async fn fixed_https_health_verifies_the_configured_tls_name() {
+    let ca = Ca::new();
+    let transport = ca.transport();
+    let server = listener().await;
+    let mut provider = entry("pinned", &server);
+    provider.uri.push_str("?sni=Exit.Invalid");
+    let accept = async {
+        let socket = server.accept().await.unwrap().0;
+        let mut tls = ca.server("exit.invalid").accept(socket).await.unwrap();
+        assert_eq!(tls.get_ref().1.server_name(), Some("exit.invalid"));
+        assert!(authenticated(&head(&mut tls).await));
+        reply(tls, 200).await;
+    };
+    let measure = async {
+        let tcp = TcpStream::connect(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        transport.measure_connect(&provider, tcp).await.unwrap();
+    };
+    within(async {
+        tokio::join!(measure, accept);
+    })
+    .await;
+}

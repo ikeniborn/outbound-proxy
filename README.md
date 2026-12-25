@@ -101,6 +101,7 @@ With WireGuard installed, [automatic failover](docs/operations.md#automatic-fail
 
 ## Connect other clients
 
+- **Linux applications without VPN privileges** can use the optional [HTTPS proxy with device certificates](docs/secure-proxy.md). It requires an active domain profile and a numeric provider.
 - **Docker containers** use the [dedicated client bridge](docs/container-install.md#docker-clients-and-inventory). The standard address is `http://172.29.241.2:18888`. Inside a client container, `127.0.0.1` points to that container.
 - **Other computers** can use a permitted LAN address after you configure forwarding on [Linux](docs/container-install.md#lan-forwarding-on-linux-engine), [Windows](docs/windows-lan.md) or [macOS](docs/container-install.md#lan-forwarding-on-macos-desktop).
 - **Remote devices** can use the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) on Linux Engine. Enable domain rules with at least one profile containing both a domain or `*` and an upstream. [Enroll each device](docs/operations.md#connect-one-wireguard-device) with a QR code or profile. Forward only the gateway's UDP port at the router. Keep TCP 18888 and 18890 private.

@@ -516,6 +516,8 @@ function openEditor(name, routing) {
   uri.value = "";
   uri.placeholder = update ? "••••••••••••" : "";
   uri.required = !update;
+  el("uri-examples").hidden = update;
+  uri.setAttribute("aria-describedby", update ? "uri-help" : "uri-help uri-examples");
   const profile = el("editor-profile");
   profile.required = !update && routing.enabled;
   el("editor-routing").hidden = !profile.required;

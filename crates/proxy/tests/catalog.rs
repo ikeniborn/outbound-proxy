@@ -412,3 +412,38 @@ fn removal_marker_blocks_operations_without_altering_existing_state() {
         assert!(root.join(&id).join("state.json").exists());
     }
 }
+
+#[test]
+fn fixed_https_upstreams_keep_the_ip_and_compare_tls_names_case_insensitively() {
+    let uri = "https://u:p@192.0.2.10:8443?sni=Proxy.Example";
+    let endpoint = parse_uri(uri).unwrap();
+    assert_eq!(endpoint.host, "192.0.2.10");
+    assert_eq!(endpoint.port, 8443);
+    let mut state = ordered();
+    state["upstreams"][0]["uri"] = json!(uri);
+    state["upstreams"][1]["uri"] = json!("https://u:p@192.0.2.10:8443?sni=proxy.example");
+    assert!(decode(state.to_string().as_bytes()).is_err());
+    state["upstreams"][1]["uri"] = json!("https://u:p@192.0.2.10:8443?sni=other.example");
+    assert_eq!(
+        decode(state.to_string().as_bytes()).unwrap().upstreams[0].uri,
+        uri
+    );
+    for server in [
+        "proxy.example?sni=other.example",
+        "192.0.2.999?sni=proxy.example",
+        "192.0.2.10?sni=",
+        "192.0.2.10?sni=192.0.2.11",
+        "192.0.2.10?sni=bad..example",
+        "192.0.2.10?sni=proxy.example&sni=a.example",
+        "192.0.2.10?sni=proxy.example?",
+        "192.0.2.10?sni=proxy.example:443",
+        "192.0.2.10?sni=proxy.example#name",
+        "192.0.2.10?verify=false",
+        "192.0.2.10?sni=a_b.example",
+    ] {
+        assert!(
+            parse_uri(&format!("https://u:p@{server}")).is_err(),
+            "{server}"
+        );
+    }
+}

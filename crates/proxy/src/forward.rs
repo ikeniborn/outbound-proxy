@@ -259,7 +259,7 @@ impl HeadCheck {
     }
 }
 
-async fn read_head(stream: &mut TcpStream) -> Result<Bytes, End> {
+pub(crate) async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Bytes, End> {
     let mut bytes = vec![0; HEAD_LIMIT];
     let mut check = HeadCheck::default();
     let mut offset = 0;
