@@ -1121,6 +1121,45 @@ fn upstream_editor_reveals_only_on_request_and_never_resubmits_a_preview() -> Re
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn upstream_add_shows_localized_https_examples_without_filling_the_uri() -> Result {
+    let browser = fixture("upstreams")?;
+    check(
+        &browser,
+        "Show domain and fixed IPv4 examples only when adding an upstream",
+        r###"
+        upstreams = [{name:"first",host:"proxy.test",port:443}];
+        await refresh();
+        for (const [lang, domain, cert] of [
+          ["en", "Domain", "certificate for a domain"],
+          ["ru", "Домен", "сертификат на домен"]
+        ]) {
+          $("#language").value = lang;
+          $("#language").dispatchEvent(new Event("change"));
+          if (!await until(()=>!$("#panel").disabled)) return false;
+          click("#add");
+          if (!await until(()=>$("#editor").open) || !shown("#uri-examples")) return false;
+          const field = $("#uri");
+          const help = $("#uri-examples");
+          const examples = [...help.querySelectorAll("code")].map(node=>node.textContent);
+          const ip = "https://user:pass@192.0.2.10:443";
+          if (field.value || field.type !== "password" || !field.required
+            || !field.getAttribute("aria-describedby").split(" ").includes("uri-examples")
+            || !help.innerText.includes(domain) || !help.innerText.includes(cert)
+            || examples.length !== 3 || examples[0] !== "https://user:pass@proxy.example:443"
+            || examples[1] !== ip || examples[2] !== ip + "?sni=proxy.example") return false;
+          click("#cancel");
+          await pause(30);
+        }
+        click('[aria-label="Изменить first"]');
+        return $("#editor").open && !shown("#uri-examples") && !$("#uri").value
+          && !$("#uri").getAttribute("aria-describedby").includes("uri-examples")
+          && !requests.some(s=>s.includes("user:pass") || s.includes("/api/upstream/uri"));
+        "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn panel_language_switch_preserves_data_and_only_stores_the_preference() -> Result {
     let browser = fixture("vpn")?;
     check(

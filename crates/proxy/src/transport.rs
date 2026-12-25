@@ -278,7 +278,7 @@ impl Transport {
             .await
             .map_err(|_| Error::Upstream)?;
         Phase::Tls.enter();
-        self.tls(&endpoint.host, tcp).await
+        self.tls(endpoint.tls_name(), tcp).await
     }
 
     pub async fn connect(&self, entry: &Entry) -> Result<TlsStream<TcpStream>, Error> {
@@ -311,7 +311,7 @@ impl Transport {
             bounded(MEASURE, self.probe(entry)).await?;
             return Ok(start.elapsed());
         }
-        let tls = bounded(MEASURE, self.tls(&endpoint.host, tcp)).await?;
+        let tls = bounded(MEASURE, self.tls(endpoint.tls_name(), tcp)).await?;
         let auth = authorization(&endpoint)?;
         let start = Instant::now();
         let (status, _) = bounded(MEASURE, tunnel(tls, PROBE_TARGET, Some(auth))).await?;

@@ -33,7 +33,14 @@ pub struct Endpoint {
     pub port: u16,
     pub username: String,
     pub password: String,
+    sni: Option<String>,
     pub(crate) vless: Option<gateway_api::Vless>,
+}
+
+impl Endpoint {
+    pub(crate) fn tls_name(&self) -> &str {
+        self.sni.as_deref().unwrap_or(&self.host)
+    }
 }
 
 impl std::fmt::Debug for State {
@@ -165,6 +172,7 @@ pub fn parse_uri(uri: &str) -> Result<Endpoint, Error> {
             port: v.port,
             username: String::new(),
             password: String::new(),
+            sni: None,
             vless: Some(v),
         });
     }
@@ -175,29 +183,13 @@ pub fn parse_uri(uri: &str) -> Result<Endpoint, Error> {
     {
         return Err(Error::InvalidUri);
     }
-    // The old URL splitter accepts empty query and fragment components.
-    let authority = authority.strip_suffix('#').unwrap_or(authority);
-    let authority = authority.strip_suffix('?').unwrap_or(authority);
     let (userinfo, server) = authority.split_once('@').ok_or(Error::InvalidUri)?;
     let (username, password) = userinfo.split_once(':').ok_or(Error::InvalidUri)?;
-    let (host, port) = match server.split_once(':') {
-        None => (server, 443),
-        Some((host, digits)) if digits.bytes().all(|c| c.is_ascii_digit()) => {
-            (host, digits.parse::<u16>().map_err(|_| Error::InvalidUri)?)
-        }
-        _ => return Err(Error::InvalidUri),
-    };
-    if port == 0
-        || !host.starts_with(|c: char| c.is_ascii_alphanumeric())
-        || !host
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
-    {
-        return Err(Error::InvalidUri);
-    }
+    let server = gateway_api::HttpsServer::parse(server).ok_or(Error::InvalidUri)?;
     Ok(Endpoint {
-        host: host.to_ascii_lowercase(),
-        port,
+        host: server.host,
+        port: server.port,
+        sni: server.sni,
         username: credential(username)?,
         password: credential(password)?,
         vless: None,
