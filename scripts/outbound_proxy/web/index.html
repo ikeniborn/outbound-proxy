@@ -65,8 +65,14 @@
           <small>Availability can change during setup. See Domain analytics for actual routes.</small>
         </div>
         <small class="proxy-dns">HTTP proxy · The upstream resolves PROXY destinations. The service resolves DIRECT destinations. Apps can also resolve names locally.</small>
-        <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
-          <button type="button" id="disable">Disable forwarding</button></div>
+        <div id="service-controls">
+          <div id="upstream-picker" hidden>
+            <select id="upstream-choice" aria-label="Upstream" autocomplete="off"></select>
+            <button type="button" id="select-upstream" disabled>Select</button>
+          </div>
+          <button type="button" id="enable" class="primary">Enable forwarding</button>
+          <button type="button" id="disable">Disable forwarding</button>
+        </div>
       </section>
       <section class="card" id="routing" data-screen="routing" hidden aria-labelledby="routing-heading">
         <div class="section-head">

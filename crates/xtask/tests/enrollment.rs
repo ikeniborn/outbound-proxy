@@ -376,6 +376,12 @@ fn internet_check_tracks_external_selection() -> Result {
         "A WireGuard selection updates Forwarding without running any profile tests",
         r#"
         if (!await setupChecks()) return false;
+        const actions = () => [...$('#upstreams').rows].map(row =>
+          [...row.querySelectorAll('td:last-child button')].filter(b=>b.getClientRects().length)
+            .map(b=>b.textContent).join(',')).join('|');
+        click('#nav-upstreams');
+        if (actions() !== 'Check,Edit|Check,Edit,Remove'
+            || !$('[aria-label="Remove first"]').disabled) return false;
         click('#nav-vpn');
         qa.status.enabled=true; qa.route_id='7'; await wireguard.refresh();
         holdReads = true;
@@ -385,9 +391,91 @@ fn internet_check_tracks_external_selection() -> Result {
         pendingReads.shift()(); await old;
         click('#nav-upstreams');
         return $('#selected').textContent === 'second' && !checks.length
-          && ['Select','Remove'].every(action=>shown('[aria-label="'+action+' first"]')
-            && !shown('[aria-label="'+action+' second"]'));
+          && actions() === 'Check,Edit,Remove|Check,Edit'
+          && !$('[aria-label="Remove first"]').disabled && $('[aria-label="Remove second"]').disabled;
     "#,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "Keep selection out of the catalog and let profiles control active routes after setup",
+        r###"
+        const original = window.fetch;
+        const changes = [];
+        window.fetch = async (path,opts) => {
+          if (path === "/api/health" && !qa.routing.enabled) return Response.json({rows:[]});
+          if (path !== "/api/action") return original(path,opts);
+          const change = JSON.parse(opts.body);
+          changes.push(change);
+          if (change.action === "use") qa.selected = change.name;
+          return panelState();
+        };
+        qa.selected = null;
+        qa.routing = {enabled:false,profiles:[]};
+        await refresh();
+        if (shown("#upstream-choice") || !$("#enable").disabled) return false;
+        upstreams = ["first","second"].map(name=>({name,host:name+".test",port:443}));
+        await refresh();
+        const choice = $("#upstream-choice");
+        const select = $("#select-upstream");
+        if (!shown("#upstream-choice") || !select.disabled || !$("#enable").disabled) return false;
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
+        await refresh();
+        if (!shown("#upstream-choice") || shown("#selected")) return false;
+        const choose = async name => {
+          choice.value = name;
+          choice.dispatchEvent(new Event("change"));
+          if (select.disabled || !shown("#select-upstream") || qa.selected === name) return false;
+          select.click();
+          return await until(()=>!$("#panel").disabled && qa.selected === name);
+        };
+        if (!await choose("second") || shown("#upstream-choice") || $("#enable").disabled) return false;
+        qa.routing.enabled = false;
+        await refresh();
+        if (!shown("#upstream-choice") || choice.value || !select.disabled || !await choose("first")) return false;
+        if ($("#selected").textContent !== "first" || changes.length !== 2 ||
+            changes.some(c=>c.action !== "use")) return false;
+        click("#nav-upstreams");
+        return !$("#upstreams [aria-label^='Select ']") && !shown("#upstream-choice");
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn overview_discards_an_initial_choice_completed_in_another_tab() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "A stale setup tab must not overwrite the saved selection before or after a health poll",
+        r###"
+        upstreams = ["first","second"].map(name=>({name,host:name+".test",port:443}));
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
+        for (const poll of [false,true]) {
+          qa.selected = null;
+          qa.generation = "setup";
+          await refresh();
+          const choice = $("#upstream-choice");
+          choice.value = "second";
+          choice.dispatchEvent(new Event("change"));
+          if (!shown("#select-upstream") || $("#select-upstream").disabled) return false;
+          qa.selected = "first";
+          qa.generation = "saved";
+          if (poll) {
+            await refreshHealth();
+            if (shown("#upstream-choice")) return false;
+          }
+          click("#select-upstream");
+          if (!await until(()=>!$("#panel").disabled) || shown("#upstream-choice")) return false;
+          if (!poll && $("#enable").disabled) return false;
+        }
+        return !requests.some(s=>s.includes("/api/action"));
+    "###,
     )
 }
 
@@ -1515,7 +1603,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         const exits = () => [...document.querySelectorAll("#profile-choices dd")].map(x=>x.textContent);
         if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Unavailable") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
             || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || shown("#selected")
-            || shown("#selection-label") || !$(".preferred").textContent.includes("second")) return false;
+            || shown("#selection-label") || shown("#upstream-choice") || !$(".preferred").textContent.includes("second")) return false;
         if (!document.querySelectorAll(".preferred")[1].textContent.includes("Unavailable")) return false;
         choices[1].retry=false;
         choices[0].upstream="first";
@@ -1529,15 +1617,16 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         if (shown("#profile-choices") || shown("#selected") || $(".preferred").textContent) return false;
         enabled=false;
         await refresh();
-        if (shown("#profile-choices") || !shown("#selected") || $("#selected").textContent !== "first"
+        if (shown("#profile-choices") || !shown("#selected") || !shown("#upstream-choice") || $("#selected").textContent !== "first"
             || $("#selection-label").textContent !== "Selected upstream") return false;
         $("#language").value = "ru";
         $("#language").dispatchEvent(new Event("change"));
         if (!await until(()=>!$("#panel").disabled && $("#selection-label").textContent === "Выбранный апстрим")) return false;
+        if ($("#upstream-choice").options[0].text !== "Выберите апстрим" || $("#select-upstream").textContent !== "Выбрать") return false;
         // Another tab enables rules before this tab reloads its routing snapshot.
         enabled = qa.forwarding = true;
         await refreshHealth();
-        if (shown("#selected") || shown("#profile-choices")) return false;
+        if (shown("#selected") || shown("#upstream-choice") || shown("#profile-choices")) return false;
         enabled = false;
         await refresh();
         if (!shown("#selected")) return false;
@@ -1545,7 +1634,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         const savedFetch = window.fetch;
         window.fetch = async () => Response.json({rows:[{...upstreams[1],profile:"Work",rx_bytes:0,tx_bytes:0}]});
         await refreshHealth();
-        if (shown("#selected")) return false;
+        if (shown("#selected") || shown("#upstream-choice")) return false;
         window.fetch = async () => Response.json({}, {status:503});
         await refreshHealth();
         window.fetch = savedFetch;
@@ -1554,7 +1643,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         if (!shown("#selected")) return false;
         enabled = null;
         await routingPanel.refresh();
-        if (shown("#selected") || shown("#profile-choices")) return false;
+        if (shown("#selected") || shown("#upstream-choice") || shown("#profile-choices")) return false;
         enabled = qa.forwarding = true;
         await refresh();
         return shown("#profile-choices") && !shown("#selected") && !shown("#selection-label") && !posts.length;

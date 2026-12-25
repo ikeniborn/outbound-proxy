@@ -291,7 +291,6 @@ function rowFor(entry, index, entries) {
     priority.append(move);
   }
   const button = addButton(t("Check"), () => checkHealth({action: "check", name: entry.name}));
-  const select = addButton(t("Select"), () => mutate({action: "use", name: entry.name}));
   addButton(t("Edit"), () => openEditor(entry.name));
   const remove = addButton(t("Remove"), () => {
     if (window.confirm(t("Remove upstream {0}?", entry.name))) {
@@ -303,18 +302,31 @@ function rowFor(entry, index, entries) {
   const cell = document.createElement("td");
   cell.className = "health";
   showHealth(cell, null);
-  healthRows.push({entry, cell, button, select, remove, traffic, protocol});
+  healthRows.push({entry, cell, button, remove, traffic, protocol});
   row.append(priority, name, endpoint, cell, traffic, actions);
   const headers = el("catalog").querySelectorAll("thead th");
   for (const [i, field] of [...row.cells].entries()) field.dataset.label = headers[i].textContent;
   return row;
 }
 
+const upstreamChoice = el("upstream-choice");
+const selectUpstream = el("select-upstream");
+upstreamChoice.onchange = () => { selectUpstream.disabled = !upstreamChoice.value; };
+selectUpstream.onclick = () => {
+  if (!el("upstream-picker").hidden && upstreamChoice.value) {
+    mutate({action: "use", name: upstreamChoice.value});
+  }
+};
+
 function showSelection(selected) {
   el("selected").textContent = selected || t("None");
-  for (const {entry, select, remove} of healthRows) {
-    select.hidden = select.disabled = remove.hidden = remove.disabled = entry.name === selected;
+  upstreamChoice.replaceChildren(new Option(t("Choose an upstream"), ""));
+  selectUpstream.disabled = true;
+  for (const {entry, remove} of healthRows) {
+    remove.hidden = remove.disabled = entry.name === selected;
+    if (entry.name !== selected) upstreamChoice.add(new Option(entry.name, entry.name));
   }
+  routingPanel.updateSelection(selected);
 }
 
 function drawBridge(bridge) {
@@ -441,6 +453,13 @@ async function saveWithVpnStop(path, data) {
 async function mutate(action) {
   await perform(async () => {
     try {
+      if (action.action === "use") {
+        // Another tab can finish setup between health polls.
+        const current = await request("/api/routing");
+        if (current.generation !== routingPanel.generation() || el("upstream-picker").hidden) {
+          throw new Error(t("Settings changed. Refresh status and try again."));
+        }
+      }
       const state = action.action === "remove" ? await saveWithVpnStop("/api/action", action) : await request("/api/action", action);
       if (!state) return;
       // The public endpoint cannot reveal a change to the saved credentials.
@@ -1001,17 +1020,27 @@ const routingPanel = (() => {
 
   let choices, healthGeneration;
   let profileHealthSeen = false;
+  let needsInitialSelection = false;
+  function showSelectionControls() {
+    const rulesOff = snapshot?.routing.enabled === false && !profileHealthSeen;
+    el("overview-selection").hidden = !rulesOff;
+    // Forwarding requires an initial selection even when profiles are already enabled.
+    const initial = snapshot?.routing.enabled && needsInitialSelection;
+    el("upstream-picker").hidden = !(rulesOff || initial) || upstreamChoice.options.length < 2;
+  }
+
   function showChoices() {
     const rules = snapshot?.routing;
     // Profiles and health arrive independently. Even if names are identical,
     // a resolver or credentials may have changed in another tab.
     if (rules?.enabled && healthGeneration !== undefined && healthGeneration !== snapshot.generation) {
+      if (healthGeneration) needsInitialSelection = false;
       choices = measurements = null;
       healthGeneration = undefined;
       discardChecks();
       message(notice, t("Settings changed. Refresh status and try again."));
     }
-    el("overview-selection").hidden = rules?.enabled !== false || profileHealthSeen;
+    showSelectionControls();
     el("failover-note").hidden = !rules?.enabled;
     const active = rules?.enabled && el("service-dot").classList.contains("online");
     el("profile-status").hidden = !active;
@@ -1227,10 +1256,16 @@ const routingPanel = (() => {
     edit,
     refresh: load,
     generation: () => snapshot?.generation,
+    updateSelection(selected) {
+      needsInitialSelection = !selected;
+      showSelectionControls();
+    },
     updateChoices(next, rows, generation) {
       // Only a new routing read can restore the global selection after a poll
       // reports a generation or profile rows, even if the next poll fails.
       if (rows && generation !== null) profileHealthSeen = true;
+      // Live profile choices imply forwarding already has a saved upstream.
+      if (next) needsInitialSelection = false;
       healthGeneration = generation;
       choices = generation ? next : null;
       measurements = generation ? rows : null;

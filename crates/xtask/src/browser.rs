@@ -442,8 +442,19 @@ impl Browser {
                 && disabled == cli(id, &["list"], "")?,
             "Measurement changed selection or CLI view",
         )?;
-        self.click(r#"[aria-label="Select first"]"#)?;
+        if version == "old" {
+            self.click(r#"[aria-label="Select first"]"#)?;
+        }
         self.screen("overview")?;
+        if version == "new" {
+            self.execute(
+                "const choice = document.querySelector('#upstream-choice');
+                 choice.value = 'first';
+                 choice.dispatchEvent(new Event('change'));",
+                json!([]),
+            )?;
+            self.click("#select-upstream")?;
+        }
         self.click("#enable")?;
         let mut state = self.api("/api/state", None, true, 200)?;
         require(

@@ -224,6 +224,7 @@ const russian = {
   "Unavailable": "Недоступен",
   "No data": "Нет данных",
   "Checking…": "Проверка…",
+  "Choose an upstream": "Выберите апстрим",
   "Select": "Выбрать",
   "Move {0} up": "Переместить {0} выше",
   "Move {0} down": "Переместить {0} ниже",
