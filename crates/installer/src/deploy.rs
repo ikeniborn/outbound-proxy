@@ -779,6 +779,9 @@ pub fn execute(
             .clone();
         host.preflight(&mut candidate, active, images.from_tag)?;
     }
+    let omit_previous = options.action == Action::Rollback
+        && active
+            .is_some_and(|current| !crate::https::rollback_history_compatible(current, &candidate));
     record.pending = Some(candidate.clone());
     journal.write(&record)?;
     let result = (|| -> Result<()> {
@@ -825,7 +828,12 @@ pub fn execute(
             next.interface = None;
         }
         if committed.active.as_ref() != Some(&next) {
-            committed.previous = committed.active.take();
+            // Never keep a partial deployment that could restore the wrong grant source.
+            committed.previous = if omit_previous {
+                None
+            } else {
+                committed.active.take()
+            };
         }
         committed.active = Some(next);
         journal.write(&committed)
@@ -838,10 +846,14 @@ pub fn execute(
     } else {
         ""
     };
-    Ok(format!(
+    let mut message = format!(
         "{prefix}{}\nPanel http://127.0.0.1:18890/\nProxy http://127.0.0.1:{}",
         candidate.image, candidate.port
-    ))
+    );
+    if omit_previous {
+        message.push_str("\nIncompatible HTTPS settings were omitted from rollback history. Reinstall the newer image with its saved settings to switch back.");
+    }
+    Ok(message)
 }
 
 impl From<Action> for Options {

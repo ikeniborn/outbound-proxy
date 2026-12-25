@@ -166,6 +166,24 @@ Retain the current grants during rollback. Check the [owned route and recovery r
 An initial cache includes a utility receipt for recovery. After a successful explicit selection the wrapper atomically updates the receipt.
 If marker cleanup or receipt replacement fails after commit, the command returns an error and reports that settings were applied.
 Check status and the active image before retrying. Repeating a committed rollback can switch back to the other image.
+
+**Before rolling back HTTPS settings**, save the newer image ID, installation options and complete HTTPS configuration privately.
+Older installers read every entry in `deployment.json`. A successful rollback to a different image clears `previous` in two cases.
+
+| Settings being replaced | Restored settings |
+|---|---|
+| An `https` section | No `https` section |
+| HTTPS with `accounts_dir` | HTTPS without `accounts_dir` |
+
+This rule uses the recorded settings even if the other image supports both formats.
+The installer reports when it omits the reverse entry. Another rollback then has no target.
+To switch back, [reinstall the newer image](https-proxy-deployment.md#upgrade-rotate-and-recover) with its saved settings and current grants.
+Same-image rollbacks and compatible changes retain their usual history.
+
+If a previous upgrade already left a journal that the restored installer cannot read, check status with the verified upgrade wrapper.
+Confirm the active image and check for pending recovery before any further change. Never edit the journal by hand.
+During an approved maintenance window, install the corrected build with the intended settings before using its rollback procedure.
+
 If interruption left a stale or missing receipt, supply the reviewed image's full local ID explicitly.
 Use reconfiguration for an active deployment or installation for an interrupted first install.
 If the cache fails integrity checks, stop and investigate the checkout, permissions and files. Never bypass verification.
