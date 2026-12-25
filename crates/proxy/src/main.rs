@@ -88,14 +88,27 @@ fn start(check_https: bool) -> Result<(), Error> {
     if let Some(dir) = environment.get("OP_SECURE_DIR") {
         config.network.enable_secure(Path::new(dir))?;
     }
-    if let Some(dir) = environment.get("OP_PASSWORD_DIR") {
-        config.network.enable_password(Path::new(dir))?;
+    let accounts = environment.get("OP_PASSWORD_ACCOUNTS_DIR");
+    match (environment.get("OP_PASSWORD_DIR"), accounts) {
+        (Some(dir), Some(path)) => config
+            .network
+            .enable_managed_password(Path::new(dir), Path::new(path))?,
+        (Some(dir), None) => config.network.enable_password(Path::new(dir))?,
+        (None, Some(_)) => return Err(Error::InvalidSettings),
+        (None, None) => {}
     }
     if check_https {
         if !environment.contains_key("OP_PASSWORD_DIR") {
             return Err(Error::InvalidSettings);
         }
-        println!("https-v1");
+        println!(
+            "{}",
+            if accounts.is_some() {
+                "https-accounts-v1"
+            } else {
+                "https-v1"
+            }
+        );
         return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()

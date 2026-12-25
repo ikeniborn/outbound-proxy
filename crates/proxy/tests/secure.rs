@@ -296,6 +296,56 @@ async fn password_request(
     (head(&mut tls).await, tls)
 }
 
+// Exercise the real session and write paths against the owner serving CONNECT.
+async fn reset_via_panel(owner: &Owner, ca: &Ca) -> String {
+    use proxy::{control::Service, health::Monitor, panel::Panel};
+    async fn post(
+        panel: &Panel,
+        path: &str,
+        auth: &str,
+        body: &str,
+    ) -> (String, serde_json::Value) {
+        let (mut client, server) = support::pair().await;
+        let request = format!("POST /api/{path} HTTP/1.1\r\nHost: 127.0.0.1:18890\r\nOrigin: http://127.0.0.1:18890\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\n\r\n{body}", body.len());
+        client.write_all(request.as_bytes()).await.unwrap();
+        panel.serve(server).await;
+        let headers = head(&mut client).await;
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        (headers, serde_json::from_slice(&reply).unwrap())
+    }
+
+    let worker = tokio::spawn(std::future::pending::<()>());
+    let panel = Panel::new(
+        Service::new(owner.clone(), None),
+        Monitor::new(owner.entries(), ca.transport()),
+        worker.abort_handle(),
+    );
+    let (headers, session) = post(&panel, "session", "", "{}").await;
+    let cookie = headers
+        .split_once("Set-Cookie: ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let auth = format!(
+        "Cookie: {cookie}\r\nX-CSRF-Token: {}\r\n",
+        session["csrf"].as_str().unwrap()
+    );
+    let (_, reply) = post(
+        &panel,
+        "access",
+        &auth,
+        r#"{"revision":"0","login":"alice","change":{"action":"reset"}}"#,
+    )
+    .await;
+    worker.abort();
+    assert_eq!(reply["accounts"][1]["connections"], 1);
+    basic("alice", reply["password"].as_str().unwrap())
+}
+
 #[tokio::test]
 async fn password_challenge_and_targeted_revocation() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,6 +529,58 @@ async fn password_challenge_and_targeted_revocation() {
     .await;
     fs::remove_file(root.join("accounts.jsonl")).unwrap();
     assert!(within(second.read_u8()).await.is_err());
+    owner.shutdown().await;
+
+    // Migrate to panel management. Keep a second tunnel in DNS setup while
+    // rotating the same login. Neither operation may disturb another login.
+    replace(&[]);
+    let managed = tempfile::tempdir().unwrap();
+    fs::set_permissions(managed.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let file = managed.path().join("accounts.json");
+    let mut alice = alice;
+    alice["limit"] = json!(2);
+    fs::write(
+        &file,
+        json!({"revision":0, "accounts":[
+            {"label":"Phone","suspended":false,"record":alice},
+            {"label":"Laptop","suspended":false,"record":bob}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut live = network.clone();
+    live.enable_managed_password(root, managed.path()).unwrap();
+    let owner = Owner::new(root.join("catalog"), live, ca.transport());
+    assert!(owner.run(Action::Boot).await.unwrap().running);
+    let (mut first, mut first_up) = within(open(auth.clone())).await;
+    let (mut second, mut second_up) = within(open(basic("bob", "second"))).await;
+    let mut waiting = send_password(&ca, &auth).await;
+    let mut provider = within(async {
+        let mut stream = ca
+            .server("127.0.0.1")
+            .accept(server.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert!(head(&mut stream).await.starts_with("CONNECT 1.1.1.1:443 "));
+        stream
+    })
+    .await;
+    let replacement = within(reset_via_panel(&owner, &ca)).await;
+    within(async {
+        assert!(first.read_u8().await.is_err());
+        assert!(first_up.read_u8().await.is_err());
+        assert!(waiting.read_u8().await.is_err());
+        assert!(provider.read_u8().await.is_err());
+    })
+    .await;
+    assert!(password_request(&ca, &auth)
+        .await
+        .0
+        .starts_with("HTTP/1.1 407"));
+    let _renewed = within(open(replacement)).await;
+    second_up.write_all(b"b").await.unwrap();
+    assert_eq!(within(second.read_u8()).await.unwrap(), b'b');
     owner.shutdown().await;
 
     replace(&[&bob]);

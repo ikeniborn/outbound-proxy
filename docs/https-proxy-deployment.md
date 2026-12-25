@@ -18,18 +18,24 @@ The [device-only Compose example](secure-proxy.md#prepare-a-device-certificate-e
 2. Select a numeric IPv4 provider and an enabled routing profile for each destination. Check its encrypted DNS path.
 3. Create separate directories on a local filesystem. Use absolute paths containing only letters, digits, dots, underscores, hyphens and slashes.
 4. Set each directory owner to UID 10001 and mode to 0700. Use root-owned ancestors without group or public write access. Avoid links and nested input directories.
-5. Give UID 10001 ownership of every required regular file. Use mode 0600. Store only the required material in these read-only mounts.
+5. Give UID 10001 ownership of every required regular file. Use mode 0600. Store only the required material in each directory.
 6. Save one JSON configuration below as a protected root-owned file, for example `/etc/outbound-proxy/https.json`. Replace the documentation addresses and names. Keep secrets out of the JSON.
 
 | Directory | Required files |
 |---|---|
-| `password_dir` | `server.pem` with the server leaf and chain, matching `server.key`, and [accounts.jsonl](secure-proxy.md#issue-and-revoke-passwords). An empty account file denies access. |
+| `password_dir` | `server.pem` with the server leaf and chain, matching `server.key`, and [accounts.jsonl](secure-proxy.md#issue-and-revoke-passwords). An empty file denies access in the default file mode. |
 | `password_dir` with Traefik | Also supply `client-ca.pem` for the dedicated service CA that signs the Traefik client certificate. |
+| Optional `accounts_dir` | Supply only [accounts.json](secure-proxy.md#manage-passwords-in-the-panel). Keep `accounts.jsonl` in `password_dir` empty. |
 | `device_dir` | Supply its own `server.pem`, `server.key`, dedicated device `client-ca.pem` and authorized client leaves in `devices.pem`. Keep device private keys on the devices. |
 
 Never share a CA signing key between service and device authentication. Keep signing keys offline.
 The installer tests the selected binary, permissions and identities in a temporary container without network access.
-The installer records public settings and paths. It mounts both directories read-only, without creating missing paths.
+The installer records public settings and paths. It keeps both TLS directories read-only and never creates missing paths.
+
+For panel management in either mode, add `"accounts_dir": "/srv/proxy/accounts"` alongside `password_dir` in the selected JSON.
+Use a matching installer and proxy image. The preflight mounts every input read-only and requires the image to report `https-accounts-v1`.
+Only the running proxy receives write access to `/run/op-accounts`. Reconfiguring other settings preserves that selection.
+Keep the account directory outside the catalog, TLS directories and Traefik configuration.
 
 ## Select standalone ports
 
@@ -140,6 +146,7 @@ curl -q --noproxy "" --proxy https://mtls.example.com:443 --proxy-cert ./device.
 - Serialize site edits with deployment. If the managed file changed, preserve it and reconcile ownership before retrying. The installer compares the recorded directory, owner and exact rendered bytes before removal.
 - On interruption, inspect status. A pending operation requires recovery with the matching installer. Follow the [offline procedure](container-install.md#recover-or-roll-back-offline). Restore missing local images and required current inputs first.
 - Withdrawal and removal retain private inputs, the external bridge, Traefik attachment, resolver state, unrelated routes and the catalog. Keep current account and device revocations. A settings rollback cannot undo a certificate or account file edit.
+- Before reverting to a release without panel management, follow [account recovery](secure-proxy.md#manage-passwords-in-the-panel). An empty legacy file keeps the password entrance closed to all logins on that release.
 
 To withdraw both entrances, keep the current service and remove the managed routes.
 

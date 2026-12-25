@@ -27,6 +27,62 @@ fn render(value: Value) -> Value {
 }
 
 #[test]
+fn managed_accounts_are_the_only_writable_https_mount() {
+    for mut data in [standalone(), traefik()] {
+        assert!(render(data.clone())["services"]["proxy"]["environment"]
+            ["OP_PASSWORD_ACCOUNTS_DIR"]
+            .is_null());
+        data["https"]["accounts_dir"] = json!("/srv/accounts");
+        let config: Config = serde_json::from_value(data.clone()).unwrap();
+        preflight::check(&config).unwrap();
+        let preserved = Options::parse(&["reconfigure", "--clients"])
+            .unwrap()
+            .candidate(Some(&config), None)
+            .unwrap();
+        assert_eq!(preserved.https, config.https);
+        let model = render(data);
+        let service = &model["services"]["proxy"];
+        assert_eq!(
+            service["environment"]["OP_PASSWORD_ACCOUNTS_DIR"],
+            "/run/op-accounts"
+        );
+        let mounts = service["volumes"].as_array().unwrap();
+        assert_eq!(mounts.len(), 3);
+        for (src, dst, read_only) in [
+            ("/srv/password", "/run/op-password", true),
+            ("/srv/device", "/run/op-device", true),
+            ("/srv/accounts", "/run/op-accounts", false),
+        ] {
+            assert!(
+                mounts.contains(&json!({"type":"bind", "source":src, "target":dst,
+                "read_only":read_only, "bind":{"create_host_path":false}}))
+            );
+        }
+    }
+}
+
+#[test]
+fn managed_account_storage_must_be_separate() {
+    for dir in [
+        "/srv/password",
+        "/srv/device",
+        "/srv/password/nested",
+        "/srv",
+        "/etc/traefik/dynamic",
+        "/etc/traefik",
+        "relative",
+        "/srv/../accounts",
+    ] {
+        let mut data = traefik();
+        data["https"]["accounts_dir"] = json!(dir);
+        assert!(
+            preflight::check(&serde_json::from_value(data).unwrap()).is_err(),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
 fn standalone_is_opt_in_and_survives_reconfiguration() {
     let source = standalone();
     let config: Config = serde_json::from_value(source.clone()).unwrap();

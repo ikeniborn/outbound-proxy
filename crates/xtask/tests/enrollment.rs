@@ -145,6 +145,7 @@ window.fetch = async (path, opts) => {
     upstreams:upstreams.map(u=>u.name),errors:[]});
   if (path === "/api/health") return Response.json({generation:qa.generation || "empty",rows:qa.health || [],choices:qa.choices});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
+  if (path === "/api/access") return Response.json({mode:"off"});
   if (path === "/api/action" && opts.method === "POST") {
     const change = JSON.parse(opts.body);
     if (change.action === "docker") docker = change.value;
@@ -1262,6 +1263,81 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn password_access_handles_stale_changes_and_clears_one_time_credentials() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "Private access screen, login settings and one-time delivery",
+        r###"
+        let view = {mode:"managed", accounts:[], revision:"0"};
+        const old = window.fetch, sends = [];
+        const once = "one-time-test-value";
+        let pending, stale = false, lost = false, expired = false;
+        window.confirm = () => true;
+        window.fetch = async (path, opts) => {
+          if (path !== "/api/access") return old(path, opts);
+          if (opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
+          if (expired) return Response.json({}, {status:403});
+          if (opts.method === "GET") return Response.json(view);
+          const edit = JSON.parse(opts.body);
+          sends.push(edit);
+          if (lost) throw new TypeError("Lost reply");
+          if (stale) return Response.json({error:"Settings changed. Refresh status and try again."}, {status:409});
+          if (edit.change.action === "create") {
+            view = {mode:"managed", revision:"1", accounts:[{...edit.change,login:edit.login,connections:1,suspended:false,expired:false}]};
+            return Response.json({...view, password:once});
+          }
+          if (edit.change.action === "reset") {
+            await new Promise(resolve => { pending = resolve; });
+            return Response.json({...view, password:once});
+          }
+          return Response.json(view);
+        };
+        click("#nav-access");
+        if (!await until(()=>shown("#access-add") && !$("#access-add").disabled)) return false;
+        click("#access-add");
+        $("#access-login").value="alice";
+        $("#access-label").value="<img src=x>";
+        $("#access-limit").value="2";
+        click("#access-submit");
+        if (!await until(()=>shown("#access-password") && $("#access-password").textContent === once)) return false;
+        if (sends.length!==1 || sends[0].revision!=="0" || sends[0].login!=="alice" ||
+            sends[0].change.limit!==2 || sends[0].change.expires!==null || $("#access-rows img")) return false;
+        const gone=()=>!document.body.textContent.includes(once) && !$("#access-secret").open;
+        click("#access-close");
+        if (!await until(gone) || !$("#access-rows").textContent.includes("<img src=x>")) return false;
+        click('#access-rows [data-action="reset"]');
+        if (!await until(()=>pending)) return false;
+        Object.defineProperty(document,"hidden",{configurable:true,value:true});
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete document.hidden;
+        pending();
+        if (!await until(()=>!$("#panel").disabled) || !gone()) return false;
+        stale=true;
+        click('#access-rows [data-action="suspend"]');
+        if (!await until(()=>document.body.innerText.includes("Settings changed."))) return false;
+        if (sends.length!==3 || sends[2].revision!=="1" || sends[2].change.action!=="suspend") return false;
+        stale = false;
+        click('#access-rows [data-action="edit"]');
+        if (!$("#access-login").readOnly) return false;
+        $("#access-expires").value = "2030-07-14T05:10:14";
+        click("#access-submit");
+        if (!await until(()=>sends.length===4 && !$("#panel").disabled)) return false;
+        if (sends[3].change.action!=="update" || sends[3].change.expires!==Date.UTC(2030,6,14,5,10,14)/1000) return false;
+        lost = true;
+        click('#access-rows [data-action="reset"]');
+        if (!await until(()=>$("#access-message").textContent.includes("Change unconfirmed.")) || sends.length!==5) return false;
+        if (JSON.stringify([sends,requests,sessionStorage,localStorage]).includes(once)) return false;
+        expired = true;
+        click("#refresh");
+        if (!await until(()=>$("#panel").hidden && !$("#access-rows").children.length && $("#notice").textContent.includes("expired"))) return false;
+        return gone() && !sessionStorage.length && !localStorage.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
     let browser = fixture("overview")?;
     for width in [1280, 375, 320] {
@@ -1283,7 +1359,7 @@ fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
             $("#language").value=lang;
             $("#language").dispatchEvent(new Event("change"));
             if (!await until(()=>!$("#panel").disabled)) return false;
-            for (const section of ["analytics","vpn","routing","upstreams","settings","overview"]) {
+            for (const section of ["analytics","vpn","routing","upstreams","access","settings","overview"]) {
               const button=$("#nav-"+section);
               button.focus();
               button.click();

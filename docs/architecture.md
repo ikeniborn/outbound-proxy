@@ -45,6 +45,12 @@ The service loads each TLS identity after dropping bootstrap privileges. The pri
 - TCP 18443 requires the client certificate chain and an exact allowed leaf before reading HTTP. A failed handshake cannot switch authentication methods.
 - TCP 18444 requires Basic proxy credentials inside TLS. The [password verifier](../crates/proxy/src/password.rs) checks the account before resolution. A grant covers setup and relay. Each account snapshot preserves the permits of unchanged users. Changing a record cancels its grants.
 
+The [optional account manager](../crates/proxy/src/password/management.rs) shares this grant set with the private panel, including across forwarding restarts.
+Authenticated GET and POST requests to `/api/access` require the panel cookie and CSRF token. Writes also require the exact panel origin and the current account revision.
+The manager serializes writes, locks the directory, compares the approved file and replaces it atomically before publishing grants.
+Each refresh checks the file against the accepted bytes. An unsafe or inconsistent snapshot withdraws all password grants.
+Disconnect replaces only the selected grant in memory. Catalog changes and rollbacks leave the [account store](secure-proxy.md#manage-passwords-in-the-panel) untouched.
+
 The [installer](../crates/installer/src/https.rs) sets `OP_HTTPS_BACKEND_IP` and `OP_HTTPS_PEER_IP` together for Traefik.
 Both sockets require the edge source address on this bridge. The password socket also requires a service certificate.
 The device socket verifies the original client over TLS passthrough. The two trust stores must have disjoint CA keys.

@@ -19,11 +19,14 @@ const BACKEND: &str = "172.29.243.2";
 const EDGE: &str = "172.29.243.3";
 const PASSWORD: &str = "/run/op-password";
 const DEVICE: &str = "/run/op-device";
+const ACCOUNTS: &str = "/run/op-accounts";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpsConfig {
     password_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounts_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     device_dir: Option<String>,
     ingress: Ingress,
@@ -63,6 +66,7 @@ fn path_ok(path: &str) -> bool {
 impl HttpsConfig {
     pub(crate) fn check(&self, port: u16) -> Result<()> {
         let mut paths = vec![&self.password_dir];
+        paths.extend(&self.accounts_dir);
         paths.extend(&self.device_dir);
         let devices = self.device_dir.is_some();
         match &self.ingress {
@@ -122,14 +126,22 @@ impl HttpsConfig {
         }
     }
 
-    fn mounts(&self) -> Vec<(&str, &str)> {
-        let mut mounts = vec![(self.password_dir.as_str(), PASSWORD)];
-        mounts.extend(self.device_dir.as_deref().map(|dir| (dir, DEVICE)));
+    fn mounts(&self) -> Vec<(&str, &str, bool)> {
+        let mut mounts = vec![(self.password_dir.as_str(), PASSWORD, false)];
+        mounts.extend(self.device_dir.as_deref().map(|dir| (dir, DEVICE, false)));
+        mounts.extend(
+            self.accounts_dir
+                .as_deref()
+                .map(|dir| (dir, ACCOUNTS, true)),
+        );
         mounts
     }
 
     fn environment(&self) -> Vec<(&'static str, &'static str)> {
         let mut env = vec![("OP_PASSWORD_DIR", PASSWORD)];
+        if self.accounts_dir.is_some() {
+            env.push(("OP_PASSWORD_ACCOUNTS_DIR", ACCOUNTS));
+        }
         if self.device_dir.is_some() {
             env.push(("OP_SECURE_DIR", DEVICE));
         }
@@ -143,9 +155,9 @@ impl HttpsConfig {
         for (key, value) in self.environment() {
             service["environment"][key] = json!(value);
         }
-        let mounts = self.mounts().into_iter().map(|(src, dst)| {
+        let mounts = self.mounts().into_iter().map(|(src, dst, writable)| {
             json!({"type":"bind", "source":src, "target":dst,
-                   "read_only":true, "bind":{"create_host_path":false}})
+                   "read_only":!writable, "bind":{"create_host_path":false}})
         });
         if let Some(volumes) = service["volumes"].as_array_mut() {
             volumes.extend(mounts);
@@ -184,8 +196,14 @@ impl HttpsConfig {
             .map(|(key, value)| format!("{key}={value}"))
             .collect::<Vec<_>>();
         let mut mounts = Vec::new();
-        for (source, target) in self.mounts() {
+        for (source, target, _) in self.mounts() {
             protected_dir(Path::new(source), 10001)?;
+            // Even the managed store is read-only during candidate validation.
+            mounts.push(format!("type=bind,src={source},dst={target},readonly"));
+            if target == ACCOUNTS {
+                protected_input(source, "accounts.json", 10001)?;
+                continue;
+            }
             for file in ["server.pem", "server.key"] {
                 protected_input(source, file, 10001)?;
             }
@@ -218,7 +236,6 @@ impl HttpsConfig {
                 },
                 10001,
             )?;
-            mounts.push(format!("type=bind,src={source},dst={target},readonly"));
         }
         for v in &env {
             args.extend(["--env", v.as_str()]);
@@ -227,7 +244,14 @@ impl HttpsConfig {
             args.extend(["--mount", v.as_str()]);
         }
         args.extend(["--entrypoint", "/usr/local/bin/proxy", image, "check-https"]);
-        if !host.run(&args).is_ok_and(|s| s == "https-v1") {
+        // An older image ignores the extra environment variable and checks only
+        // the legacy file. It cannot safely claim account management support.
+        let expected = if self.accounts_dir.is_some() {
+            "https-accounts-v1"
+        } else {
+            "https-v1"
+        };
+        if !host.run(&args).is_ok_and(|s| s == expected) {
             return Err(DeployError(
                 "HTTPS preflight failed. Check image support, private inputs and TLS identities.",
             ));
@@ -259,7 +283,7 @@ fn protected_dir(_: &Path, _: u32) -> Result<()> {
     Err(INVALID)
 }
 
-pub(crate) fn mounts(config: &Config, gateway: bool) -> Vec<(&str, &str)> {
+pub(crate) fn mounts(config: &Config, gateway: bool) -> Vec<(&str, &str, bool)> {
     config
         .https
         .as_ref()
@@ -279,6 +303,7 @@ pub(crate) fn check_env(
         .unwrap_or_default();
     for key in [
         "OP_PASSWORD_DIR",
+        "OP_PASSWORD_ACCOUNTS_DIR",
         "OP_SECURE_DIR",
         "OP_HTTPS_BACKEND_IP",
         "OP_HTTPS_PEER_IP",
@@ -499,7 +524,7 @@ fn protected_input(dir: &str, name: &str, uid: u32) -> Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::symlink_metadata(Path::new(dir).join(name))?;
-        let private = name.ends_with(".key") || name == "accounts.jsonl";
+        let private = name.ends_with(".key") || matches!(name, "accounts.jsonl" | "accounts.json");
         if !m.is_file()
             || m.uid() != uid
             || m.nlink() != 1

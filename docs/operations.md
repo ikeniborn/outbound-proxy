@@ -62,6 +62,7 @@ The panel remains available when forwarding is disabled. The upstream list's **C
 
 Use **Overview** for forwarding controls and the first upstream choice per profile. Service status and **Refresh status** remain available across screens.
 Open **Routing** for profiles and DNS, **Upstreams** for the catalog, and **VPN** for WireGuard devices.
+Open **Access** for [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows changes.
 Open **Settings** for listeners, automatic failover and the Docker bridge. Open **Analytics** for client routes, totals or connection quality.
 Use Tab and Enter or Space to switch screens. Changing screens does not apply settings.
 

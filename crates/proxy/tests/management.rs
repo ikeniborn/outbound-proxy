@@ -135,6 +135,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(inventory: Option<Inventory>) -> Self {
+        Self::with_accounts(inventory, None).await
+    }
+
+    async fn with_accounts(
+        inventory: Option<Inventory>,
+        accounts: Option<&std::path::Path>,
+    ) -> Self {
         let dir = private_dir();
         let socket = dir.path().join("cli/control.sock");
         let cli = bootstrap::bind_control(&socket).unwrap();
@@ -144,11 +151,33 @@ impl Fixture {
             env.insert("OP_CLIENT_SUBNET".into(), "127.0.0.16/28".into());
             env.insert("OP_INVENTORY_NETWORK".into(), "op-iv-clients".into());
         }
-        let network = network::configured(&env)
+        let mut network = network::configured(&env)
             .unwrap()
             .network
             .loopback_only(listener().await.local_addr().unwrap().port(), 0)
             .unwrap();
+        if let Some(accounts) = accounts {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            let (cert, key) = Ca::new().issue("127.0.0.1");
+            let root = dir.path();
+            let pem = |kind, data: &[u8]| {
+                format!(
+                    "-----BEGIN {kind}-----\n{}\n-----END {kind}-----\n",
+                    STANDARD.encode(data)
+                )
+            };
+            fs::write(root.join("server.pem"), pem("CERTIFICATE", cert.der())).unwrap();
+            fs::write(
+                root.join("server.key"),
+                pem("PRIVATE KEY", &key.serialize_der()),
+            )
+            .unwrap();
+            fs::write(root.join("accounts.jsonl"), "").unwrap();
+            for name in ["server.key", "accounts.jsonl"] {
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            network.enable_managed_password(root, accounts).unwrap();
+        }
         let management = network.bind_management().unwrap();
         let address = management.local_addr().unwrap();
         let transport = Ca::new().transport();
@@ -413,6 +442,91 @@ async fn cli_replays_the_docker_sequence_including_synchronous_failed_checks() {
 struct Reply {
     headers: String,
     body: String,
+}
+
+#[tokio::test]
+async fn access_is_private_versioned_and_only_discloses_new_passwords() {
+    let url = "/api/access";
+    let disabled = Fixture::new(None).await;
+    let auth = disabled.session().await;
+    disabled.get(url, "", 403).await;
+    assert_eq!(
+        disabled.get(url, &auth, 200).await.json(),
+        json!({"mode":"off"})
+    );
+
+    let dir = private_dir();
+    let file = dir.path().join("accounts.json");
+    let initial = r#"{"revision":0,"accounts":[]}"#;
+    fs::write(&file, initial).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = Fixture::with_accounts(None, Some(dir.path())).await;
+    let auth = server.session().await;
+    let create = json!({"login":"alice","revision":"0","change":{"action":"create","label":"Home","limit":2,"expires":null}}).to_string();
+    disabled
+        .post(url, &create, &disabled.session().await, 409)
+        .await;
+    server.post(url, &create, "", 403).await;
+    server
+        .post(url, &create, &format!("{auth}{ORIGIN}"), 403)
+        .await;
+    for bad in [
+        create.replace("alice", "bad:login"),
+        create.replace("Home", &"а".repeat(81)),
+        create.replace("null", "253402300800"),
+        create.replace("\"limit\":2", "\"limit\":0"),
+        create.replace("\"limit\":2", "\"limit\":2,\"limit\":3"),
+        create.replace("\"limit\":2", "\"limit\":2,\"password\":\"custom\""),
+        create.replace("\"expires\":null,", ""),
+    ] {
+        server.post(url, &bad, &auth, 400).await;
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+    let created = server.post(url, &create, &auth, 200).await.json();
+    let password = created["password"].as_str().unwrap();
+    assert_eq!(password.len(), 32);
+    let view = server.get(url, &auth, 200).await.json();
+    assert_eq!(
+        view,
+        json!({"mode":"managed","revision":"1","accounts":[
+            {"login":"alice","label":"Home","suspended":false,"expired":false,"limit":2,"expires":null,"connections":0}
+        ]})
+    );
+    for reply in [&view, &created] {
+        assert!(!reply.to_string().contains("salt") && !reply.to_string().contains("hash"));
+    }
+    assert!(!fs::read_to_string(&file).unwrap().contains(password));
+    assert!(!server
+        .get("/api/state", &auth, 200)
+        .await
+        .body
+        .contains("alice"));
+    server.post(url, &create, &auth, 409).await;
+    let duplicate = create.replace("\"revision\":\"0\"", "\"revision\":\"1\"");
+    let denial = server.post(url, &duplicate, &auth, 409).await.json();
+    assert_eq!(denial, json!({"error":"That login is already in use."}));
+    let reset = r#"{"revision":"1","login":"alice","change":{"action":"reset"}}"#;
+    server
+        .post(url, &reset.replace("alice", "missing"), &auth, 409)
+        .await;
+    server
+        .post(
+            url,
+            &reset.replace("\"reset\"", "\"delete\",\"password\":null"),
+            &auth,
+            400,
+        )
+        .await;
+    let secret = server.post(url, reset, &auth, 200).await.json();
+    assert_ne!(secret["password"].as_str().unwrap(), password);
+    drop(server);
+    let server = Fixture::with_accounts(None, Some(dir.path())).await;
+    let auth = server.session().await;
+    let latest = server.get(url, &auth, 200).await.json();
+    assert_eq!(latest["revision"], "2");
+    assert_eq!(latest["accounts"], view["accounts"]);
+    assert!(latest.get("password").is_none());
+    server.post(url, reset, &auth, 409).await;
 }
 
 impl Reply {
