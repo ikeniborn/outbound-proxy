@@ -365,6 +365,19 @@ pub(crate) fn manual_routes(config: &Config) -> Option<Value> {
     edge(config)?.manual_routes()
 }
 
+// Older installers parse every entry, including the inactive settings.
+// Across images, only assume support for the fields used by the target.
+pub(crate) fn rollback_history_compatible(current: &Config, target: &Config) -> bool {
+    if current.image == target.image {
+        return true;
+    }
+    match (&current.https, &target.https) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(from), Some(to)) => from.accounts_dir.is_none() || to.accounts_dir.is_some(),
+    }
+}
+
 impl Host<'_> {
     pub(crate) fn https_preflight(&self, config: &Config, active: Option<&Config>) -> Result<()> {
         let old = active.and_then(edge);
@@ -541,5 +554,35 @@ fn protected_input(dir: &str, name: &str, uid: u32) -> Result<()> {
     {
         let _ = (dir, name, uid);
         Err(INVALID)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_history_respects_the_https_fields_on_the_target_image() {
+        let mut managed: Config = serde_json::from_value(json!({
+            "image":format!("sha256:{}", "a".repeat(64)),
+            "port":18888, "inventory":false, "clients":false,
+            "https":{"password_dir":"/srv/password","accounts_dir":"/srv/accounts",
+                "ingress":{"mode":"standalone","bind":"192.0.2.10","password_port":443}}
+        }))
+        .unwrap();
+        let mut legacy = managed.clone();
+        legacy.image = format!("sha256:{}", "b".repeat(64));
+        legacy.https.as_mut().unwrap().accounts_dir = None;
+        let mut plain = legacy.clone();
+        plain.image = format!("sha256:{}", "c".repeat(64));
+        plain.https = None;
+
+        assert!(!rollback_history_compatible(&managed, &legacy));
+        assert!(!rollback_history_compatible(&managed, &plain));
+        assert!(!rollback_history_compatible(&legacy, &plain));
+        assert!(rollback_history_compatible(&plain, &legacy));
+        assert!(rollback_history_compatible(&legacy, &managed));
+        managed.image.clone_from(&legacy.image);
+        assert!(rollback_history_compatible(&managed, &legacy));
     }
 }

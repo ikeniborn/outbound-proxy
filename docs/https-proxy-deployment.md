@@ -154,8 +154,25 @@ To withdraw both entrances, keep the current service and remove the managed rout
 sudo sh scripts/docker-proxy.sh reconfigure --no-https
 ```
 
-To return to the previous verified image and settings, check status first. Run rollback once. Verify the restored ports, credential rejection, active routes and unrelated sites.
+To return to the previous verified image and settings, check status first.
+Save the current image ID, options and complete HTTPS configuration privately. Run rollback once from the verified upgrade checkout.
+Verify the restored image, ports, credential rejection, active routes and unrelated sites.
 
 ```bash
 sudo sh scripts/docker-proxy.sh rollback
+sudo sh scripts/docker-proxy.sh status
+```
+
+When rollback crosses an [incompatible HTTPS format](container-install.md#recover-or-roll-back-offline), the installer omits the reverse entry.
+Check status with the restored version's wrapper if its verified utility is available. The account files remain in place.
+To return to the newer version, verify the current grants and use its matching checkout.
+Supply the saved local image ID and the absolute path to the HTTPS configuration.
+If you also changed other settings, add the corresponding saved options to the install command.
+Keep the legacy list empty for panel-managed access. Retest a retained login and a revoked login before reopening access.
+
+```bash
+read -r -p 'Verified local image ID > ' image
+read -r -p 'Absolute path to the saved HTTPS configuration > ' config
+sudo sh scripts/docker-proxy.sh install --image "$image" --https-config "$config"
+sudo sh scripts/docker-proxy.sh status
 ```
