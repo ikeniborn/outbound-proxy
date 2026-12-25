@@ -12,7 +12,9 @@ usage() {
             printf 'usage: docker-proxy.sh %s [-h] [--image IMAGE] [--port PORT]\n' "$action"
             printf '%s\n' '       [--lan ADDRESS --subnet CIDR | --local-only]' \
                 '       [--clients | --no-clients] [--inventory | --no-inventory]' \
+                '       [--https-config /absolute/path.json | --no-https]' \
                 '       [--wireguard [--wg-bind IPv4] [--wg-endpoint PUBLIC_IPv4] [--wg-port PORT] | --no-wireguard]' \
+                '  HTTPS requires native Linux Engine. Omit both options to keep the current mode.' \
                 '  WireGuard requires native Linux Engine and both addresses on first use.' \
                 '  The same UDP port applies locally and publicly (default 51821).' ;;
         status|rollback|remove) printf 'usage: docker-proxy.sh %s [-h]\n' "$action" ;;
@@ -40,12 +42,14 @@ parse_args() {
         option=${1%%=*}
         key=$option
         case $option in
-            --image|--port|--lan|--subnet|--wg-bind|--wg-endpoint|--wg-port)
+            --image|--port|--lan|--subnet|--wg-bind|--wg-endpoint|--wg-port|--https-config)
                 case $1 in
                     *=*) value=${1#*=} ;;
                     *) shift; value=${1:-} ;;
                 esac
                 case $option in
+                --https-config)
+                    case $value in /*) ;; *) usage_error ;; esac ;;
                 --wg-port)
                     wg_settings=1
                     case $value in ''|*[!0-9]*) usage_error ;; esac
@@ -67,6 +71,7 @@ parse_args() {
             *)
                 case $1 in
                     --local-only) key=--lan ;;
+                    --no-https) key=--https-config ;;
                     --wireguard|--no-wireguard) wireguard=$1; key=--wireguard ;;
                     --clients|--no-clients) key=--clients ;;
                     --inventory|--no-inventory) key=--inventory ;;

@@ -69,6 +69,10 @@ pub struct Options {
     inventory: bool,
     #[arg(long)]
     no_inventory: bool,
+    #[arg(long, value_parser=crate::https::read_config, conflicts_with = "no_https")]
+    https_config: Option<crate::https::HttpsConfig>,
+    #[arg(long)]
+    no_https: bool,
     #[command(flatten)]
     pub(crate) gateway: GatewayRequest,
 }
@@ -125,6 +129,8 @@ impl Options {
             || result.no_clients
             || result.inventory
             || result.no_inventory
+            || result.https_config.is_some()
+            || result.no_https
             || result.gateway.requested();
         result.gateway.validate()?;
         if modifies && !matches!(result.action, Action::Install | Action::Reconfigure) {
@@ -184,6 +190,13 @@ impl Options {
                 .clone()
                 .or_else(|| inherited.and_then(|c| c.subnet.clone())),
             interface: inherited.and_then(|c| c.interface.clone()),
+            https: if self.no_https {
+                None
+            } else {
+                self.https_config
+                    .clone()
+                    .or_else(|| active.and_then(|c| c.https.clone()))
+            },
             gateway: self
                 .gateway
                 .select(active.and_then(|c| c.gateway.as_ref()))?,

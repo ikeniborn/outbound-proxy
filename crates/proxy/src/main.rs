@@ -74,7 +74,7 @@ async fn serve(network: Network, channel: Option<UnixStream>) -> Result<(), Erro
     result
 }
 
-fn start() -> Result<(), Error> {
+fn start(check_https: bool) -> Result<(), Error> {
     let environment = env::vars_os()
         .filter(|(key, _)| key.as_encoded_bytes().starts_with(b"OP_"))
         .map(|(key, value)| {
@@ -87,6 +87,29 @@ fn start() -> Result<(), Error> {
     let (channel, helper) = bootstrap::prepare(&config)?.unzip();
     if let Some(dir) = environment.get("OP_SECURE_DIR") {
         config.network.enable_secure(Path::new(dir))?;
+    }
+    let accounts = environment.get("OP_PASSWORD_ACCOUNTS_DIR");
+    match (environment.get("OP_PASSWORD_DIR"), accounts) {
+        (Some(dir), Some(path)) => config
+            .network
+            .enable_managed_password(Path::new(dir), Path::new(path))?,
+        (Some(dir), None) => config.network.enable_password(Path::new(dir))?,
+        (None, Some(_)) => return Err(Error::InvalidSettings),
+        (None, None) => {}
+    }
+    if check_https {
+        if !environment.contains_key("OP_PASSWORD_DIR") {
+            return Err(Error::InvalidSettings);
+        }
+        println!(
+            "{}",
+            if accounts.is_some() {
+                "https-accounts-v1"
+            } else {
+                "https-v1"
+            }
+        );
+        return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -123,8 +146,28 @@ async fn with_helper(
     }
 }
 
+fn write_record(login: String) -> Result<(), Error> {
+    use std::io::Write;
+    let mut terminal = fs::OpenOptions::new().write(true).open("/dev/tty")?;
+    let (record, password) = proxy::password_record(login)?;
+    writeln!(std::io::stdout().lock(), "{record}")?;
+    writeln!(terminal, "One-time proxy password: {}", password.as_str())?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    if start().is_ok() {
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    if command.as_deref() == Some("password-record".as_ref()) {
+        if let (Some(login), None) = (args.next().and_then(|s| s.into_string().ok()), args.next()) {
+            if write_record(login).is_ok() {
+                return ExitCode::SUCCESS;
+            }
+        }
+        eprintln!("Password record creation failed. Check the login, terminal and output.");
+        return ExitCode::FAILURE;
+    }
+    if start(command.as_deref() == Some("check-https".as_ref())).is_ok() {
         ExitCode::SUCCESS
     } else {
         eprintln!("Container startup failed. Check the deployment settings and permissions.");

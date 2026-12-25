@@ -202,6 +202,7 @@ pub struct Owner(Arc<Inner>);
 
 struct Inner {
     root: PathBuf,
+    passwords: Option<crate::password::Passwords>,
     vpn_installed: bool,
     vpn_transition: Arc<tokio::sync::Mutex<()>>,
     routes: Mutex<Option<Routes>>,
@@ -244,6 +245,7 @@ impl Owner {
     pub fn new(root: impl Into<PathBuf>, network: Network, transport: Transport) -> Self {
         Self(Arc::new(Inner {
             root: root.into(),
+            passwords: network.passwords(),
             vpn_installed: network.vpn_installed(),
             policy: Arc::new(network.destination_policy()),
             vpn_transition: Arc::default(),
@@ -252,6 +254,10 @@ impl Owner {
             transport,
             entries: watch::channel(Vec::new()).0,
         }))
+    }
+
+    pub(crate) fn passwords(&self) -> Option<&crate::password::Passwords> {
+        self.0.passwords.as_ref()
     }
 
     // Read the generation and measurements under the same lock as publication.

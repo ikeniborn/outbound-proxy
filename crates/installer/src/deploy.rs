@@ -431,7 +431,11 @@ impl Host<'_> {
                 return Err(STATUS);
             }
         }
-        self.publish(config)
+        self.publish(config)?;
+        if catalog.view.enabled && catalog.profile_routing {
+            self.verify_https(config)?;
+        }
+        Ok(())
     }
 
     // Only the first pending transaction may inspect a newly created, unpinned volume.
@@ -526,6 +530,9 @@ impl Host<'_> {
             "container":null
         });
         if let Some(active) = &record.active {
+            if let Some(routes) = crate::https::manual_routes(active) {
+                report["manual_routes"] = routes;
+            }
             if self.platform == Platform::Windows
                 && active.lan.is_some()
                 && record.pending.is_none()
@@ -554,6 +561,9 @@ impl Host<'_> {
     ) -> Result<String> {
         journal.clear_preference()?;
         if let Some(target) = record.pending.clone().or_else(|| record.active.clone()) {
+            if record.pending.is_none() {
+                crate::https::check_removal(&target, self.owner)?;
+            }
             if record.pending.is_none() && target.gateway.is_some() {
                 self.existing_endpoints(&target, record.gateway_volume.as_ref())?;
             }
@@ -719,6 +729,7 @@ pub fn execute(
         }
         host.gateway_preflight(&mut candidate, active)?;
         host.image(&candidate.image, images.from_tag)?;
+        host.https_preflight(&candidate, active)?;
         gateway_backup::check_executable(&host, &candidate.image)?;
         let mut proxy = candidate.clone();
         proxy.gateway = None;
@@ -768,6 +779,9 @@ pub fn execute(
             .clone();
         host.preflight(&mut candidate, active, images.from_tag)?;
     }
+    let omit_previous = options.action == Action::Rollback
+        && active
+            .is_some_and(|current| !crate::https::rollback_history_compatible(current, &candidate));
     record.pending = Some(candidate.clone());
     journal.write(&record)?;
     let result = (|| -> Result<()> {
@@ -814,7 +828,12 @@ pub fn execute(
             next.interface = None;
         }
         if committed.active.as_ref() != Some(&next) {
-            committed.previous = committed.active.take();
+            // Never keep a partial deployment that could restore the wrong grant source.
+            committed.previous = if omit_previous {
+                None
+            } else {
+                committed.active.take()
+            };
         }
         committed.active = Some(next);
         journal.write(&committed)
@@ -827,10 +846,14 @@ pub fn execute(
     } else {
         ""
     };
-    Ok(format!(
+    let mut message = format!(
         "{prefix}{}\nPanel http://127.0.0.1:18890/\nProxy http://127.0.0.1:{}",
         candidate.image, candidate.port
-    ))
+    );
+    if omit_previous {
+        message.push_str("\nIncompatible HTTPS settings were omitted from rollback history. Reinstall the newer image with its saved settings to switch back.");
+    }
+    Ok(message)
 }
 
 impl From<Action> for Options {

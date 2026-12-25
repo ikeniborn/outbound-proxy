@@ -352,6 +352,9 @@ pub(crate) fn proxy_overlay(config: &Config, owner: &str) -> Result<Value> {
             "target":"/var/run/docker.sock","read_only":true,"bind":{"create_host_path":false}}]);
         service["environment"]["OP_INVENTORY"] = json!("1");
     }
+    if let Some(https) = &config.https {
+        https.overlay(&mut service, &mut networks);
+    }
     Ok(
         json!({"services":{"proxy":service},"networks":networks,"volumes":{"catalog":{"labels":labels}}}),
     )

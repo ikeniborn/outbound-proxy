@@ -36,6 +36,7 @@ fn config(image: &str) -> Config {
         subnet: None,
         interface: None,
         gateway: None,
+        https: None,
     }
 }
 
@@ -1166,6 +1167,66 @@ fn rollback_preflight_preserves_the_active_service() {
         assert_eq!(f.record().previous, record.previous);
         assert!(f.table.borrow().is_empty());
     }
+}
+
+fn managed_rollback(target_image: &str) -> Fixture {
+    let f = Fixture::new();
+    let mut active = config(NEW);
+    active.https = Some(
+        serde_json::from_value(json!({
+            "password_dir":"/srv/password", "accounts_dir":"/srv/accounts",
+            "ingress":{"mode":"standalone","bind":"192.0.2.10","password_port":443}
+        }))
+        .unwrap(),
+    );
+    f.save(Some(active), None);
+    let mut record = f.record();
+    record.previous = Some(config(target_image));
+    Journal::open(f.dir.path()).unwrap().write(&record).unwrap();
+    f
+}
+
+#[test]
+fn rollback_keeps_managed_settings_if_the_target_image_is_missing() {
+    let f = managed_rollback(OLD);
+    let active = f.record().active;
+    let path = f.dir.path().join("deployment.json");
+    let before = fs::read(&path).unwrap();
+    f.failure.set("uncached");
+    assert_eq!(f.action(&["rollback"]).unwrap_err(), FAIL);
+    assert_eq!(f.stops.get(), 0);
+    assert_eq!(*f.running.borrow(), active);
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn rollback_to_an_image_without_https_leaves_a_readable_journal() {
+    let f = managed_rollback(OLD);
+    // The managed service is down. Only the original image needs to start.
+    f.running.take();
+    let message = f.action(&["rollback"]).unwrap();
+    let restored = f.record();
+    assert_eq!(restored.active, Some(config(OLD)));
+    assert!(restored.pending.is_none());
+    assert!(restored.previous.is_none());
+    assert!(message.contains("Reinstall the newer image"));
+    assert_eq!(
+        f.action(&["rollback"]).unwrap_err(),
+        DeployError("No previous deployment settings are recorded.")
+    );
+    assert_eq!(*f.running.borrow(), Some(config(OLD)));
+}
+
+#[test]
+fn rollback_on_the_same_image_preserves_the_managed_configuration() {
+    let f = managed_rollback(NEW);
+    let managed = f.record().active;
+    f.running.take();
+    let message = f.action(&["rollback"]).unwrap();
+    let restored = f.record();
+    assert_eq!(restored.active, Some(config(NEW)));
+    assert_eq!(restored.previous, managed);
+    assert!(!message.contains("Reinstall the newer image"));
 }
 
 #[test]

@@ -45,6 +45,8 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h8a5 5 0 0 1 5 5v9 M13 16l4 4 4-4 M4 17h3a4 4 0 0 0 4-4 M15 6h6 M18 3l3 3-3 3"/></svg>Routing</button>
           <button type="button" id="nav-upstreams" data-view="upstreams">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v6H3z M3 14h18v6H3z M7 7h1 M7 17h1"/></svg>Upstreams</button>
+          <button type="button" id="nav-access" data-view="access">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 12a6 6 0 1 0-5-5L2 14v6h6v-3h3v-3z"/><circle cx="15" cy="7" r="1"/></svg>Access</button>
           <button type="button" id="nav-vpn" data-view="vpn">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5z M9 12l2 2 4-5"/></svg>VPN</button>
           <button type="button" id="nav-settings" data-view="settings">
@@ -65,8 +67,14 @@
           <small>Availability can change during setup. See Domain analytics for actual routes.</small>
         </div>
         <small class="proxy-dns">HTTP proxy · The upstream resolves PROXY destinations. The service resolves DIRECT destinations. Apps can also resolve names locally.</small>
-        <div id="service-controls"><button type="button" id="enable" class="primary">Enable forwarding</button>
-          <button type="button" id="disable">Disable forwarding</button></div>
+        <div id="service-controls">
+          <div id="upstream-picker" hidden>
+            <select id="upstream-choice" aria-label="Upstream" autocomplete="off"></select>
+            <button type="button" id="select-upstream" disabled>Select</button>
+          </div>
+          <button type="button" id="enable" class="primary">Enable forwarding</button>
+          <button type="button" id="disable">Disable forwarding</button>
+        </div>
       </section>
       <section class="card" id="routing" data-screen="routing" hidden aria-labelledby="routing-heading">
         <div class="section-head">
@@ -159,6 +167,21 @@
             </table>
           </div>
           <small id="analytics-help">Updates every 15 seconds while visible. VPN names can be hidden. DNS and health checks are excluded.</small>
+        </div>
+      </section>
+      <section class="card" id="access" data-screen="access" hidden aria-labelledby="access-heading">
+        <div class="section-head">
+          <h2 id="access-heading">HTTPS password access</h2>
+          <button type="button" class="primary" id="access-add" hidden>Add login</button>
+        </div>
+        <p id="access-message" role="status"></p>
+        <div id="access-table" hidden>
+          <table aria-labelledby="access-heading">
+            <thead><tr><th scope="col">Login</th><th scope="col">Status</th>
+              <th scope="col">Connections</th><th scope="col">Expires (UTC)</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="access-rows"></tbody>
+          </table>
+          <small>Connections include pending tunnels. Refresh status to update the counts.</small>
         </div>
       </section>
       <div data-screen="vpn" hidden>
@@ -254,6 +277,33 @@
       </section>
     </fieldset>
   </main>
+  <dialog id="access-dialog" aria-labelledby="access-title">
+    <form id="access-form" method="post" autocomplete="off">
+      <h2 id="access-title"></h2>
+      <label for="access-login">Login</label>
+      <input id="access-login" required maxlength="64" pattern="[A-Za-z0-9._\-]+" spellcheck="false" autocapitalize="off" aria-describedby="access-format">
+      <small id="access-format">Use letters A–Z or a–z, digits, dots, underscores or hyphens.</small>
+      <label for="access-label">Label (optional)</label>
+      <input id="access-label" maxlength="80">
+      <label for="access-limit">Connection limit</label>
+      <input id="access-limit" type="number" min="1" max="65535" step="1" value="16" required>
+      <label for="access-expires">Expires (UTC)</label>
+      <input id="access-expires" type="datetime-local" step="1" min="1970-01-01T00:00:00" max="9999-12-31T23:59:59" aria-describedby="access-impact">
+      <small id="access-impact">Leave blank for no expiry. Changing the limit or expiry closes this user’s connections.</small>
+      <p id="access-error" role="alert" class="warning" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="access-cancel">Cancel</button>
+        <button type="submit" class="primary" id="access-submit"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="access-secret" aria-labelledby="access-secret-title">
+    <h2 id="access-secret-title">New proxy password</h2>
+    <p id="access-issued-to"></p>
+    <code id="access-password" tabindex="0" dir="ltr"></code>
+    <small>Save this password now. It disappears after 30 seconds or when you leave this tab. You cannot view it again.</small>
+    <div class="dialog-actions"><button type="button" class="primary" id="access-close">Close</button></div>
+  </dialog>
   <dialog id="routing-dialog" aria-labelledby="routing-title">
     <form id="routing-form" method="post" autocomplete="off">
       <h2 id="routing-title">Add profile</h2>

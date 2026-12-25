@@ -38,9 +38,26 @@ If setup fails, the request fails. The relay never replays an interrupted reques
 
 ## Optional authenticated HTTPS ingress
 
-The [secure listener](secure-proxy.md) binds TCP 18443 on the forwarding interface when configured with forwarding and routing enabled. The service loads its TLS identity after dropping privileges. It verifies the client chain and exact allowed leaf before processing a request. The private HTTP source list does not authorize this socket.
+The [secure listeners](secure-proxy.md) bind independently when forwarding and routing are enabled.
+Standalone listeners use the forwarding interface. The [Traefik deployment](https-proxy-deployment.md#share-tcp-443-with-traefik) binds both sockets only on the dedicated backend interface.
+The service loads each TLS identity after dropping bootstrap privileges. The private HTTP source list does not authorize either socket.
 
-The listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. The listener never selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel reports aggregate attempts under `Secure`.
+- TCP 18443 requires the client certificate chain and an exact allowed leaf before reading HTTP. A failed handshake cannot switch authentication methods.
+- TCP 18444 requires Basic proxy credentials inside TLS. The [password verifier](../crates/proxy/src/password.rs) checks the account before resolution. A grant covers setup and relay. Each account snapshot preserves the permits of unchanged users. Changing a record cancels its grants.
+
+The [optional account manager](../crates/proxy/src/password/management.rs) shares this grant set with the private panel, including across forwarding restarts.
+Authenticated GET and POST requests to `/api/access` require the panel cookie and CSRF token. Writes also require the exact panel origin and the current account revision.
+The manager serializes writes, locks the directory, compares the approved file and replaces it atomically before publishing grants.
+Each refresh checks the file against the accepted bytes. An unsafe or inconsistent snapshot withdraws all password grants.
+Disconnect replaces only the selected grant in memory. Catalog changes and rollbacks leave the [account store](secure-proxy.md#manage-passwords-in-the-panel) untouched.
+
+The [installer](../crates/installer/src/https.rs) sets `OP_HTTPS_BACKEND_IP` and `OP_HTTPS_PEER_IP` together for Traefik.
+Both sockets require the edge source address on this bridge. The password socket also requires a service certificate.
+The device socket verifies the original client over TLS passthrough. The two trust stores must have disjoint CA keys.
+The [edge configuration](../crates/installer/src/https/traefik.rs) reserves two exact SNI names and advertises HTTP/1.1 on the password route.
+The proxy gains no Docker access from these settings. The optional inventory helper keeps its existing privilege boundary.
+
+Each listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel reports aggregate attempts under `Secure`.
 
 ## Optional routing profiles
 

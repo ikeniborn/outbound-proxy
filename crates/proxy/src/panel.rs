@@ -78,6 +78,7 @@ struct ClearAnalytics {
 }
 
 enum Request {
+    Access(Option<crate::password::Edit>, Instant),
     Analytics { clear: bool, expiry: Instant },
     Clients(Instant),
     Quality { details: bool, expiry: Instant },
@@ -228,6 +229,7 @@ impl Panel {
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
             "/api/analytics/clients" => Ok(Request::Clients(self.authenticate(headers)?)),
+            "/api/access" => Ok(Request::Access(None, self.authenticate(headers)?)),
             "/api/quality" | "/api/quality/details" => Ok(Request::Quality {
                 details: path == "/api/quality/details",
                 expiry: self.authenticate(headers)?,
@@ -307,6 +309,7 @@ impl Panel {
         match path {
             "/api/session" => {}
             "/api/routing"
+            | "/api/access"
             | "/api/routing/dns"
             | "/api/routing/check"
             | "/api/routing/health"
@@ -348,6 +351,12 @@ impl Panel {
         }
         // A slow body can outlive a session or its place in the cache.
         let expiry = self.authenticate(headers)?;
+        if path == "/api/access" {
+            return Ok(Request::Access(
+                Some(crate::strict_json(&body).ok_or(400u16)?),
+                expiry,
+            ));
+        }
         if path == "/api/analytics" {
             let action: ClearAnalytics = crate::strict_json(&body).ok_or(400u16)?;
             if !action.clear {
@@ -436,6 +445,54 @@ impl Panel {
                     return Reply::error(403, "Request rejected.");
                 }
                 Reply::json(200, self.service.owner.analytics().clients())
+            }
+            Request::Access(edit, expiry) => {
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
+                }
+                let users = self.service.owner.passwords();
+                let Some(accounts) = users.filter(|users| users.writable()) else {
+                    if edit.is_some() {
+                        return Reply::error(409, "Password management is disabled.");
+                    }
+                    return Reply::json(
+                        200,
+                        json!({"mode":if users.is_some() {"external"} else {"off"}}),
+                    );
+                };
+                match accounts.administer(edit, expiry).await {
+                    _ if Instant::now() >= expiry => Reply::error(403, "Request rejected."),
+                    Ok((view, password)) => {
+                        #[derive(serde::Serialize)]
+                        struct AccessResponse<'a> {
+                            #[serde(flatten)]
+                            view: &'a crate::password::View,
+                            #[serde(skip_serializing_if = "Option::is_none")]
+                            password: Option<&'a str>,
+                        }
+                        Reply::json(
+                            200,
+                            AccessResponse {
+                                view: &view,
+                                password: password.as_ref().map(|s| s.as_str()),
+                            },
+                        )
+                    }
+                    Err(crate::Error::Duplicate) => {
+                        Reply::error(409, "That login is already in use.")
+                    }
+                    Err(crate::Error::InvalidGeneration) => {
+                        Reply::error(409, "Settings changed. Refresh status and try again.")
+                    }
+                    Err(crate::Error::InvalidName | crate::Error::InvalidSettings) => {
+                        Reply::error(400, "Request rejected.")
+                    }
+                    Err(crate::Error::Timeout) => {
+                        Reply::error(429, "Password verification is busy. Try again shortly.")
+                    }
+                    Err(crate::Error::Refused) => Reply::error(403, "Request rejected."),
+                    Err(_) => Reply::error(503, "Check the private account file before retrying."),
+                }
             }
             Request::Quality { details, expiry } => {
                 if Instant::now() >= expiry {

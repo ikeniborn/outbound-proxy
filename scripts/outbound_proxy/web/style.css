@@ -42,7 +42,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 1.1rem; height: 1.1
 .panel-bar { position: sticky; top: 0; z-index: 2; background: #eef2f3; padding: .85rem 0; }
 .service-state { display: flex; align-items: center; gap: .55rem; font-size: .92rem; margin-bottom: .75rem; }
 #refresh { margin-left: auto; padding: .35rem .75rem; }
-#navigation { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .25rem;
+#navigation { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .25rem;
   padding: .3rem; border: 1px solid var(--border); background: white; border-radius: .85rem; }
 #navigation button { display: flex; align-items: center; justify-content: center; gap: .5rem;
   border: 0; min-width: 0; min-height: 2.75rem; padding: .45rem .15rem; border-radius: .55rem; }
@@ -54,6 +54,9 @@ input[type="checkbox"] { accent-color: var(--accent); width: 1.1rem; height: 1.1
 #notice:not(:empty) { margin-top: 1rem; }
 #service-dot { width: .68rem; height: .68rem; border-radius: 100%; background: #75838c; }
 #service-dot.online { background: #15805f; }
+#upstream-picker { display: flex; align-items: center; gap: .45rem; max-width: 100%; }
+#upstream-choice { min-width: 0; max-width: 20rem; padding: .5rem; border: 1px solid #95a7af;
+  border-radius: .4rem; font: inherit; color: inherit; background: white; }
 #profile-status { margin-bottom: 1rem; }
 #profile-status h3 { font-size: 1rem; margin: 0; }
 #profile-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .6rem; margin: .55rem 0; }
@@ -210,8 +213,32 @@ dialog h2 { margin-bottom: 1rem; }
 #wg-download:hover { background: #0d5141; }
 #wg-download:focus-visible { outline: 3px solid #386e99; outline-offset: 2px; }
 #routing-form textarea { margin-bottom: .4rem; }
+#access-message, #access-rows small, #access-dialog small { display: block; color: var(--muted); }
+#access-message { margin-top: .6rem; }
+#access-rows th, #access-issued-to { overflow-wrap: anywhere; }
+#access-rows th { min-width: 7rem; }
+#access-rows small { font-weight: normal; }
+#access-rows td:nth-child(3) { font-variant-numeric: tabular-nums; }
+#access-rows .available { color: var(--accent); font-weight: 600; }
+#access-rows button { padding: .38rem .55rem; }
+#access-rows button[data-action="delete"] { color: #a33324; }
+#access-dialog small { margin: -.6rem 0 1rem; }
+#access-password { display: block; margin: .8rem 0; padding: .8rem; background: #eef6f4;
+  border-radius: .45rem; color: #11382e; overflow-wrap: anywhere; user-select: all; }
+@media (max-width: 66rem) {
+  #navigation { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  #navigation button { grid-column: span 3; }
+  #navigation button:nth-child(n+5) { grid-column: span 4; }
+}
 @media (max-width: 58rem) {
-  #navigation { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #access-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #access-table table, #access-rows { display: block; }
+  #access-rows tr { display: grid; gap: .35rem; padding: .75rem 0; border-top: 1px solid var(--border); }
+  #access-rows th, #access-rows td { border: 0; padding: 0; min-width: 0; }
+  #access-rows td[data-label] { display: flex; justify-content: space-between; gap: .5rem; }
+  #access-rows td[data-label]::before { content: attr(data-label); color: var(--muted); font-weight: 400; }
+  #access-rows td:last-child { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .35rem; }
+  #access-rows button { margin: 0; min-height: 2.5rem; }
   #panel :focus-visible { scroll-margin-top: 12rem; }
   #catalog thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   #catalog table, #upstreams { display: block; }
@@ -269,4 +296,10 @@ dialog h2 { margin-bottom: 1rem; }
 }
 @media (max-height: 32rem) {
   .panel-bar { position: static; }
+}
+@media (max-width: 29rem) {
+  #navigation button:nth-child(n) { grid-column: span 4; }
+  #navigation button:nth-child(n+4) { grid-column: span 6; }
+  #panel :focus-visible { scroll-margin-top: 15rem; }
+  #access-dialog { padding: 1rem; }
 }

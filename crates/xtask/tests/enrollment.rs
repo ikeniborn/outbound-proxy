@@ -145,6 +145,7 @@ window.fetch = async (path, opts) => {
     upstreams:upstreams.map(u=>u.name),errors:[]});
   if (path === "/api/health") return Response.json({generation:qa.generation || "empty",rows:qa.health || [],choices:qa.choices});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
+  if (path === "/api/access") return Response.json({mode:"off"});
   if (path === "/api/action" && opts.method === "POST") {
     const change = JSON.parse(opts.body);
     if (change.action === "docker") docker = change.value;
@@ -376,6 +377,12 @@ fn internet_check_tracks_external_selection() -> Result {
         "A WireGuard selection updates Forwarding without running any profile tests",
         r#"
         if (!await setupChecks()) return false;
+        const actions = () => [...$('#upstreams').rows].map(row =>
+          [...row.querySelectorAll('td:last-child button')].filter(b=>b.getClientRects().length)
+            .map(b=>b.textContent).join(',')).join('|');
+        click('#nav-upstreams');
+        if (actions() !== 'Check,Edit|Check,Edit,Remove'
+            || !$('[aria-label="Remove first"]').disabled) return false;
         click('#nav-vpn');
         qa.status.enabled=true; qa.route_id='7'; await wireguard.refresh();
         holdReads = true;
@@ -385,9 +392,91 @@ fn internet_check_tracks_external_selection() -> Result {
         pendingReads.shift()(); await old;
         click('#nav-upstreams');
         return $('#selected').textContent === 'second' && !checks.length
-          && ['Select','Remove'].every(action=>shown('[aria-label="'+action+' first"]')
-            && !shown('[aria-label="'+action+' second"]'));
+          && actions() === 'Check,Edit,Remove|Check,Edit'
+          && !$('[aria-label="Remove first"]').disabled && $('[aria-label="Remove second"]').disabled;
     "#,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "Keep selection out of the catalog and let profiles control active routes after setup",
+        r###"
+        const original = window.fetch;
+        const changes = [];
+        window.fetch = async (path,opts) => {
+          if (path === "/api/health" && !qa.routing.enabled) return Response.json({rows:[]});
+          if (path !== "/api/action") return original(path,opts);
+          const change = JSON.parse(opts.body);
+          changes.push(change);
+          if (change.action === "use") qa.selected = change.name;
+          return panelState();
+        };
+        qa.selected = null;
+        qa.routing = {enabled:false,profiles:[]};
+        await refresh();
+        if (shown("#upstream-choice") || !$("#enable").disabled) return false;
+        upstreams = ["first","second"].map(name=>({name,host:name+".test",port:443}));
+        await refresh();
+        const choice = $("#upstream-choice");
+        const select = $("#select-upstream");
+        if (!shown("#upstream-choice") || !select.disabled || !$("#enable").disabled) return false;
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
+        await refresh();
+        if (!shown("#upstream-choice") || shown("#selected")) return false;
+        const choose = async name => {
+          choice.value = name;
+          choice.dispatchEvent(new Event("change"));
+          if (select.disabled || !shown("#select-upstream") || qa.selected === name) return false;
+          select.click();
+          return await until(()=>!$("#panel").disabled && qa.selected === name);
+        };
+        if (!await choose("second") || shown("#upstream-choice") || $("#enable").disabled) return false;
+        qa.routing.enabled = false;
+        await refresh();
+        if (!shown("#upstream-choice") || choice.value || !select.disabled || !await choose("first")) return false;
+        if ($("#selected").textContent !== "first" || changes.length !== 2 ||
+            changes.some(c=>c.action !== "use")) return false;
+        click("#nav-upstreams");
+        return !$("#upstreams [aria-label^='Select ']") && !shown("#upstream-choice");
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn overview_discards_an_initial_choice_completed_in_another_tab() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "A stale setup tab must not overwrite the saved selection before or after a health poll",
+        r###"
+        upstreams = ["first","second"].map(name=>({name,host:name+".test",port:443}));
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
+        for (const poll of [false,true]) {
+          qa.selected = null;
+          qa.generation = "setup";
+          await refresh();
+          const choice = $("#upstream-choice");
+          choice.value = "second";
+          choice.dispatchEvent(new Event("change"));
+          if (!shown("#select-upstream") || $("#select-upstream").disabled) return false;
+          qa.selected = "first";
+          qa.generation = "saved";
+          if (poll) {
+            await refreshHealth();
+            if (shown("#upstream-choice")) return false;
+          }
+          click("#select-upstream");
+          if (!await until(()=>!$("#panel").disabled) || shown("#upstream-choice")) return false;
+          if (!poll && $("#enable").disabled) return false;
+        }
+        return !requests.some(s=>s.includes("/api/action"));
+    "###,
     )
 }
 
@@ -1262,6 +1351,88 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn password_access_handles_stale_changes_and_clears_one_time_credentials() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "Private access screen, login settings and one-time delivery",
+        r###"
+        let view = {mode:"managed", accounts:[], revision:"0"};
+        const old = window.fetch, sends = [];
+        const once = "one-time-test-value";
+        let pending, stale = false, lost = false, expired = false, unavailable = false;
+        window.confirm = () => true;
+        window.fetch = async (path, opts) => {
+          if (path !== "/api/access") return old(path, opts);
+          if (opts.headers["X-CSRF-Token"] !== "session" || opts.cache !== "no-store") throw new Error();
+          if (expired) return Response.json({}, {status:403});
+          if (unavailable) return Response.json({error:"Check the private account file before retrying."}, {status:503});
+          if (opts.method === "GET") return Response.json(view);
+          const edit = JSON.parse(opts.body);
+          sends.push(edit);
+          if (lost) throw new TypeError("Lost reply");
+          if (stale) return Response.json({error:"Settings changed. Refresh status and try again."}, {status:409});
+          if (edit.change.action === "create") {
+            view = {mode:"managed", revision:"1", accounts:[{...edit.change,login:edit.login,connections:1,suspended:false,expired:false}]};
+            return Response.json({...view, password:once});
+          }
+          if (edit.change.action === "reset") {
+            await new Promise(resolve => { pending = resolve; });
+            return Response.json({...view, password:once});
+          }
+          return Response.json(view);
+        };
+        click("#nav-access");
+        if (!await until(()=>shown("#access-add") && !$("#access-add").disabled)) return false;
+        click("#access-add");
+        $("#access-login").value="alice";
+        $("#access-label").value="<img src=x>";
+        $("#access-limit").value="2";
+        click("#access-submit");
+        if (!await until(()=>shown("#access-password") && $("#access-password").textContent === once)) return false;
+        if (sends.length!==1 || sends[0].revision!=="0" || sends[0].login!=="alice" ||
+            sends[0].change.limit!==2 || sends[0].change.expires!==null || $("#access-rows img")) return false;
+        const gone=()=>!document.body.textContent.includes(once) && !$("#access-secret").open;
+        click("#access-close");
+        if (!await until(gone) || !$("#access-rows").textContent.includes("<img src=x>")) return false;
+        click('#access-rows [data-action="reset"]');
+        if (!await until(()=>pending)) return false;
+        Object.defineProperty(document,"hidden",{configurable:true,value:true});
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete document.hidden;
+        pending();
+        if (!await until(()=>!$("#panel").disabled) || !gone()) return false;
+        stale=true;
+        click('#access-rows [data-action="suspend"]');
+        if (!await until(()=>document.body.innerText.includes("Settings changed."))) return false;
+        if (sends.length!==3 || sends[2].revision!=="1" || sends[2].change.action!=="suspend") return false;
+        stale = false;
+        click('#access-rows [data-action="edit"]');
+        if (!$("#access-login").readOnly) return false;
+        $("#access-expires").value = "2030-07-14T05:10:14";
+        click("#access-submit");
+        if (!await until(()=>sends.length===4 && !$("#panel").disabled)) return false;
+        if (sends[3].change.action!=="update" || sends[3].change.expires!==Date.UTC(2030,6,14,5,10,14)/1000) return false;
+        lost = true;
+        click('#access-rows [data-action="reset"]');
+        if (!await until(()=>$("#access-message").textContent.includes("Change unconfirmed.")) || sends.length!==5) return false;
+        if (JSON.stringify([sends,requests,sessionStorage,localStorage]).includes(once)) return false;
+        lost = false;
+        unavailable = true;
+        click('#access-rows [data-action="suspend"]');
+        if (!await until(()=>$("#access-message").textContent.includes("Check the private account file") && !$("#panel").disabled)) return false;
+        if (shown("#access-add") || shown("#access-table") || $("#access-rows").children.length) return false;
+        unavailable = false;
+        expired = true;
+        click("#refresh");
+        if (!await until(()=>$("#panel").hidden && !$("#access-rows").children.length && $("#notice").textContent.includes("expired"))) return false;
+        return gone() && !sessionStorage.length && !localStorage.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
     let browser = fixture("overview")?;
     for width in [1280, 375, 320] {
@@ -1283,7 +1454,7 @@ fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
             $("#language").value=lang;
             $("#language").dispatchEvent(new Event("change"));
             if (!await until(()=>!$("#panel").disabled)) return false;
-            for (const section of ["analytics","vpn","routing","upstreams","settings","overview"]) {
+            for (const section of ["analytics","vpn","routing","upstreams","access","settings","overview"]) {
               const button=$("#nav-"+section);
               button.focus();
               button.click();
@@ -1515,7 +1686,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         const exits = () => [...document.querySelectorAll("#profile-choices dd")].map(x=>x.textContent);
         if (!await until(()=>exits()[0] === "second") || !exits()[1].includes("Unavailable") || !exits()[1].includes("Retry") || !exits()[1].includes("third")
             || exits()[2] !== "No upstream" || exits()[3] !== "DIRECT" || shown("#selected")
-            || shown("#selection-label") || !$(".preferred").textContent.includes("second")) return false;
+            || shown("#selection-label") || shown("#upstream-choice") || !$(".preferred").textContent.includes("second")) return false;
         if (!document.querySelectorAll(".preferred")[1].textContent.includes("Unavailable")) return false;
         choices[1].retry=false;
         choices[0].upstream="first";
@@ -1529,15 +1700,16 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         if (shown("#profile-choices") || shown("#selected") || $(".preferred").textContent) return false;
         enabled=false;
         await refresh();
-        if (shown("#profile-choices") || !shown("#selected") || $("#selected").textContent !== "first"
+        if (shown("#profile-choices") || !shown("#selected") || !shown("#upstream-choice") || $("#selected").textContent !== "first"
             || $("#selection-label").textContent !== "Selected upstream") return false;
         $("#language").value = "ru";
         $("#language").dispatchEvent(new Event("change"));
         if (!await until(()=>!$("#panel").disabled && $("#selection-label").textContent === "Выбранный апстрим")) return false;
+        if ($("#upstream-choice").options[0].text !== "Выберите апстрим" || $("#select-upstream").textContent !== "Выбрать") return false;
         // Another tab enables rules before this tab reloads its routing snapshot.
         enabled = qa.forwarding = true;
         await refreshHealth();
-        if (shown("#selected") || shown("#profile-choices")) return false;
+        if (shown("#selected") || shown("#upstream-choice") || shown("#profile-choices")) return false;
         enabled = false;
         await refresh();
         if (!shown("#selected")) return false;
@@ -1545,7 +1717,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         const savedFetch = window.fetch;
         window.fetch = async () => Response.json({rows:[{...upstreams[1],profile:"Work",rx_bytes:0,tx_bytes:0}]});
         await refreshHealth();
-        if (shown("#selected")) return false;
+        if (shown("#selected") || shown("#upstream-choice")) return false;
         window.fetch = async () => Response.json({}, {status:503});
         await refreshHealth();
         window.fetch = savedFetch;
@@ -1554,7 +1726,7 @@ fn forwarding_distinguishes_profile_choices_from_the_global_selection() -> Resul
         if (!shown("#selected")) return false;
         enabled = null;
         await routingPanel.refresh();
-        if (shown("#selected") || shown("#profile-choices")) return false;
+        if (shown("#selected") || shown("#upstream-choice") || shown("#profile-choices")) return false;
         enabled = qa.forwarding = true;
         await refresh();
         return shown("#profile-choices") && !shown("#selected") && !shown("#selection-label") && !posts.length;

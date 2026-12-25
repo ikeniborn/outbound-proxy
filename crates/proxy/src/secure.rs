@@ -3,8 +3,10 @@ use crate::{
     analytics::Attempt,
     catalog::parse_uri,
     forward,
+    password::Passwords,
     quality::{End, Observation},
     runtime::ProfileRoutes,
+    store::private_input,
     transport::{bounded, Transport, SETUP},
     vpn::{open_checked, TunnelIo},
     Error,
@@ -17,15 +19,60 @@ use rustls::{
 };
 use std::{net::Ipv4Addr, path::Path, sync::Arc};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::Instant};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
 pub(crate) struct Identity {
     tls: TlsAcceptor,
-    devices: Vec<CertificateDer<'static>>,
+    access: Access,
+    client_roots: Arc<RootCertStore>,
+}
+
+enum Access {
+    Devices(Vec<CertificateDer<'static>>),
+    Password(Passwords),
+}
+
+enum Entrance {
+    Devices,
+    Password,
+    Backend,
 }
 
 impl Identity {
-    pub fn load(dir: &Path) -> Result<Self, Error> {
+    pub fn shares_client_authority(&self, other: &Self) -> bool {
+        self.client_roots.roots.iter().any(|a| {
+            other
+                .client_roots
+                .roots
+                .iter()
+                .any(|b| a.subject_public_key_info == b.subject_public_key_info)
+        })
+    }
+
+    pub fn devices(dir: &Path) -> Result<Self, Error> {
+        Self::load(dir, Entrance::Devices, None)
+    }
+
+    pub fn password(dir: &Path, backend: bool, accounts: Option<&Path>) -> Result<Self, Error> {
+        Self::load(
+            dir,
+            if backend {
+                Entrance::Backend
+            } else {
+                Entrance::Password
+            },
+            accounts,
+        )
+    }
+
+    pub fn passwords(&self) -> Option<&Passwords> {
+        match &self.access {
+            Access::Password(accounts) => Some(accounts),
+            Access::Devices(_) => None,
+        }
+    }
+
+    fn load(dir: &Path, entrance: Entrance, accounts: Option<&Path>) -> Result<Self, Error> {
         if !dir.is_absolute() {
             return Err(Error::InvalidSettings);
         }
@@ -35,36 +82,58 @@ impl Identity {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| Error::InvalidSettings)
         };
-        let mut roots = RootCertStore::empty();
-        for ca in certs("client-ca.pem")? {
-            roots.add(ca).map_err(|_| Error::InvalidSettings)?;
-        }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|_| Error::InvalidSettings)?;
-        let key = PrivateKeyDer::from_pem_file(dir.join("server.key"))
-            .map_err(|_| Error::InvalidSettings)?;
-        let mut config = ServerConfig::builder_with_provider(provider)
+        let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
-            .map_err(|_| Error::InvalidSettings)?
-            .with_client_cert_verifier(verifier)
+            .map_err(|_| Error::InvalidSettings)?;
+        let mut roots = RootCertStore::empty();
+        if !matches!(entrance, Entrance::Password) {
+            for ca in certs("client-ca.pem")? {
+                roots.add(ca).map_err(|_| Error::InvalidSettings)?;
+            }
+        }
+        let client_roots = Arc::new(roots);
+        let builder = if matches!(entrance, Entrance::Password) {
+            builder.with_no_client_auth()
+        } else {
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(client_roots.clone(), provider)
+                    .build()
+                    .map_err(|_| Error::InvalidSettings)?;
+            builder.with_client_cert_verifier(verifier)
+        };
+        let devices = matches!(entrance, Entrance::Devices);
+        let access = if devices {
+            let devices = certs("devices.pem")?;
+            if devices.is_empty() {
+                return Err(Error::InvalidSettings);
+            }
+            Access::Devices(devices)
+        } else if let Some(accounts) = accounts {
+            Access::Password(Passwords::managed(dir, accounts)?)
+        } else {
+            Access::Password(Passwords::new(dir)?)
+        };
+        let key_path = dir.join("server.key");
+        let key = if devices {
+            PrivateKeyDer::from_pem_file(key_path)
+        } else {
+            PrivateKeyDer::from_pem_reader(private_input(&key_path)?)
+        }
+        .map_err(|_| Error::InvalidSettings)?;
+        let mut config = builder
             .with_single_cert(certs("server.pem")?, key)
             .map_err(|_| Error::InvalidSettings)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let devices = certs("devices.pem")?;
-        if devices.is_empty() {
-            return Err(Error::InvalidSettings);
-        }
         Ok(Self {
             tls: TlsAcceptor::from(Arc::new(config)),
-            devices,
+            access,
+            client_roots,
         })
     }
 }
 
-fn hostname(head: &[u8]) -> Result<String, Error> {
+fn parse(head: &[u8]) -> Result<(String, Option<&[u8]>), Error> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
     if request.parse(head).map_err(|_| Error::InvalidUri)? != httparse::Status::Complete(head.len())
@@ -99,7 +168,15 @@ fn hostname(head: &[u8]) -> Result<String, Error> {
     {
         return Err(Error::InvalidUri);
     }
-    Ok(name)
+    let mut credentials = request
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("proxy-authorization"));
+    let value = credentials
+        .next()
+        .map(|h| h.value)
+        .filter(|_| credentials.next().is_none());
+    Ok((name, value))
 }
 
 pub(crate) struct Gateway {
@@ -167,14 +244,16 @@ impl Gateway {
                 .accept(tcp)
                 .await
                 .map_err(|_| Error::Refused)?;
-            let leaf = client
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|chain| chain.first())
-                .ok_or(Error::Refused)?;
-            if !self.identity.devices.contains(leaf) {
-                return Err(Error::Refused);
+            if let Access::Devices(devices) = &self.identity.access {
+                let leaf = client
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .ok_or(Error::Refused)?;
+                if !devices.contains(leaf) {
+                    return Err(Error::Refused);
+                }
             }
             let head = forward::read_head(&mut client)
                 .await
@@ -182,11 +261,56 @@ impl Gateway {
             Ok((client, head))
         })
         .await?;
-        let observation = Observation::new(&self.transport.analytics, "Secure");
-        let result = match hostname(&head) {
-            Ok(name) => Box::pin(self.connect(&name, &observation)).await,
-            Err(error) => Err(error),
+        let (name, value) = match parse(&head) {
+            Ok(request) => request,
+            Err(error) => {
+                if matches!(self.identity.access, Access::Devices(_)) {
+                    Observation::new(&self.transport.analytics, "Secure").end(End::InvalidRequest);
+                }
+                reject(&mut client, "403 Forbidden").await?;
+                return Err(error);
+            }
         };
+        let mut grant = if let Access::Password(accounts) = &self.identity.access {
+            match bounded(
+                SETUP,
+                accounts.authenticate(
+                    client.get_ref().0.peer_addr()?.ip(),
+                    value.unwrap_or_default(),
+                ),
+            )
+            .await
+            {
+                Ok(grant) => Some(grant),
+                Err(error) => {
+                    let status = if error == Error::Refused {
+                        "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\""
+                    } else {
+                        "503 Service Unavailable"
+                    };
+                    reject(&mut client, status).await?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        drop(head);
+        let tunnel = self.tunnel(client, &name);
+        if let Some(grant) = &mut grant {
+            tokio::select! {
+                biased;
+                _ = grant.revoked() => Err(Error::Refused),
+                result = tunnel => result,
+            }
+        } else {
+            tunnel.await
+        }
+    }
+
+    async fn tunnel(&self, mut client: TlsStream<TcpStream>, name: &str) -> Result<(), Error> {
+        let observation = Observation::new(&self.transport.analytics, "Secure");
+        let result = Box::pin(self.connect(name, &observation)).await;
         let upstream = match result {
             Ok(stream) => stream,
             Err(error) => {
@@ -197,16 +321,10 @@ impl Gateway {
                     _ => End::SetupError,
                 });
                 let response = match error {
-                    Error::Refused | Error::InvalidUri => "HTTP/1.1 403 Forbidden",
-                    _ => "HTTP/1.1 502 Bad Gateway",
+                    Error::Refused | Error::InvalidUri => "403 Forbidden",
+                    _ => "502 Bad Gateway",
                 };
-                client
-                    .write_all(
-                        format!("{response}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                            .as_bytes(),
-                    )
-                    .await?;
-                client.shutdown().await?;
+                reject(&mut client, response).await?;
                 return Err(error);
             }
         };
@@ -229,6 +347,17 @@ impl Gateway {
     }
 }
 
+async fn reject(client: &mut TlsStream<TcpStream>, status: &str) -> Result<(), Error> {
+    client
+        .write_all(
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    client.shutdown().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,7 +366,7 @@ mod tests {
     fn only_connect_to_a_dns_name_on_443() {
         let request = |target: &str| format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
         assert_eq!(
-            hostname(request("WWW.Example.org:443").as_bytes()).unwrap(),
+            parse(request("WWW.Example.org:443").as_bytes()).unwrap().0,
             "www.example.org"
         );
         let long_label = format!("{}.test:443", "x".repeat(64));
@@ -258,7 +387,7 @@ mod tests {
             "a..test:443",
             "a.test:0443",
         ] {
-            assert!(hostname(request(bad).as_bytes()).is_err(), "{bad}");
+            assert!(parse(request(bad).as_bytes()).is_err(), "{bad}");
         }
         for bad in [
             "GET https://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
@@ -266,7 +395,7 @@ mod tests {
             "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nContent-Length: 1\r\n\r\n",
             "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nTransfer-Encoding: chunked\r\n\r\n",
         ] {
-            assert!(hostname(bad.as_bytes()).is_err());
+            assert!(parse(bad.as_bytes()).is_err());
         }
     }
 }

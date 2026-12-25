@@ -13,7 +13,7 @@ use rustls::{
     ClientConfig, RootCertStore,
 };
 use serde_json::json;
-use std::{fs, sync::Arc};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 use support::{authenticated, head, listener, within, Ca};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -252,5 +252,442 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
     let owner = Owner::new(root.join("catalog"), network, ca.transport());
     assert!(owner.run(Action::Boot).await.unwrap().running);
     assert!(TcpStream::connect(ADDRESS).await.is_err());
+    owner.shutdown().await;
+}
+
+fn record(login: &str, password: &str) -> serde_json::Value {
+    let salt = [42u8; 16];
+    let mut hash = [0u8; 32];
+    argon2::Argon2::default()
+        .hash_password_into(password.as_bytes(), &salt, &mut hash)
+        .unwrap();
+    json!({"login":login,"salt":salt,"hash":hash,"limit":1,"expires":null})
+}
+
+fn basic(login: &str, password: &str) -> String {
+    format!(
+        "Proxy-Authorization: Basic {}\r\n",
+        STANDARD.encode(format!("{login}:{password}"))
+    )
+}
+
+async fn send_password(ca: &Ca, headers: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut tls = client(ca, None)
+        .connect(
+            "127.0.0.5".parse::<std::net::IpAddr>().unwrap().into(),
+            TcpStream::connect("127.0.0.5:18444").await.unwrap(),
+        )
+        .await
+        .unwrap();
+    tls.write_all(
+        format!("CONNECT site.test:443 HTTP/1.1\r\nHost: site.test:443\r\n{headers}\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tls
+}
+
+async fn password_request(
+    ca: &Ca,
+    headers: &str,
+) -> (String, tokio_rustls::client::TlsStream<TcpStream>) {
+    let mut tls = send_password(ca, headers).await;
+    (head(&mut tls).await, tls)
+}
+
+// Exercise the real session and write paths against the owner serving CONNECT.
+async fn reset_via_panel(owner: &Owner, ca: &Ca) -> String {
+    use proxy::{control::Service, health::Monitor, panel::Panel};
+    async fn post(
+        panel: &Panel,
+        path: &str,
+        auth: &str,
+        body: &str,
+    ) -> (String, serde_json::Value) {
+        let (mut client, server) = support::pair().await;
+        let request = format!("POST /api/{path} HTTP/1.1\r\nHost: 127.0.0.1:18890\r\nOrigin: http://127.0.0.1:18890\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\n\r\n{body}", body.len());
+        client.write_all(request.as_bytes()).await.unwrap();
+        panel.serve(server).await;
+        let headers = head(&mut client).await;
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        (headers, serde_json::from_slice(&reply).unwrap())
+    }
+
+    let worker = tokio::spawn(std::future::pending::<()>());
+    let panel = Panel::new(
+        Service::new(owner.clone(), None),
+        Monitor::new(owner.entries(), ca.transport()),
+        worker.abort_handle(),
+    );
+    let (headers, session) = post(&panel, "session", "", "{}").await;
+    let cookie = headers
+        .split_once("Set-Cookie: ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let auth = format!(
+        "Cookie: {cookie}\r\nX-CSRF-Token: {}\r\n",
+        session["csrf"].as_str().unwrap()
+    );
+    let (_, reply) = post(
+        &panel,
+        "access",
+        &auth,
+        r#"{"revision":"0","login":"alice","change":{"action":"reset"}}"#,
+    )
+    .await;
+    worker.abort();
+    assert_eq!(reply["accounts"][1]["connections"], 1);
+    basic("alice", reply["password"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn password_challenge_and_targeted_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = listener().await;
+    let ca = Ca::new();
+    let (leaf, key) = ca.issue("127.0.0.5");
+    fs::write(root.join("server.pem"), pem("CERTIFICATE", leaf.der())).unwrap();
+    fs::write(
+        root.join("server.key"),
+        pem("PRIVATE KEY", &key.serialize_der()),
+    )
+    .unwrap();
+    let mut network = Network::configured(
+        &[
+            ("OP_MANAGEMENT_IP", "127.0.0.5"),
+            ("OP_FORWARD_IP", "127.0.0.5"),
+            ("OP_MANAGEMENT_SOURCES", "127.0.0.1/32"),
+            ("OP_FORWARD_SOURCES", "127.0.0.1/32"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect(),
+    )
+    .unwrap()
+    .loopback_only(listener().await.local_addr().unwrap().port(), 0)
+    .unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let alice = record("alice", "first");
+    let bob = record("bob", "second");
+    let mut expired = record("expired", "old");
+    expired["expires"] = json!(1);
+    let replace = |records: &[&serde_json::Value]| {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(root).unwrap();
+        for row in records {
+            writeln!(file, "{row}").unwrap();
+        }
+        file.persist(root.join("accounts.jsonl")).unwrap();
+    };
+    fs::set_permissions(root.join("server.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(network.enable_password(root).is_err());
+    replace(&[&alice, &alice]);
+    assert!(network.enable_password(root).is_err());
+    replace(&[&alice, &bob, &expired]);
+    fs::set_permissions(root.join("server.key"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(network.enable_password(root).is_err());
+    fs::set_permissions(root.join("server.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    network.enable_password(root).unwrap();
+    let device = ca.issue("phone.test");
+    fs::write(root.join("client-ca.pem"), &ca.pem).unwrap();
+    fs::write(root.join("devices.pem"), pem("CERTIFICATE", device.0.der())).unwrap();
+    network.enable_secure(root).unwrap();
+    let owner = Owner::new(root.join("catalog"), network.clone(), ca.transport());
+    let store = Store::open(root.join("catalog")).unwrap();
+    let mut state = State {
+        enabled: true,
+        selected: Some("numeric".into()),
+        upstreams: vec![Entry {
+            name: "numeric".into(),
+            uri: format!(
+                "https://fixture:fixture-pass@{}",
+                server.local_addr().unwrap()
+            ),
+            dns: Default::default(),
+        }],
+        routing: serde_json::from_value(json!({"enabled":true,"profiles":[
+            {"name":"default","domains":["site.test"],"upstreams":["numeric"]}
+        ]}))
+        .unwrap(),
+        ..State::default()
+    };
+    store.commit(&store.stage(&state).unwrap()).unwrap();
+    drop(store);
+    assert!(owner.run(Action::Boot).await.unwrap().running);
+    let auth = basic("alice", "first");
+    let other = basic("bob", "second");
+    // A password must never bypass the device handshake, even with both listeners enabled.
+    for identity in [None, Some(device)] {
+        let trusted = identity.is_some();
+        let reply = async {
+            let mut tls = client(&ca, identity)
+                .connect(
+                    "127.0.0.5".parse::<std::net::IpAddr>().unwrap().into(),
+                    TcpStream::connect("127.0.0.5:18443").await?,
+                )
+                .await?;
+            tls.write_all(
+                format!("CONNECT off.test:443 HTTP/1.1\r\nHost: off.test:443\r\n{auth}\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+            let mut reply = String::new();
+            tls.read_to_string(&mut reply).await?;
+            Ok::<_, std::io::Error>(reply)
+        }
+        .await
+        .unwrap_or_default();
+        if trusted {
+            assert!(reply.starts_with("HTTP/1.1 403"));
+        } else {
+            assert!(reply.is_empty());
+        }
+    }
+    for invalid in [
+        String::new(),
+        "Proxy-Authorization: Basic !!!\r\n".into(),
+        basic("alice", "wrong"),
+        basic("missing", "first"),
+        basic("expired", "old"),
+        format!("{auth}{other}"),
+        auth.replace("Proxy-Authorization", "Authorization"),
+    ] {
+        let (reply, _) = password_request(&ca, &invalid).await;
+        assert!(reply.starts_with("HTTP/1.1 407") && reply.contains("Proxy-Authenticate: Basic"));
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), server.accept())
+            .await
+            .is_err()
+    );
+    let open = |headers: String| {
+        let (ca, server) = (&ca, &server);
+        async move {
+            let ((reply, client), up) = tokio::join!(password_request(ca, &headers), async {
+                dns(ca, server, [8, 8, 4, 4]).await;
+                upstream(ca, server, "8.8.4.4").await
+            });
+            assert!(reply.starts_with("HTTP/1.1 200"));
+            (client, up)
+        }
+    };
+    let (mut first, _first_up) = within(open(auth.clone())).await;
+    assert!(password_request(&ca, &auth)
+        .await
+        .0
+        .starts_with("HTTP/1.1 503"));
+    let (mut second, mut second_up) = within(open(other)).await;
+    let rotated = record("alice", "new");
+    replace(&[&rotated, &bob]);
+    within(async {
+        assert!(first.read_u8().await.is_err());
+    })
+    .await;
+    assert!(password_request(&ca, &auth)
+        .await
+        .0
+        .starts_with("HTTP/1.1 407"));
+    second_up.write_all(b"b").await.unwrap();
+    assert_eq!(within(second.read_u8()).await.unwrap(), b'b');
+    let (mut renewed, mut tunnel) = within(open(basic("alice", "new"))).await;
+    let pending = record("pending", "third");
+    replace(&[&bob, &pending]);
+    within(async {
+        assert!(renewed.read_u8().await.is_err());
+    })
+    .await;
+    assert!(within(tunnel.read_u8()).await.is_err());
+    // Hold the upstream in setup. Removing the account must cancel the
+    // pending DNS tunnel before any response from the provider.
+    within(async {
+        tokio::join!(
+            async {
+                let mut tls = send_password(&ca, &basic("pending", "third")).await;
+                assert!(tls.read_u8().await.is_err());
+            },
+            async {
+                let mut provider = ca
+                    .server("127.0.0.1")
+                    .accept(server.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                assert!(head(&mut provider)
+                    .await
+                    .starts_with("CONNECT 1.1.1.1:443 "));
+                replace(&[&bob]);
+                assert!(provider.read_u8().await.is_err());
+            }
+        );
+    })
+    .await;
+    fs::remove_file(root.join("accounts.jsonl")).unwrap();
+    assert!(within(second.read_u8()).await.is_err());
+    owner.shutdown().await;
+
+    // Migrate to panel management. Keep a second tunnel in DNS setup while
+    // rotating the same login. Neither operation may disturb another login.
+    replace(&[]);
+    let managed = tempfile::tempdir().unwrap();
+    fs::set_permissions(managed.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let file = managed.path().join("accounts.json");
+    let mut alice = alice;
+    alice["limit"] = json!(2);
+    fs::write(
+        &file,
+        json!({"revision":0, "accounts":[
+            {"label":"Phone","suspended":false,"record":alice},
+            {"label":"Laptop","suspended":false,"record":bob}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut live = network.clone();
+    live.enable_managed_password(root, managed.path()).unwrap();
+    let owner = Owner::new(root.join("catalog"), live, ca.transport());
+    assert!(owner.run(Action::Boot).await.unwrap().running);
+    let (mut first, mut first_up) = within(open(auth.clone())).await;
+    let (mut second, mut second_up) = within(open(basic("bob", "second"))).await;
+    let mut waiting = send_password(&ca, &auth).await;
+    let mut provider = within(async {
+        let mut stream = ca
+            .server("127.0.0.1")
+            .accept(server.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert!(head(&mut stream).await.starts_with("CONNECT 1.1.1.1:443 "));
+        stream
+    })
+    .await;
+    let replacement = within(reset_via_panel(&owner, &ca)).await;
+    within(async {
+        assert!(first.read_u8().await.is_err());
+        assert!(first_up.read_u8().await.is_err());
+        assert!(waiting.read_u8().await.is_err());
+        assert!(provider.read_u8().await.is_err());
+    })
+    .await;
+    assert!(password_request(&ca, &auth)
+        .await
+        .0
+        .starts_with("HTTP/1.1 407"));
+    let _renewed = within(open(replacement)).await;
+    second_up.write_all(b"b").await.unwrap();
+    assert_eq!(within(second.read_u8()).await.unwrap(), b'b');
+    owner.shutdown().await;
+
+    replace(&[&bob]);
+    state.routing.enabled = false;
+    let store = Store::open(root.join("catalog")).unwrap();
+    store.commit(&store.stage(&state).unwrap()).unwrap();
+    drop(store);
+    let owner = Owner::new(root.join("catalog"), network, ca.transport());
+    assert!(owner.run(Action::Boot).await.unwrap().running);
+    for port in [18443, 18444] {
+        assert!(TcpStream::connect(("127.0.0.5", port)).await.is_err());
+    }
+    owner.shutdown().await;
+}
+
+#[tokio::test]
+async fn backend_requires_the_edge_peer_and_service_certificate_before_a_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let ca = Ca::new();
+    let service = Ca::new();
+    let (leaf, key) = ca.issue("127.0.0.7");
+    for (name, bytes) in [
+        ("server.pem", pem("CERTIFICATE", leaf.der())),
+        ("server.key", pem("PRIVATE KEY", &key.serialize_der())),
+        ("accounts.jsonl", record("alice", "first").to_string()),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let upstream = listener().await;
+    let mut env: std::collections::HashMap<String, String> = [
+        ("OP_MANAGEMENT_IP", "127.0.0.6"),
+        ("OP_FORWARD_IP", "127.0.0.6"),
+        ("OP_MANAGEMENT_SOURCES", "127.0.0.1/32"),
+        ("OP_FORWARD_SOURCES", "127.0.0.1/32"),
+        ("OP_HTTPS_BACKEND_IP", "127.0.0.7"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    assert!(Network::configured(&env).is_err());
+    env.insert("OP_HTTPS_PEER_IP".into(), "127.0.0.1".into());
+    let mut network = Network::configured(&env)
+        .unwrap()
+        .loopback_only(listener().await.local_addr().unwrap().port(), 0)
+        .unwrap();
+    assert!(network.enable_password(root).is_err());
+    fs::write(root.join("client-ca.pem"), &service.pem).unwrap();
+    network.enable_password(root).unwrap();
+    let device = ca.issue("device.test");
+    fs::write(root.join("devices.pem"), pem("CERTIFICATE", device.0.der())).unwrap();
+    assert!(network.enable_secure(root).is_err());
+    fs::write(root.join("client-ca.pem"), &ca.pem).unwrap();
+    network.enable_secure(root).unwrap();
+    let owner = Owner::new(root.join("catalog"), network, ca.transport());
+    let store = Store::open(root.join("catalog")).unwrap();
+    let state = State {
+        enabled: true,
+        selected: Some("numeric".into()),
+        upstreams: vec![Entry {
+            name: "numeric".into(),
+            uri: format!(
+                "https://fixture:fixture-pass@{}",
+                upstream.local_addr().unwrap()
+            ),
+            dns: Default::default(),
+        }],
+        routing: serde_json::from_value(json!({"enabled":true,"profiles":[
+            {"name":"default","domains":["site.test"],"upstreams":["numeric"]}
+        ]}))
+        .unwrap(),
+        ..State::default()
+    };
+    store.commit(&store.stage(&state).unwrap()).unwrap();
+    drop(store);
+    assert!(owner.run(Action::Boot).await.unwrap().running);
+    assert!(TcpStream::connect("127.0.0.6:18444").await.is_err());
+    for (peer, cert, allowed) in [
+        ("127.0.0.1:0", None, false),
+        ("127.0.0.1:0", Some(device), false),
+        ("127.0.0.8:0", Some(service.issue("edge.test")), false),
+        ("127.0.0.1:0", Some(service.issue("edge.test")), true),
+    ] {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(peer.parse().unwrap()).unwrap();
+        let tcp = socket
+            .connect("127.0.0.7:18444".parse().unwrap())
+            .await
+            .unwrap();
+        let result = within(async {
+            let mut tls = client(&ca, cert)
+                .connect("127.0.0.7".parse::<std::net::IpAddr>().unwrap().into(), tcp)
+                .await?;
+            tls.write_all(b"CONNECT site.test:443 HTTP/1.1\r\nHost: site.test:443\r\n\r\n")
+                .await?;
+            let mut reply = [0; 12];
+            tls.read_exact(&mut reply).await?;
+            Ok::<_, std::io::Error>(reply)
+        })
+        .await;
+        if allowed {
+            assert_eq!(&result.unwrap(), b"HTTP/1.1 407");
+        } else {
+            assert!(result.is_err());
+        }
+    }
     owner.shutdown().await;
 }

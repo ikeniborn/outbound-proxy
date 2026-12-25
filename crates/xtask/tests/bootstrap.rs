@@ -255,6 +255,8 @@ fn shell_help_describes_each_action_without_docker() {
                     "--wg-bind",
                     "--wg-endpoint",
                     "--wg-port",
+                    "--https-config",
+                    "--no-https",
                 ] {
                     assert!(help.contains(option), "{help}");
                 }
@@ -316,6 +318,11 @@ fn shell_syntax_errors_are_redacted_before_docker() {
             "--wg-port=5001",
         ],
         &["status", "--no-wireguard"],
+        &["status", "--no-https"],
+        &["install", "--https-config"],
+        &["install", "--https-config=relative.json"],
+        &["install", "--https-config", "/config.json", "--no-https"],
+        &["reconfigure", "--no-https", "--https-config=/config.json"],
         &[
             "install",
             "--image=ghcr.io/ikeniborn/outbound-proxy:test",
@@ -1061,6 +1068,9 @@ fn shell_passes_gateway_options_and_cached_removal_to_the_pinned_helper() {
         ][..],
         &["reconfigure", "--wg-port=51825", "--wireguard"],
         &["reconfigure", "--no-wireguard"],
+        &["reconfigure", "--https-config", "/etc/proxy.json"],
+        &["reconfigure", "--https-config=/etc/proxy.json"],
+        &["reconfigure", "--no-https"],
     ] {
         f.run(f.shell().args(args), 0);
         assert!(fs::read_to_string(f.file("ran"))

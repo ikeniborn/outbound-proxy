@@ -14,6 +14,7 @@ function showScreen(next) {
   if (next === activeScreen || !csrf || busy) return;
   if (activeScreen === "analytics") domainAnalytics.pause();
   if (activeScreen === "vpn") window.wireguard.leave();
+  if (activeScreen === "access") passwordAccess.leave();
   if (activeScreen === "routing") routingPanel.clearChecks();
   if (activeScreen === "upstreams") hideUri();
   el("nav-" + activeScreen).removeAttribute("aria-current");
@@ -27,6 +28,7 @@ function showScreen(next) {
   window.scrollTo(0, 0);
   restartHealthPoll();
   if (next === "vpn") window.wireguard.refresh();
+  if (next === "access") passwordAccess.load().catch(error => notice(error.message, true));
   if (next === "analytics") domainAnalytics.load();
 }
 
@@ -149,6 +151,7 @@ async function request(path, data) {
     clearUpstreamRates();
     routingPanel.clearChecks();
     window.wireguard?.reset();
+    passwordAccess.leave();
     domainAnalytics.close();
     el("routing-dialog").close();
     el("editor").close();
@@ -291,7 +294,6 @@ function rowFor(entry, index, entries) {
     priority.append(move);
   }
   const button = addButton(t("Check"), () => checkHealth({action: "check", name: entry.name}));
-  const select = addButton(t("Select"), () => mutate({action: "use", name: entry.name}));
   addButton(t("Edit"), () => openEditor(entry.name));
   const remove = addButton(t("Remove"), () => {
     if (window.confirm(t("Remove upstream {0}?", entry.name))) {
@@ -303,18 +305,31 @@ function rowFor(entry, index, entries) {
   const cell = document.createElement("td");
   cell.className = "health";
   showHealth(cell, null);
-  healthRows.push({entry, cell, button, select, remove, traffic, protocol});
+  healthRows.push({entry, cell, button, remove, traffic, protocol});
   row.append(priority, name, endpoint, cell, traffic, actions);
   const headers = el("catalog").querySelectorAll("thead th");
   for (const [i, field] of [...row.cells].entries()) field.dataset.label = headers[i].textContent;
   return row;
 }
 
+const upstreamChoice = el("upstream-choice");
+const selectUpstream = el("select-upstream");
+upstreamChoice.onchange = () => { selectUpstream.disabled = !upstreamChoice.value; };
+selectUpstream.onclick = () => {
+  if (!el("upstream-picker").hidden && upstreamChoice.value) {
+    mutate({action: "use", name: upstreamChoice.value});
+  }
+};
+
 function showSelection(selected) {
   el("selected").textContent = selected || t("None");
-  for (const {entry, select, remove} of healthRows) {
-    select.hidden = select.disabled = remove.hidden = remove.disabled = entry.name === selected;
+  upstreamChoice.replaceChildren(new Option(t("Choose an upstream"), ""));
+  selectUpstream.disabled = true;
+  for (const {entry, remove} of healthRows) {
+    remove.hidden = remove.disabled = entry.name === selected;
+    if (entry.name !== selected) upstreamChoice.add(new Option(entry.name, entry.name));
   }
+  routingPanel.updateSelection(selected);
 }
 
 function drawBridge(bridge) {
@@ -384,7 +399,7 @@ function draw(state, updatedUpstream) {
   if (activeScreen === "vpn") window.wireguard?.refresh(state, replaced);
   const routing = request("/api/routing");
   if (activeScreen === "analytics" && !el("analytics-view").disabled) domainAnalytics.load(false, routing);
-  return routingPanel.refresh(routing);
+  return Promise.all([routingPanel.refresh(routing), activeScreen === "access" && passwordAccess.load()]);
 }
 
 async function refresh() {
@@ -441,6 +456,13 @@ async function saveWithVpnStop(path, data) {
 async function mutate(action) {
   await perform(async () => {
     try {
+      if (action.action === "use") {
+        // Another tab can finish setup between health polls.
+        const current = await request("/api/routing");
+        if (current.generation !== routingPanel.generation() || el("upstream-picker").hidden) {
+          throw new Error(t("Settings changed. Refresh status and try again."));
+        }
+      }
       const state = action.action === "remove" ? await saveWithVpnStop("/api/action", action) : await request("/api/action", action);
       if (!state) return;
       // The public endpoint cannot reveal a change to the saved credentials.
@@ -663,6 +685,170 @@ async function reopen() {
   }
 }
 window.addEventListener("DOMContentLoaded", reopen);
+
+const passwordAccess = (() => {
+  const rows = el("access-rows"), message = el("access-message"), add = el("access-add");
+  const form = el("access-form"), editor = el("access-dialog"), secret = el("access-secret");
+  const login = el("access-login"), label = el("access-label"), limit = el("access-limit");
+  const expires = el("access-expires"), error = el("access-error"), submit = el("access-submit");
+  let revision, editingRevision, epoch = 0, disclosure = 0, timer;
+
+  function hide() {
+    disclosure++;
+    clearTimeout(timer);
+    el("access-password").textContent = "";
+    el("access-issued-to").textContent = "";
+    secret.close();
+  }
+
+  function leave() {
+    epoch++;
+    hide();
+    editor.close();
+    form.reset();
+    rows.replaceChildren();
+    add.hidden = el("access-table").hidden = true;
+    message.textContent = "";
+  }
+
+  function open(account) {
+    editingRevision = revision;
+    error.hidden = true;
+    el("access-title").textContent = account ? t("Edit access") : t("Add login");
+    submit.textContent = account ? t("Save changes") : t("Create password");
+    login.readOnly = Boolean(account);
+    login.value = account?.login || "";
+    label.value = account?.label || "";
+    limit.value = account?.limit || 16;
+    if (account?.expires == null) expires.value = "";
+    else expires.valueAsNumber = account.expires * 1000;
+    editor.showModal();
+    (account ? label : login).focus();
+  }
+
+  function row(account) {
+    const tr = document.createElement("tr"), name = document.createElement("th");
+    name.scope = "row";
+    name.textContent = account.login;
+    if (account.label) {
+      const description = document.createElement("small");
+      description.textContent = account.label;
+      name.append(description);
+    }
+    tr.append(name);
+    function cell(title, data) {
+      const td = tr.insertCell();
+      td.dataset.label = t(title);
+      td.textContent = data;
+      return td;
+    }
+    const state = account.suspended ? t("Suspended") : account.expired ? t("Expired") : t("Active");
+    const status = cell("Status", state);
+    if (!account.suspended && !account.expired) status.className = "available";
+    cell("Connections", account.connections + " / " + account.limit);
+    cell("Expires (UTC)", account.expires == null ? t("No expiry") :
+      new Date(account.expires * 1000).toLocaleString(document.documentElement.lang, {timeZone:"UTC"}));
+    const actions = tr.insertCell();
+    function button(action, text, prompt) {
+      const control = document.createElement("button");
+      control.type = "button";
+      control.textContent = t(text);
+      control.dataset.action = action;
+      control.setAttribute("aria-label", t(text) + " · " + account.login);
+      control.onclick = () => {
+        if (action === "edit") open(account);
+        else if (window.confirm(t(prompt, account.login))) save(account.login, {action});
+      };
+      actions.append(control);
+    }
+    button("edit", "Edit");
+    if (account.suspended) button("enable", "Enable", "Enable access for {0}? The existing expiry still applies.");
+    else button("suspend", "Suspend", "Suspend {0} and close their connections?");
+    button("disconnect", "Disconnect", "Close connections for {0}? The password will still work.");
+    button("reset", "Reset password", "Replace the password for {0} and close their connections?");
+    button("delete", "Delete", "Delete {0} and close their connections? This cannot be undone.");
+    return tr;
+  }
+
+  function render(view) {
+    const managed = view.mode === "managed";
+    revision = view.revision;
+    rows.replaceChildren(...(view.accounts || []).map(row));
+    add.hidden = !managed;
+    el("access-table").hidden = !rows.childElementCount;
+    message.textContent = view.mode === "off" ? t("The HTTPS password entrance is not configured.") :
+      !managed ? t("Logins are managed in a read-only file. Configure a separate accounts directory to use this panel.") :
+      rows.childElementCount ? t("Changes take effect immediately. Device certificates are managed separately.") :
+      t("Add a login to issue a password. No password logins are active yet.");
+  }
+
+  async function load() {
+    const current = ++epoch;
+    rows.replaceChildren();
+    add.hidden = el("access-table").hidden = true;
+    message.textContent = t("Working…");
+    try {
+      const view = await request("/api/access");
+      if (current === epoch) render(view);
+    } catch (failure) {
+      if (!csrf) throw failure;
+      if (current === epoch) message.textContent = failure.message;
+    }
+  }
+
+  function save(name, change, expected = revision) {
+    perform(async () => {
+      const current = ++epoch, visible = disclosure;
+      submit.disabled = true;
+      error.hidden = true;
+      try {
+        const view = await request("/api/access", {login:name, revision:expected, change});
+        if (current !== epoch) return;
+        editor.close();
+        form.reset();
+        render(view);
+        if (view.password) {
+          if (document.hidden || visible !== disclosure) {
+            message.textContent = t("The new password was hidden. Reset it to get a new one.");
+            return;
+          }
+          el("access-issued-to").textContent = name;
+          el("access-password").textContent = view.password;
+          secret.showModal();
+          timer = setTimeout(hide, 30000);
+        }
+      } catch (failure) {
+        if (!csrf) throw failure;
+        if (current !== epoch) return;
+        if (failure.status === 409 || failure.status === 503 || !failure.status) {
+          editor.close();
+          await load();
+        }
+        const target = editor.open ? error : message;
+        target.hidden = false;
+        target.textContent = failure.status ? failure.message :
+          t("Change unconfirmed. Refresh status before retrying. Reset a lost password.");
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  }
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    save(login.value, {action:login.readOnly ? "update" : "create", label:label.value.trim(),
+      limit:limit.valueAsNumber, expires:expires.value ? expires.valueAsNumber / 1000 : null}, editingRevision);
+  };
+  add.onclick = () => open(null);
+  el("access-cancel").onclick = () => { hide(); editor.close(); };
+  editor.addEventListener("cancel", hide);
+  el("access-close").onclick = hide;
+  secret.addEventListener("cancel", hide);
+  secret.addEventListener("close", () => { if (!secret.open && el("access-password").textContent) hide(); });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) hide(); });
+  window.addEventListener("pagehide", leave);
+  return {leave, load};
+})();
 
 const routingPanel = (() => {
   const dialog = el("routing-dialog");
@@ -1001,17 +1187,27 @@ const routingPanel = (() => {
 
   let choices, healthGeneration;
   let profileHealthSeen = false;
+  let needsInitialSelection = false;
+  function showSelectionControls() {
+    const rulesOff = snapshot?.routing.enabled === false && !profileHealthSeen;
+    el("overview-selection").hidden = !rulesOff;
+    // Forwarding requires an initial selection even when profiles are already enabled.
+    const initial = snapshot?.routing.enabled && needsInitialSelection;
+    el("upstream-picker").hidden = !(rulesOff || initial) || upstreamChoice.options.length < 2;
+  }
+
   function showChoices() {
     const rules = snapshot?.routing;
     // Profiles and health arrive independently. Even if names are identical,
     // a resolver or credentials may have changed in another tab.
     if (rules?.enabled && healthGeneration !== undefined && healthGeneration !== snapshot.generation) {
+      if (healthGeneration) needsInitialSelection = false;
       choices = measurements = null;
       healthGeneration = undefined;
       discardChecks();
       message(notice, t("Settings changed. Refresh status and try again."));
     }
-    el("overview-selection").hidden = rules?.enabled !== false || profileHealthSeen;
+    showSelectionControls();
     el("failover-note").hidden = !rules?.enabled;
     const active = rules?.enabled && el("service-dot").classList.contains("online");
     el("profile-status").hidden = !active;
@@ -1227,10 +1423,16 @@ const routingPanel = (() => {
     edit,
     refresh: load,
     generation: () => snapshot?.generation,
+    updateSelection(selected) {
+      needsInitialSelection = !selected;
+      showSelectionControls();
+    },
     updateChoices(next, rows, generation) {
       // Only a new routing read can restore the global selection after a poll
       // reports a generation or profile rows, even if the next poll fails.
       if (rows && generation !== null) profileHealthSeen = true;
+      // Live profile choices imply forwarding already has a saved upstream.
+      if (next) needsInitialSelection = false;
       healthGeneration = generation;
       choices = generation ? next : null;
       measurements = generation ? rows : null;

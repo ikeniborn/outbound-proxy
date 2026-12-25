@@ -17,6 +17,9 @@ pub(crate) fn proxy_settings(candidate: &Config) -> Result<()> {
     if candidate.inventory && !candidate.clients {
         return Err(DeployError("Enable Docker clients before inventory."));
     }
+    if let Some(https) = &candidate.https {
+        https.check(candidate.port)?;
+    }
     if candidate.lan.is_none() && candidate.subnet.is_none() && candidate.interface.is_none() {
         return Ok(());
     }
@@ -300,7 +303,7 @@ use crate::{
 };
 use serde_json::json;
 const PROBE: &str = "/usr/local/bin/access-probe";
-const RESTRICTED: [&str; 8] = [
+pub(crate) const RESTRICTED: [&str; 8] = [
     "--pull=never",
     "--read-only",
     "--cap-drop",
@@ -484,6 +487,7 @@ impl Host<'_> {
             self.mac_withdraw(&previous)?;
         }
         self.compose(model, &["down"])?;
+        self.withdraw_https(&previous)?;
         if !self.project_containers()?.is_empty() {
             return Err(DeployError("The previous service has not stopped."));
         }
@@ -514,6 +518,7 @@ impl Host<'_> {
         self.mapping(config, active)?;
         self.routes(config.clients)?;
         self.image(&config.image, from_tag)?;
+        self.https_preflight(config, active)?;
         let lan = config.lan.is_some().then_some(&*config);
         match self.platform {
             Platform::Linux => {
@@ -535,6 +540,7 @@ impl Host<'_> {
 
     /// Call after the previous publisher stops and before starting Compose.
     pub fn stage(&self, config: &Config) -> Result<()> {
+        self.publish_https(config, true)?;
         if config.gateway.is_some() {
             self.linux_boot(Some(config))?;
             self.gateway_hold(Some(config))?;
@@ -567,7 +573,7 @@ impl Host<'_> {
             Platform::Windows if lan.is_some() => self.windows_release(config)?,
             _ => {}
         }
-        Ok(())
+        self.publish_https(config, false)
     }
 
     /// Match the running service to the immutable selection and return its full container ID.
@@ -655,9 +661,10 @@ fn service_settings(config: &Config, platform: Platform, container: &Value) -> R
     let invalid = DeployError("The live service settings differ from the selected deployment.");
     let settings = &container["NetworkSettings"];
     let networks = &settings["Networks"];
+    let (extra_networks, extra_ports) = crate::https::check_live(config, container)?;
     if networks
         .as_object()
-        .is_none_or(|n| n.len() != 1 + usize::from(config.clients))
+        .is_none_or(|n| n.len() != 1 + usize::from(config.clients) + extra_networks)
         || networks[INGRESS]["IPAddress"] != INGRESS_IP
         || (config.clients && networks[CLIENTS]["IPAddress"] != CLIENT_IP)
     {
@@ -672,7 +679,7 @@ fn service_settings(config: &Config, platform: Platform, container: &Value) -> R
     if ports["18890/tcp"] != serde_json::json!([{"HostIp":"127.0.0.1","HostPort":"18890"}])
         || ports
             .as_object()
-            .is_none_or(|ps| ps.values().filter(|v| !v.is_null()).count() != 2)
+            .is_none_or(|ps| ps.values().filter(|v| !v.is_null()).count() != 2 + extra_ports)
         || expected.len() != bindings.len()
         || !expected.iter().all(|(ip, port)| {
             bindings
@@ -683,6 +690,7 @@ fn service_settings(config: &Config, platform: Platform, container: &Value) -> R
         return Err(invalid);
     }
     let env = execution(config, container, false)?;
+    crate::https::check_env(config, &env)?;
     let port = config.port.to_string();
     let mut sources = String::from("172.29.240.1/32,127.0.0.1/32");
     if let Some(subnet) = &config.subnet {
@@ -799,6 +807,7 @@ fn execution<'a>(
         ]);
     }
     let mut socket = false;
+    let mut tls_mounts = crate::https::mounts(config, gateway);
     for mount in array(&container["Mounts"])? {
         match (mount["Type"].as_str(), mount["Destination"].as_str()) {
             (Some("volume"), Some(dest)) => {
@@ -816,10 +825,19 @@ fn execution<'a>(
                 socket = true
             }
             (Some("tmpfs"), Some("/tmp")) => {}
+            (Some("bind"), Some(dest)) => {
+                let i = tls_mounts
+                    .iter()
+                    .position(|(source, target, rw)| {
+                        mount["Source"] == *source && dest == *target && mount["RW"] == *rw
+                    })
+                    .ok_or(invalid)?;
+                tls_mounts.remove(i);
+            }
             _ => return Err(invalid),
         }
     }
-    if !expected.is_empty() || inventory != socket {
+    if !expected.is_empty() || inventory != socket || !tls_mounts.is_empty() {
         return Err(invalid);
     }
     let mut env = std::collections::HashMap::new();

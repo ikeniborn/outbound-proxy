@@ -53,11 +53,12 @@ $Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0
 ## Enable forwarding
 
 1. Open the [local panel](http://127.0.0.1:18890/) on the Docker host. It opens a local session without pairing.
-2. Choose **Add upstream**. Enter a short name such as `office` and paste the complete provider link. Choose **Save upstream**.
+2. In **Upstreams**, choose **Add upstream**. Enter a short name such as `office` and paste the complete provider link. Choose **Save upstream**.
    - **HTTPS** uses a link like `https://user:password@proxy.example:443`. Replace the example with your provider's actual URI.
    - **VLESS** supports TCP with TLS, REALITY or REALITY with Vision. Check the [required link parameters](docs/operations.md#use-vless-over-tcp).
-3. Click **Check** in the new row. Wait for **Available**, then choose **Select** and **Enable forwarding**.
-4. Set the application's HTTP proxy to `http://127.0.0.1:18888`. Use the same address for HTTPS traffic. Keep your existing bypass settings.
+3. Click **Check** in the new row. Wait for **Available**.
+4. Open **Overview**, choose `office` from the list and click **Select**. On v0.5.0, use **Select** in the upstream row. Click **Enable forwarding**.
+5. Set the application's HTTP proxy to `http://127.0.0.1:18888`. Use the same address for HTTPS traffic. Keep your existing bypass settings.
 
 Treat provider links as passwords. Keep them out of terminal arguments, logs and screenshots.
 
@@ -92,16 +93,17 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Trace a domain | Open [**Domain analytics**](docs/operations.md#read-domain-analytics). Filter by domain to see attempts through each upstream or DIRECT in the last 24 hours. |
 | Investigate interruptions | Open [**Connection quality**](docs/operations.md#compare-connection-quality) in **Domain analytics**. Compare setup failures, retries and transfer outcomes by input and exit. |
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
-| Change the global selection | Choose **Select**. A route change can close existing connections. |
+| Change the global selection | With domain rules off, choose another upstream in **Overview** and click **Select**. A route change can close existing connections. |
 | Switch the global selection after an outage | Enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
 | Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
 
-For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. When `office` recovers, choose **Select** to return.
+For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. With domain rules off, you can switch back to `office` in **Overview** after it recovers.
 With WireGuard installed, [automatic failover](docs/operations.md#automatic-failover) skips entries with different per-upstream DNS settings for the global selection. Each profile member can use a separate resolver.
 
 ## Connect other clients
 
-- **Linux applications without VPN privileges** can use the optional [HTTPS proxy with device certificates](docs/secure-proxy.md). It requires an active domain profile and a numeric provider.
+- **Linux applications without VPN privileges** can use the optional [HTTPS proxy](docs/secure-proxy.md) with a password or a device certificate. Each entrance requires an active routing profile and a numeric provider. The [Linux installer guide](docs/https-proxy-deployment.md) covers standalone ports and shared TCP 443 through Traefik on builds that support these modes.
+  Enable [private panel access management](docs/secure-proxy.md#manage-passwords-in-the-panel) to issue, suspend or revoke individual logins without restarting the proxy. The read-only account file remains the default.
 - **Docker containers** use the [dedicated client bridge](docs/container-install.md#docker-clients-and-inventory). The standard address is `http://172.29.241.2:18888`. Inside a client container, `127.0.0.1` points to that container.
 - **Other computers** can use a permitted LAN address after you configure forwarding on [Linux](docs/container-install.md#lan-forwarding-on-linux-engine), [Windows](docs/windows-lan.md) or [macOS](docs/container-install.md#lan-forwarding-on-macos-desktop).
 - **Remote devices** can use the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) on Linux Engine. Enable domain rules with at least one profile containing both a domain or `*` and an upstream. [Enroll each device](docs/operations.md#connect-one-wireguard-device) with a QR code or profile. Forward only the gateway's UDP port at the router. Keep TCP 18888 and 18890 private.
