@@ -99,8 +99,25 @@ impl Network {
     pub fn enable_password(&mut self, dir: &std::path::Path) -> Result<(), Error> {
         self.set_identity(
             18444,
-            crate::secure::Identity::password(dir, self.backend.is_some())?,
+            crate::secure::Identity::password(dir, self.backend.is_some(), None)?,
         )
+    }
+
+    pub fn enable_managed_password(
+        &mut self,
+        dir: &std::path::Path,
+        accounts: &std::path::Path,
+    ) -> Result<(), Error> {
+        self.set_identity(
+            18444,
+            crate::secure::Identity::password(dir, self.backend.is_some(), Some(accounts))?,
+        )
+    }
+
+    pub(crate) fn passwords(&self) -> Option<crate::password::Passwords> {
+        self.secure
+            .iter()
+            .find_map(|(_, identity)| identity.passwords().cloned())
     }
 
     fn set_identity(&mut self, port: u16, identity: crate::secure::Identity) -> Result<(), Error> {

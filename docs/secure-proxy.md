@@ -30,7 +30,7 @@ services:
 
 6. Verify that only the intended interface accepts connections. Keep management and ordinary forwarding private. An invalid initial configuration can prevent startup.
 7. Test a valid login, a wrong password and a disabled route. Check that the denial produces no target DNS or provider traffic.
-8. To disable this entrance, remove only its port, mount and environment setting. Recreate the service with the last verified configuration. Check both the closed port and any retained clients.
+8. To disable this entrance, remove its port, mounts and environment settings, including any managed account directory. Recreate the service with the last verified configuration. Check both the closed port and any retained clients.
 
 For a loopback certificate valid for 127.0.0.1, use a curl build with HTTPS proxy support. Replace the test destination with a routed name.
 Enter the password at the prompt. Never put it in a URL, argument, environment variable or trace.
@@ -46,6 +46,8 @@ A failed password check holds one of two slots for the connecting IP for one ext
 No forwarded header can override the peer address. Behind Traefik, all clients share the edge address and its failed-login budget.
 
 ### Issue and revoke passwords
+
+Use these file operations only in the default mode. If you enabled [panel management](#manage-passwords-in-the-panel), use **Access** instead.
 
 Use the matching Linux `proxy` binary in a private, unrecorded terminal. Run it outside the service.
 The following example assumes a trusted binary on PATH and a private staging directory on the same filesystem as the account file.
@@ -68,6 +70,74 @@ Choose a unique, case-sensitive login of 1–64 ASCII letters, digits, dots, und
 - The listener reads the file about once per second. Changing or removing a record closes that user's pending and established tunnels on reload. Expiry closes them even when the next file read stalls. Check the old credential and a retained user before the next change. Changes reversed between reads can go unnoticed.
 - A missing, unsafe or malformed file during operation revokes all password grants. Correct the current approved account list. Do not restore a superseded file that could re-enable revoked logins.
 - Keep this directory separate from the catalog. No catalog migration occurs. Protect backups separately. Server certificates still require a service restart.
+
+## Manage passwords in the panel
+
+The private **Access** screen shows whether password access is off, file-managed or panel-managed.
+Only the last mode permits edits. Anyone with access to the local panel can issue or revoke logins.
+Keep the panel on the Docker host. Never expose it through the public HTTPS entrance.
+
+### Enable management once
+
+1. Schedule the change with the service operator. Close inbound access and stop edits to the current account list.
+2. Create a dedicated directory on a local filesystem with file locking, atomic rename and durable sync.
+   Keep it separate from the catalog, TLS keys and backups. Use the same ownership and path protections as for the password directory.
+3. For a new installation, create `accounts.json` containing exactly `{"revision":0,"accounts":[]}`.
+   For an existing installation, convert the current approved JSON lines offline. Preserve every salt, hash, limit and expiry.
+   A missing legacy `expires` field means no expiry. Make that value explicit as `null`.
+   In a private staging directory with an approved copy of `accounts.jsonl`, use the following command.
+
+```bash
+(umask 077 && set -C && jq -cs '{revision:0, accounts:map({label:.login, suspended:false, record:({expires:null} + .)})}' accounts.jsonl > accounts.json)
+```
+
+4. Check the conversion result and login count. Discard any failed output. The entire managed file must fit within 1 MiB.
+   Install only `accounts.json` in the new directory. Use UID 10001, mode 0700 for the directory and 0600 for the file.
+5. Keep an empty, private, zero-byte `accounts.jsonl` in the read-only password directory. Never run two sources of password grants.
+6. Select [accounts_dir in the installer](https-proxy-deployment.md#prepare-private-inputs) or add the following settings to the standalone Compose example.
+   Retain the read-only password mount and `OP_PASSWORD_DIR`. Recreate the service once with the matching build.
+
+```yaml
+services:
+  proxy:
+    environment:
+      OP_PASSWORD_DIR: /run/password-proxy
+      OP_PASSWORD_ACCOUNTS_DIR: /run/op-accounts
+    volumes:
+      - /srv/password-proxy:/run/password-proxy:ro
+      - type: bind
+        source: /srv/proxy/accounts
+        target: /run/op-accounts
+        bind:
+          create_host_path: false
+```
+
+7. Open [the private panel](operations.md#open-the-browser-panel). Confirm the expected logins and limits in **Access**.
+   Test a retained login and a denied login before reopening inbound access. Forwarding and profile routing still control the listener.
+
+### Issue and change access
+
+- Select **Add login**. Enter a unique login, optional label, connection limit and optional UTC expiry. Keep the server clock synchronized.
+- Save the generated password immediately and share it through a secure channel. Avoid screen sharing and network captures.
+  The dialog clears on close, tab hiding or after 30 seconds. Only creation and **Reset password** return a new secret.
+  If the response is lost, refresh status and check the login before resetting. The panel cannot recover an earlier password.
+- **Edit** can change the label, limit or expiry. A label change preserves connections. A limit or expiry change closes this login's connections.
+  Expiry uses whole UTC seconds from 1970 through 9999. Set a past time to expire access immediately.
+- **Disconnect** closes pending and established tunnels. The same password can reconnect. **Suspend** also blocks new connections.
+  **Enable** preserves the password and expiry. **Reset password** keeps the suspension, limit and expiry.
+- **Delete** removes the login. Reset, suspension, expiry and deletion close the affected tunnels. Other logins and device certificates retain their grants.
+- Select **Refresh status** to update counts, including pending tunnels. A stale edit requires a fresh view.
+  Password issuance and verification share the two hash workers. If they are busy, retry later.
+
+### Recover account access
+
+Use one running writer. Never edit the mounted snapshot by hand. Missing, unsafe or changed input withdraws all password grants.
+If the panel reports an unavailable account file, check its permissions, size and contents before retrying. Refresh status after recovery.
+After a write failure, check the current revision and authorized logins before retrying. Keep inbound access closed while reconciling uncertain state.
+Restore the exact approved file and permissions, or restart with a verified current snapshot. Never restore superseded grants from a catalog backup.
+Before a settings rollback, check the previous directory paths. If a path changed, verify that the rollback target contains only current grants.
+For a rollback to file management, keep the legacy file empty until you have prepared the current permitted records offline.
+Exclude suspended, expired and deleted logins. Remove the managed mount and its setting together. Verify old passwords remain denied.
 
 ## Prepare a device certificate entrance
 

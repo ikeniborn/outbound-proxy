@@ -80,9 +80,19 @@ pub(crate) fn private_input(path: &Path) -> Result<File, Error> {
         .ok_or(Error::UnsafeStorage)
 }
 
-struct Directory(File);
+pub(crate) struct Directory(File);
 
 impl Directory {
+    pub(crate) fn existing(path: &Path) -> Result<Self, Error> {
+        Self::root(path, false)
+    }
+
+    pub(crate) fn lock(&self) -> Result<(), Error> {
+        // SAFETY: the directory owns this descriptor until the guard is dropped.
+        checked(unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;
+        Ok(())
+    }
+
     fn root(path: &Path, create: bool) -> Result<Self, Error> {
         let mut dir = Self(File::open(if path.is_absolute() { "/" } else { "." })?);
         let mut components = path.components().peekable();
@@ -142,7 +152,7 @@ impl Directory {
         Ok(Self(file))
     }
 
-    fn optional(&self, name: &CStr) -> Result<Option<File>, Error> {
+    pub(crate) fn optional(&self, name: &CStr) -> Result<Option<File>, Error> {
         match self.open(name, libc::O_RDONLY) {
             Ok(file) => {
                 private(&file, false)?;
@@ -166,6 +176,18 @@ impl Directory {
     }
 
     fn write(&self, name: &CStr, value: &impl Serialize) -> Result<(), Error> {
+        self.replace(name, |file| {
+            serde_json::to_writer(&mut *file, value).map_err(|_| Error::Storage)?;
+            file.write_all(b"\n")?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn replace(
+        &self,
+        name: &CStr,
+        write: impl FnOnce(&mut File) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let temporary =
             CString::new(format!(".write-{}", random_suffix()?)).map_err(|_| Error::Storage)?;
         let mut file = self.open(&temporary, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
@@ -173,8 +195,7 @@ impl Directory {
             private(&file, false)?;
             #[cfg(test)]
             activation_faults::check(name, activation_faults::Step::Write)?;
-            serde_json::to_writer(&mut file, value).map_err(|_| Error::Storage)?;
-            file.write_all(b"\n")?;
+            write(&mut file)?;
             #[cfg(test)]
             activation_faults::check(name, activation_faults::Step::FileSync)?;
             file.sync_all()?;
@@ -195,7 +216,7 @@ impl Directory {
         Ok(())
     }
 
-    fn entries(&self) -> io::Result<fs::ReadDir> {
+    pub(crate) fn entries(&self) -> io::Result<fs::ReadDir> {
         // Enumerate the pinned directory through the kernel's own descriptor.
         fs::read_dir(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
     }

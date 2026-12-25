@@ -50,10 +50,10 @@ impl Identity {
     }
 
     pub fn devices(dir: &Path) -> Result<Self, Error> {
-        Self::load(dir, Entrance::Devices)
+        Self::load(dir, Entrance::Devices, None)
     }
 
-    pub fn password(dir: &Path, backend: bool) -> Result<Self, Error> {
+    pub fn password(dir: &Path, backend: bool, accounts: Option<&Path>) -> Result<Self, Error> {
         Self::load(
             dir,
             if backend {
@@ -61,6 +61,7 @@ impl Identity {
             } else {
                 Entrance::Password
             },
+            accounts,
         )
     }
 
@@ -71,7 +72,7 @@ impl Identity {
         }
     }
 
-    fn load(dir: &Path, entrance: Entrance) -> Result<Self, Error> {
+    fn load(dir: &Path, entrance: Entrance, accounts: Option<&Path>) -> Result<Self, Error> {
         if !dir.is_absolute() {
             return Err(Error::InvalidSettings);
         }
@@ -108,6 +109,8 @@ impl Identity {
                 return Err(Error::InvalidSettings);
             }
             Access::Devices(devices)
+        } else if let Some(accounts) = accounts {
+            Access::Password(Passwords::managed(dir, accounts)?)
         } else {
             Access::Password(Passwords::new(dir)?)
         };

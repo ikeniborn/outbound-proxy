@@ -1,10 +1,12 @@
 //! Private password records for the independent TLS CONNECT entrance.
+mod management;
 use crate::{store::private_input, Error};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
+pub(crate) use management::{Edit, View};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -18,7 +20,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Record {
     login: String,
@@ -62,6 +64,14 @@ fn derive(password: &[u8], salt: &[u8; 16]) -> Result<[u8; 32], Error> {
 
 /// Return the private JSON line and a one-time password for the local operator.
 pub fn password_record(login: String) -> Result<(String, Zeroizing<String>), Error> {
+    let (record, password) = issue(login)?;
+    Ok((
+        serde_json::to_string(&record).map_err(|_| Error::Storage)?,
+        password,
+    ))
+}
+
+fn issue(login: String) -> Result<(Record, Zeroizing<String>), Error> {
     if !valid_login(&login) {
         return Err(Error::InvalidName);
     }
@@ -77,10 +87,7 @@ pub fn password_record(login: String) -> Result<(String, Zeroizing<String>), Err
         limit: 16,
         expires: None,
     };
-    Ok((
-        serde_json::to_string(&record).map_err(|_| Error::Storage)?,
-        password,
-    ))
+    Ok((record, password))
 }
 
 impl Record {
@@ -99,9 +106,18 @@ struct Account {
 }
 
 type Accounts = HashMap<String, Arc<Account>>;
+const MAX: u64 = 1024 * 1024;
+
+fn admit(accounts: &mut Accounts, record: Record) -> Result<(), Error> {
+    if !valid_login(&record.login) || record.limit == 0 || accounts.contains_key(&record.login) {
+        return Err(Error::InvalidSettings);
+    }
+    let slots = Arc::new(Semaphore::new(record.limit.into()));
+    accounts.insert(record.login.clone(), Arc::new(Account { record, slots }));
+    Ok(())
+}
 
 fn load(path: &Path) -> Result<Accounts, Error> {
-    const MAX: u64 = 1024 * 1024;
     let file = private_input(path)?;
     let mut data = String::new();
     file.take(MAX + 1).read_to_string(&mut data)?;
@@ -111,21 +127,18 @@ fn load(path: &Path) -> Result<Accounts, Error> {
     let mut accounts = Accounts::new();
     for line in data.lines() {
         let record: Record = serde_json::from_str(line).map_err(|_| Error::InvalidSettings)?;
-        if !valid_login(&record.login) || record.limit == 0 || accounts.contains_key(&record.login)
-        {
-            return Err(Error::InvalidSettings);
-        }
-        let slots = Arc::new(Semaphore::new(record.limit.into()));
-        accounts.insert(record.login.clone(), Arc::new(Account { record, slots }));
+        admit(&mut accounts, record)?;
     }
     Ok(accounts)
 }
 
+#[derive(Clone)]
 pub(crate) struct Passwords {
     path: PathBuf,
+    managed: Option<Arc<management::Managed>>,
     accounts: watch::Sender<Accounts>,
     workers: Arc<Semaphore>,
-    peers: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+    peers: Arc<Mutex<HashMap<IpAddr, Arc<Semaphore>>>>,
 }
 
 pub(crate) struct Session {
@@ -161,23 +174,41 @@ impl Passwords {
         load(&path)?;
         Ok(Self {
             path,
+            managed: None,
             accounts: watch::channel(Accounts::new()).0,
             workers: Arc::new(Semaphore::new(2)),
-            peers: Mutex::default(),
+            peers: Arc::default(),
         })
     }
 
     pub async fn refresh(&self) {
+        if self.managed.is_some() {
+            let users = self.clone();
+            if tokio::task::spawn_blocking(move || users.refresh_managed())
+                .await
+                .is_err()
+            {
+                self.publish(Accounts::new(), None);
+            }
+            return;
+        }
         let path = self.path.clone();
-        let mut next = tokio::task::spawn_blocking(move || load(&path))
+        let next = tokio::task::spawn_blocking(move || load(&path))
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
+        self.publish(next, None);
+    }
+
+    fn publish(&self, mut next: Accounts, disconnect: Option<&str>) {
         // Preserve the live permits of unchanged users. Missing or invalid input
         // revokes all password grants until a valid snapshot is available.
         self.accounts.send_modify(|current| {
             for (name, account) in &mut next {
+                if disconnect == Some(name.as_str()) {
+                    continue;
+                }
                 if let Some(old) = current.get(name).filter(|old| old.record == account.record) {
                     *account = old.clone();
                 }

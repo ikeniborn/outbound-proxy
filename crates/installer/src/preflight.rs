@@ -825,10 +825,12 @@ fn execution<'a>(
                 socket = true
             }
             (Some("tmpfs"), Some("/tmp")) => {}
-            (Some("bind"), Some(dest)) if mount["RW"] == false => {
+            (Some("bind"), Some(dest)) => {
                 let i = tls_mounts
                     .iter()
-                    .position(|(source, target)| mount["Source"] == *source && dest == *target)
+                    .position(|(source, target, rw)| {
+                        mount["Source"] == *source && dest == *target && mount["RW"] == *rw
+                    })
                     .ok_or(invalid)?;
                 tls_mounts.remove(i);
             }

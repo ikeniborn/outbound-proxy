@@ -14,6 +14,7 @@ function showScreen(next) {
   if (next === activeScreen || !csrf || busy) return;
   if (activeScreen === "analytics") domainAnalytics.pause();
   if (activeScreen === "vpn") window.wireguard.leave();
+  if (activeScreen === "access") passwordAccess.leave();
   if (activeScreen === "routing") routingPanel.clearChecks();
   if (activeScreen === "upstreams") hideUri();
   el("nav-" + activeScreen).removeAttribute("aria-current");
@@ -27,6 +28,7 @@ function showScreen(next) {
   window.scrollTo(0, 0);
   restartHealthPoll();
   if (next === "vpn") window.wireguard.refresh();
+  if (next === "access") passwordAccess.load().catch(error => notice(error.message, true));
   if (next === "analytics") domainAnalytics.load();
 }
 
@@ -149,6 +151,7 @@ async function request(path, data) {
     clearUpstreamRates();
     routingPanel.clearChecks();
     window.wireguard?.reset();
+    passwordAccess.leave();
     domainAnalytics.close();
     el("routing-dialog").close();
     el("editor").close();
@@ -396,7 +399,7 @@ function draw(state, updatedUpstream) {
   if (activeScreen === "vpn") window.wireguard?.refresh(state, replaced);
   const routing = request("/api/routing");
   if (activeScreen === "analytics" && !el("analytics-view").disabled) domainAnalytics.load(false, routing);
-  return routingPanel.refresh(routing);
+  return Promise.all([routingPanel.refresh(routing), activeScreen === "access" && passwordAccess.load()]);
 }
 
 async function refresh() {
@@ -682,6 +685,170 @@ async function reopen() {
   }
 }
 window.addEventListener("DOMContentLoaded", reopen);
+
+const passwordAccess = (() => {
+  const rows = el("access-rows"), message = el("access-message"), add = el("access-add");
+  const form = el("access-form"), editor = el("access-dialog"), secret = el("access-secret");
+  const login = el("access-login"), label = el("access-label"), limit = el("access-limit");
+  const expires = el("access-expires"), error = el("access-error"), submit = el("access-submit");
+  let revision, editingRevision, epoch = 0, disclosure = 0, timer;
+
+  function hide() {
+    disclosure++;
+    clearTimeout(timer);
+    el("access-password").textContent = "";
+    el("access-issued-to").textContent = "";
+    secret.close();
+  }
+
+  function leave() {
+    epoch++;
+    hide();
+    editor.close();
+    form.reset();
+    rows.replaceChildren();
+    add.hidden = el("access-table").hidden = true;
+    message.textContent = "";
+  }
+
+  function open(account) {
+    editingRevision = revision;
+    error.hidden = true;
+    el("access-title").textContent = account ? t("Edit access") : t("Add login");
+    submit.textContent = account ? t("Save changes") : t("Create password");
+    login.readOnly = Boolean(account);
+    login.value = account?.login || "";
+    label.value = account?.label || "";
+    limit.value = account?.limit || 16;
+    if (account?.expires == null) expires.value = "";
+    else expires.valueAsNumber = account.expires * 1000;
+    editor.showModal();
+    (account ? label : login).focus();
+  }
+
+  function row(account) {
+    const tr = document.createElement("tr"), name = document.createElement("th");
+    name.scope = "row";
+    name.textContent = account.login;
+    if (account.label) {
+      const description = document.createElement("small");
+      description.textContent = account.label;
+      name.append(description);
+    }
+    tr.append(name);
+    function cell(title, data) {
+      const td = tr.insertCell();
+      td.dataset.label = t(title);
+      td.textContent = data;
+      return td;
+    }
+    const state = account.suspended ? t("Suspended") : account.expired ? t("Expired") : t("Active");
+    const status = cell("Status", state);
+    if (!account.suspended && !account.expired) status.className = "available";
+    cell("Connections", account.connections + " / " + account.limit);
+    cell("Expires (UTC)", account.expires == null ? t("No expiry") :
+      new Date(account.expires * 1000).toLocaleString(document.documentElement.lang, {timeZone:"UTC"}));
+    const actions = tr.insertCell();
+    function button(action, text, prompt) {
+      const control = document.createElement("button");
+      control.type = "button";
+      control.textContent = t(text);
+      control.dataset.action = action;
+      control.setAttribute("aria-label", t(text) + " · " + account.login);
+      control.onclick = () => {
+        if (action === "edit") open(account);
+        else if (window.confirm(t(prompt, account.login))) save(account.login, {action});
+      };
+      actions.append(control);
+    }
+    button("edit", "Edit");
+    if (account.suspended) button("enable", "Enable", "Enable access for {0}? The existing expiry still applies.");
+    else button("suspend", "Suspend", "Suspend {0} and close their connections?");
+    button("disconnect", "Disconnect", "Close connections for {0}? The password will still work.");
+    button("reset", "Reset password", "Replace the password for {0} and close their connections?");
+    button("delete", "Delete", "Delete {0} and close their connections? This cannot be undone.");
+    return tr;
+  }
+
+  function render(view) {
+    const managed = view.mode === "managed";
+    revision = view.revision;
+    rows.replaceChildren(...(view.accounts || []).map(row));
+    add.hidden = !managed;
+    el("access-table").hidden = !rows.childElementCount;
+    message.textContent = view.mode === "off" ? t("The HTTPS password entrance is not configured.") :
+      !managed ? t("Logins are managed in a read-only file. Configure a separate accounts directory to use this panel.") :
+      rows.childElementCount ? t("Changes take effect immediately. Device certificates are managed separately.") :
+      t("Add a login to issue a password. No password logins are active yet.");
+  }
+
+  async function load() {
+    const current = ++epoch;
+    rows.replaceChildren();
+    add.hidden = el("access-table").hidden = true;
+    message.textContent = t("Working…");
+    try {
+      const view = await request("/api/access");
+      if (current === epoch) render(view);
+    } catch (failure) {
+      if (!csrf) throw failure;
+      if (current === epoch) message.textContent = failure.message;
+    }
+  }
+
+  function save(name, change, expected = revision) {
+    perform(async () => {
+      const current = ++epoch, visible = disclosure;
+      submit.disabled = true;
+      error.hidden = true;
+      try {
+        const view = await request("/api/access", {login:name, revision:expected, change});
+        if (current !== epoch) return;
+        editor.close();
+        form.reset();
+        render(view);
+        if (view.password) {
+          if (document.hidden || visible !== disclosure) {
+            message.textContent = t("The new password was hidden. Reset it to get a new one.");
+            return;
+          }
+          el("access-issued-to").textContent = name;
+          el("access-password").textContent = view.password;
+          secret.showModal();
+          timer = setTimeout(hide, 30000);
+        }
+      } catch (failure) {
+        if (!csrf) throw failure;
+        if (current !== epoch) return;
+        if (failure.status === 409 || failure.status === 503 || !failure.status) {
+          editor.close();
+          await load();
+        }
+        const target = editor.open ? error : message;
+        target.hidden = false;
+        target.textContent = failure.status ? failure.message :
+          t("Change unconfirmed. Refresh status before retrying. Reset a lost password.");
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  }
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    save(login.value, {action:login.readOnly ? "update" : "create", label:label.value.trim(),
+      limit:limit.valueAsNumber, expires:expires.value ? expires.valueAsNumber / 1000 : null}, editingRevision);
+  };
+  add.onclick = () => open(null);
+  el("access-cancel").onclick = () => { hide(); editor.close(); };
+  editor.addEventListener("cancel", hide);
+  el("access-close").onclick = hide;
+  secret.addEventListener("cancel", hide);
+  secret.addEventListener("close", () => { if (!secret.open && el("access-password").textContent) hide(); });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) hide(); });
+  window.addEventListener("pagehide", leave);
+  return {leave, load};
+})();
 
 const routingPanel = (() => {
   const dialog = el("routing-dialog");

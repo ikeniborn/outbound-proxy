@@ -1464,6 +1464,50 @@ fn service(f: &Fixture, config: &Config) -> Value {
 }
 
 #[test]
+fn only_the_selected_password_account_mount_can_be_writable() {
+    let f = linux_fixture();
+    let host = f.host(Platform::Linux).unwrap();
+    let mut config = local();
+    config.https = Some(
+        serde_json::from_value(json!({
+            "password_dir":"/srv/password","accounts_dir":"/srv/users",
+            "ingress":{"mode":"standalone","bind":"192.0.2.10","password_port":8443}
+        }))
+        .unwrap(),
+    );
+    let mut live = service(&f, &config);
+    live[0]["Config"]["Labels"]["traefik.enable"] = json!("false");
+    live[0]["Config"]["Env"].as_array_mut().unwrap().extend([
+        json!("OP_PASSWORD_DIR=/run/op-password"),
+        json!("OP_PASSWORD_ACCOUNTS_DIR=/run/op-accounts"),
+    ]);
+    live[0]["Mounts"].as_array_mut().unwrap().extend([
+        json!({"Type":"bind","Source":"/srv/password","Destination":"/run/op-password","RW":false}),
+        json!({"Type":"bind","Source":"/srv/users","Destination":"/run/op-accounts","RW":true}),
+    ]);
+    live[0]["NetworkSettings"]["Ports"]["18444/tcp"] =
+        json!([{"HostIp":"192.0.2.10","HostPort":"8443"}]);
+    let inspect = format!("docker inspect {}", "d".repeat(64));
+    f.reply(&inspect, &live);
+    assert!(host.verify_endpoints(&config).is_ok());
+    for (field, value) in [
+        ("/0/Mounts/1/RW", json!(true)),
+        ("/0/Mounts/2/RW", json!(false)),
+        ("/0/Mounts/2/Source", json!("/srv/password")),
+        ("/0/Mounts/2/Destination", json!("/run/op-password")),
+        (
+            "/0/Config/Env/8",
+            json!("OP_PASSWORD_ACCOUNTS_DIR=/run/op-password"),
+        ),
+    ] {
+        let mut bad = live.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        f.reply(&inspect, bad);
+        assert!(host.verify_endpoints(&config).is_err(), "{field}");
+    }
+}
+
+#[test]
 fn live_identity_ports_environment_mounts_and_ingress_are_verified_before_boot_lan() {
     let f = linux_fixture();
     let host = f.host(Platform::Linux).unwrap();
