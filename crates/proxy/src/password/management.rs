@@ -257,11 +257,17 @@ impl Passwords {
         let Ok(current) = managed.current.lock() else {
             return self.publish(Accounts::new(), None);
         };
-        if self.checked_dir(managed, &current, false).is_ok()
-            && self.accounts.borrow().is_empty()
+        if self.checked_dir(managed, &current, false).is_err() {
+            return;
+        }
+        if self.accounts.borrow().is_empty()
             && current.snapshot.accounts.iter().any(|e| !e.suspended)
         {
             self.publish(current.snapshot.grants().unwrap_or_default(), None);
+        } else {
+            // Wake sessions to recheck UTC expiry after a clock adjustment or
+            // host suspension, even when the approved file has not changed.
+            self.accounts.send_modify(|_| {});
         }
     }
 

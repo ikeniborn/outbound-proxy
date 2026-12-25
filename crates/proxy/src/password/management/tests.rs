@@ -123,6 +123,42 @@ async fn live_edits_preserve_unrelated_grants_and_replace_only_the_target() {
     assert_eq!(login(&bob).await.err(), Some(Error::Timeout));
 }
 
+#[tokio::test(start_paused = true)]
+async fn refresh_revokes_expired_grants_after_a_wall_clock_jump() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (_tmp, users) = fixture();
+    let password = users
+        .access(Some(create("alice", 0)), until())
+        .unwrap()
+        .1
+        .unwrap();
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let end = now().as_secs() + 3;
+    let update = json!({"action":"update","label":"Tablet","limit":1,"expires":end});
+    users
+        .access(Some(edit("alice", 1, update)), until())
+        .unwrap();
+    let mut session = users
+        .authenticate(
+            "127.0.0.1".parse().unwrap(),
+            header("alice", &password).as_bytes(),
+        )
+        .await
+        .unwrap();
+    let revoked = session.revoked();
+    tokio::pin!(revoked);
+    let short = Duration::from_millis(50);
+    assert!(tokio::time::timeout(short, &mut revoked).await.is_err());
+
+    // Simulate host suspension. UTC passes the deadline while Tokio time stays paused.
+    std::thread::sleep(Duration::from_secs(end).saturating_sub(now()));
+    users.refresh_managed();
+    tokio::time::timeout(short, revoked)
+        .await
+        .expect("refresh must withdraw a grant that has expired in UTC");
+}
+
 #[tokio::test]
 async fn concurrent_writers_and_expired_sessions_cannot_overwrite_grants() {
     let (_tmp, users) = fixture();

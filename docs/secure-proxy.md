@@ -84,10 +84,11 @@ Keep the panel on the Docker host. Never expose it through the public HTTPS entr
    Keep it separate from the catalog, TLS keys and backups. Use the same ownership and path protections as for the password directory.
 3. For a new installation, create `accounts.json` containing exactly `{"revision":0,"accounts":[]}`.
    For an existing installation, convert the current approved JSON lines offline. Preserve every salt, hash, limit and expiry.
+   A missing legacy `expires` field means no expiry. Make that value explicit as `null`.
    In a private staging directory with an approved copy of `accounts.jsonl`, use the following command.
 
 ```bash
-(umask 077 && set -C && jq -cs '{revision:0, accounts:map({label:.login, suspended:false, record:.})}' accounts.jsonl > accounts.json)
+(umask 077 && set -C && jq -cs '{revision:0, accounts:map({label:.login, suspended:false, record:({expires:null} + .)})}' accounts.jsonl > accounts.json)
 ```
 
 4. Check the conversion result and login count. Discard any failed output. The entire managed file must fit within 1 MiB.
@@ -134,6 +135,7 @@ Use one running writer. Never edit the mounted snapshot by hand. Missing, unsafe
 If the panel reports an unavailable account file, check its permissions, size and contents before retrying. Refresh status after recovery.
 After a write failure, check the current revision and authorized logins before retrying. Keep inbound access closed while reconciling uncertain state.
 Restore the exact approved file and permissions, or restart with a verified current snapshot. Never restore superseded grants from a catalog backup.
+Before a settings rollback, check the previous directory paths. If a path changed, verify that the rollback target contains only current grants.
 For a rollback to file management, keep the legacy file empty until you have prepared the current permitted records offline.
 Exclude suspended, expired and deleted logins. Remove the managed mount and its setting together. Verify old passwords remain denied.
 
