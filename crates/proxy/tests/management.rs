@@ -1225,6 +1225,33 @@ async fn routing_edits_bind_new_upstreams_atomically_and_track_catalog_changes()
 }
 
 #[tokio::test]
+async fn panel_catalog_responses_identify_the_displayed_generation() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    let generation = |reply: &Reply| {
+        reply
+            .headers
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Catalog-Generation: "))
+            .map(str::to_owned)
+    };
+    assert!(generation(&server.get("/api/state", "", 403).await).is_none());
+    let before = server.get("/api/state", &auth, 200).await;
+    let initial = server.get("/api/routing", &auth, 200).await.json();
+    assert_eq!(json!(generation(&before)), initial["generation"]);
+    assert!(before.json().get("generation").is_none());
+    let add = r#"{"action":"add","name":"old","uri":"https://test:fixture@old.test"}"#;
+    let after = server.post("/api/action", add, &auth, 200).await;
+    let current = server.get("/api/routing", &auth, 200).await.json();
+    assert_ne!(initial["generation"], current["generation"]);
+    assert_eq!(json!(generation(&after)), current["generation"]);
+    assert!(after.json().get("generation").is_none());
+    let remove = json!({"action":"remove","name":"old","generation":generation(&before)});
+    server.action(&remove.to_string(), &auth, 409).await;
+    assert_eq!(server.get("/api/routing", &auth, 200).await.json(), current);
+}
+
+#[tokio::test]
 async fn panel_removes_the_saved_upstream_only_under_current_profile_rules() {
     let server = Fixture::new(None).await;
     let auth = server.session().await;

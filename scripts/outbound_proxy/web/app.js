@@ -170,6 +170,9 @@ async function request(path, data) {
     error.code = result.code;
     throw error;
   }
+  if (path === "/api/state" || path === "/api/action") {
+    result.catalogGeneration = response.headers.get("X-Catalog-Generation");
+  }
   return result;
 }
 
@@ -261,7 +264,7 @@ function checkHealth(action) {
   });
 }
 
-function rowFor(entry, index, entries) {
+function rowFor(entry, index, entries, generation) {
   const row = document.createElement("tr");
   const name = document.createElement("th");
   name.scope = "row";
@@ -296,12 +299,14 @@ function rowFor(entry, index, entries) {
   const button = addButton(t("Check"), () => checkHealth({action: "check", name: entry.name}));
   addButton(t("Edit"), () => openEditor(entry.name));
   const remove = addButton(t("Remove"), () => {
+    // A later routing read can already refer to a replacement with the same name.
+    if (!generation || generation !== routingPanel.generation()) {
+      return notice(t("Settings changed. Refresh status and try again."), true);
+    }
     const prompt = entries.length === 1
       ? t("Remove the last upstream ({0}) and stop forwarding?", entry.name)
       : t("Remove upstream {0}?", entry.name);
     if (window.confirm(prompt)) {
-      const generation = routingPanel.generation();
-      if (!generation) return notice(t("Settings changed. Refresh status and try again."), true);
       mutate({action: "remove", name: entry.name, generation});
     }
   });
@@ -392,7 +397,8 @@ function draw(state, updatedUpstream) {
     if (key === updatedUpstream || !state.upstreams.some(entry => entry.name === key)) upstreamTraffic.delete(key);
   }
   healthRows = [];
-  el("upstreams").replaceChildren(...state.upstreams.map(rowFor));
+  el("upstreams").replaceChildren(...state.upstreams.map((entry, index, entries) =>
+    rowFor(entry, index, entries, state.catalogGeneration)));
   showSelection(state.selected, Boolean(state.running && state.enabled && state.boot_enabled));
   routingPanel.updateChoices(null);
   checking(false);

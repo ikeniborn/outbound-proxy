@@ -100,7 +100,7 @@ enum Request {
 struct Reply {
     status: u16,
     mime: &'static str,
-    cookie: String,
+    extra_header: String,
     body: String,
 }
 
@@ -109,7 +109,7 @@ impl Reply {
         Self {
             status,
             mime: "application/json",
-            cookie: String::new(),
+            extra_header: String::new(),
             body: serde_json::to_string(&value).expect("serializable panel response"),
         }
     }
@@ -125,7 +125,7 @@ impl Reply {
             "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
              Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
              Content-Security-Policy: {POLICY}\r\nConnection: close\r\n{}\r\n{}",
-            self.mime, body.len(), self.cookie, body.as_str()
+            self.mime, body.len(), self.extra_header, body.as_str()
         ));
         let _ = timeout(IO_TIMEOUT, stream.write_all(reply.as_bytes())).await;
     }
@@ -153,7 +153,7 @@ impl Panel {
         let id = token()?;
         let csrf = token()?;
         let mut reply = Reply::json(200, json!({"csrf":csrf}));
-        reply.cookie = format!("Set-Cookie: outbound_proxy_18890={id}; Path=/api/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}\r\n");
+        reply.extra_header = format!("Set-Cookie: outbound_proxy_18890={id}; Path=/api/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}\r\n");
         let mut sessions = self.sessions.lock().ok()?;
         let now = Instant::now();
         sessions.retain(|session| session.expiry > now);
@@ -425,7 +425,7 @@ impl Panel {
                 status: 200,
                 mime,
                 body,
-                cookie: String::new(),
+                extra_header: String::new(),
             },
             Request::Session => self
                 .login()
@@ -660,7 +660,15 @@ impl Panel {
                 Reply::json(code, body)
             }
             Request::Run(action) => match self.service.run(action).await {
-                Ok(view) => Reply::json(200, json!(view)),
+                Ok(view) => {
+                    // Preserve the status JSON. Omit the generation during recovery.
+                    let mut reply = Reply::json(200, json!(view));
+                    if let Some(edit) = view.routing {
+                        reply.extra_header =
+                            format!("X-Catalog-Generation: {}\r\n", edit.generation);
+                    }
+                    reply
+                }
                 Err(crate::Error::VpnMustStop) => Reply::json(
                     409,
                     json!({"code":"vpn_active","error":crate::Error::VpnMustStop.to_string()}),

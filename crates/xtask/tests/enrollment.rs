@@ -136,7 +136,7 @@ let errorCode = 0, block = false, release, failGet = 0, reads = 0, lostReply = f
 let checkProfile, stage = "passed", holdReads = false, upstreams = [], docker = false;
 const checks = [], pendingReads = [];
 const panelState = () => Response.json({upstreams, selected:qa.selected, enabled:qa.forwarding,
-  running:qa.forwarding, docker, docker_supported:true});
+  running:qa.forwarding, docker, docker_supported:true}, {headers:{"X-Catalog-Generation":qa.generation || "empty"}});
 window.fetch = async (path, opts) => {
   requests.push(JSON.stringify([path, opts]));
   if (path === "/api/session") return Response.json({csrf:"session"});
@@ -1866,6 +1866,46 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
       click("#routing-enabled");
       return await until(()=>!qa.status.enabled && saved.length===2 && !routing.enabled && !$("#panel").disabled)
         && posts.length===2 && posts[1].enabled===false;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn upstream_removal_rejects_a_replacement_between_state_and_routing_reads() -> Result {
+    let browser = fixture("upstreams")?;
+    check(
+        &browser,
+        "Never confirm an old row with a newer catalog generation",
+        r###"
+        const original = window.fetch, prompts = [], edits = [];
+        upstreams = ["first","other"].map(name=>({name,host:name+".test",port:443}));
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","other"]}]};
+        qa.generation = "old";
+        qa.forwarding = true;
+        window.confirm = text => { prompts.push(text); return true; };
+        window.fetch = async (path,opts) => {
+          if (path === "/api/action") {
+            edits.push(JSON.parse(opts.body));
+            return panelState();
+          }
+          const result = await original(path,opts);
+          if (path === "/api/state" && qa.generation === "old") {
+            upstreams = [{name:"first",host:"replacement.test",port:443}];
+            qa.routing.profiles[0].upstreams = ["first"];
+            qa.generation = "replacement";
+          }
+          return result;
+        };
+        await refresh();
+        if (!$("#upstreams").textContent.includes("first.test")) return false;
+        click('[aria-label="Remove first"]');
+        if (edits.length || prompts.length || !$("#notice").textContent.includes("Refresh status")) return false;
+        await refresh();
+        if (!$("#upstreams").textContent.includes("replacement.test")) return false;
+        click('[aria-label="Remove first"]');
+        return await until(()=>!$("#panel").disabled) && prompts.length === 1 && prompts[0].includes("stop forwarding")
+          && edits.length === 1 && edits[0].name === "first" && edits[0].generation === "replacement";
     "###,
     )
 }

@@ -117,6 +117,8 @@ With rules on, forwarding activation probes eligible profile members using their
 
 Older readers require a valid `selected` name while forwarding is enabled. First activation without a name stores the first passing member. Removing that entry stores another member of the same active profile, then a member of another active profile, then any remaining entry, in catalog order. Removing the last entry stops forwarding. The journal commits the reference, membership and member DNS changes together. The panel reads the return route and generation together from `/api/routing`.
 
+Authenticated `/api/state` and `/api/action` responses that return a catalog view carry its generation in `X-Catalog-Generation`. The JSON format stays unchanged. During pending recovery, the service omits the header. Each removal uses the displayed row's generation. If it is missing or differs from the routing snapshot, the panel asks for a refresh before confirmation.
+
 ```mermaid
 flowchart TD
     probe["Probe the active listener"] --> failed{"Probe result?"}
@@ -143,7 +145,7 @@ When Linux reports no IPv6 address outside loopback in `/proc/net/if_inet6`, the
 This prevents a lost AAAA reply from delaying a usable A record. An unreadable interface list or another IPv6 address preserves system address selection.
 Each lookup checks the current namespace. The service tries the returned addresses in order and keeps the original TLS name.
 
-The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with its effective DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
+The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with its effective DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. Profile checks use the member directly without applying domain rules again or following redirects. With rules off, automatic failover tests the current upstream through the private listener.
 
 For an active profile the health worker limits each DNS and HTTPS probe to five seconds. The resolver divides this budget equally among the configured DNS addresses. The outer deadline also covers HTTPS. On the first failure the worker schedules one retry for the same target after three seconds. Other targets can run during the delay. Only the final result updates the measurement and member priority. Replacing or removing the target discards the pending retry.
 

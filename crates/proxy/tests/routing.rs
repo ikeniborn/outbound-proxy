@@ -970,6 +970,12 @@ async fn profile_removal_ignores_the_global_choice_and_keeps_empty_matches_close
     within(async {
         let (lab, remaining, removed) = profiled_lab(true).await;
         let before = lab.store().current().unwrap();
+        let tick = lab.owner.run(Action::Tick).await.unwrap();
+        assert!(tick.running && tick.failover);
+        assert_eq!(tick.selected.as_deref(), Some("one"));
+        assert_eq!(lab.store().current().unwrap(), before);
+        quiet(&removed).await;
+        quiet(&remaining).await;
         let view = lab
             .owner
             .run(Action::RemoveAt {
@@ -979,7 +985,7 @@ async fn profile_removal_ignores_the_global_choice_and_keeps_empty_matches_close
             .await
             .unwrap();
         assert!(view.running && view.enabled && !view.recovery_pending);
-        assert_ne!(view.selected.as_deref(), Some("one"));
+        assert_eq!(view.selected.as_deref(), Some("two"));
         let saved = lab.store().load().unwrap();
         assert_eq!(saved.upstreams.len(), 1);
         assert!(saved
