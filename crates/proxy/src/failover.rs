@@ -74,7 +74,7 @@ impl Schedule {
     pub fn from_state(state: &State, running: bool) -> Self {
         if state.enabled && !running {
             Self::Restart
-        } else if state.enabled && state.failover {
+        } else if state.enabled && state.failover && !state.routing.enabled {
             Self::Active(state.interval)
         } else {
             Self::Off

@@ -2555,6 +2555,33 @@ fn only_the_exact_enabled_gateway_profile_migration_is_allowed() {
 }
 
 #[test]
+fn profile_probe_accepts_a_working_member_and_skips_inactive_entries() {
+    let f = Fixture::new();
+    f.save(Some(lan_config()), None);
+    f.live.borrow_mut()["upstreams"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"two","uri":"https://other:secret@proxy.invalid"}));
+    f.live.borrow_mut()["routing"] = json!({"enabled":true,"profiles":[
+        {"name":"office","upstreams":["one","two"],"domains":["example.org"]}
+    ]});
+    // The fixture rejects "one", which is also the saved standalone choice.
+    f.action(&["restore-lan"]).unwrap();
+    assert_eq!(f.live.borrow()["selected"], "one");
+    for other in [
+        json!({"name":"other","upstreams":["two"],"domains":["other.org"],"disabled":true}),
+        json!({"name":"draft","upstreams":["two"],"domains":[]}),
+    ] {
+        f.live.borrow_mut()["routing"] = json!({"enabled":true,"profiles":[
+            {"name":"office","upstreams":["one"],"domains":["example.org"]},other
+        ]});
+        let error = f.action(&["restore-lan"]).unwrap_err();
+        assert!(error.0.contains("HTTPS forwarding probe"), "{error:?}");
+        assert!(f.table.borrow().is_empty());
+    }
+}
+
+#[test]
 fn direct_probe_cannot_mask_an_unhealthy_upstream() {
     let f = Fixture::new();
     f.save(Some(lan_config()), None);

@@ -339,9 +339,26 @@ impl Browser {
         )
     }
 
+    fn listener_settings(&self) -> Result {
+        // Older releases kept the listener controls on Settings.
+        if self.execute(
+            "return !!document.querySelector('[data-screen=overview] #failover')",
+            json!([]),
+        )? == true
+        {
+            self.screen("overview")?;
+        } else {
+            self.screen("settings")?;
+        }
+        self.until(
+            "visible failover control",
+            "document.querySelector('#failover').getClientRects().length > 0",
+        )
+    }
+
     fn visit(&self) -> Result<Value> {
         self.navigate()?;
-        self.screen("settings")?;
+        self.listener_settings()?;
         self.until("local panel","!document.querySelector('#panel').hidden && document.querySelector('#enabled').textContent==='Disabled' && document.querySelector('#empty').hidden===false")?;
         self.until(
             "published forwarding endpoint",
@@ -372,7 +389,7 @@ impl Browser {
         )?;
         self.click("#failover")?;
         self.check_reload()?;
-        self.screen("settings")?;
+        self.listener_settings()?;
         self.click("#failover")?;
         for (header, route) in [
             ("Host: bad.invalid", "api/session"),
@@ -606,7 +623,8 @@ impl Browser {
             if (!count.getClientRects().length) return null;
             return {
                 count:count.innerText,
-                visible:!!document.querySelector('#member-table').getClientRects().length,
+                visible:!!document.querySelector('#member-table').getClientRects().length &&
+                    !document.querySelector('#members').hidden,
                 rows:Array.from(document.querySelectorAll('#members tr'),row=>({
                     name:row.cells[0].innerText, ip:row.cells[1].innerText
                 }))

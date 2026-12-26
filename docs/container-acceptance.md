@@ -412,7 +412,9 @@ The standalone installer retains its original trust roots and disabled forwardin
 Both clients must authenticate again. The site phases additionally require complete HTTPS requests after recovery.
 
 The driver verifies observer controls in both service namespaces before interpreting zero egress counts.
-Two loopback connections to the active proxy listener are expected only during the failover check.
+Before enabling profiles and WireGuard, expect two loopback connections to the active listener during standalone failover.
+With profiles enabled, a global failover tick must preserve the saved choice and make zero loopback probes.
+After moving the VPN route to the working member, remove the saved upstream. Verify HTTPS and DNS through the remaining member.
 Unexpected direct TCP, DNS, IPv6 or other UDP, successful revoked or protected traffic, and secret exposure block acceptance.
 Review the local packet metadata if a control fails. Never export packet contents or raw credentials.
 

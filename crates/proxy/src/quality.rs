@@ -105,6 +105,7 @@ struct State {
 // The HTTP service and its enclosing timer share this state. No lock spans an await.
 pub(crate) struct Observation {
     analytics: Arc<Analytics>,
+    pub docker: Option<crate::docker::Connection>,
     source: &'static str,
     state: Mutex<State>,
 }
@@ -113,9 +114,18 @@ impl Observation {
     pub fn new(analytics: &Arc<Analytics>, source: &'static str) -> Self {
         Self {
             analytics: analytics.clone(),
+            docker: None,
             source,
             state: Mutex::default(),
         }
+    }
+
+    pub fn proxy_traffic(&self) -> impl Iterator<Item = &crate::analytics::ProxyTraffic> {
+        // The private failover listener and WireGuard share the client I/O path.
+        matches!(self.source, "Published" | "Docker" | "Secure")
+            .then_some(&self.analytics.proxy_traffic)
+            .into_iter()
+            .chain(self.docker.as_ref().map(|connection| connection.traffic()))
     }
 
     pub fn select(&self, upstream: Option<&str>) {

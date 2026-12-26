@@ -119,14 +119,17 @@ impl Frontend {
         entry: Arc<Entry>,
         transport: Transport,
     ) -> Result<impl Future<Output = ()> + Send + 'static, TcpStream> {
-        let observation = Observation::new(
-            &transport.analytics,
-            self.routing.as_ref().map_or("", |r| r.source),
-        );
+        let source = self.routing.as_ref().map_or("", |r| r.source);
+        let mut observation = Observation::new(&transport.analytics, source);
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
             observation.end(End::Admission);
             return Err(stream);
         };
+        if source == "Docker" {
+            if let Ok(std::net::SocketAddr::V4(peer)) = stream.peer_addr() {
+                observation.docker = transport.docker.open(*peer.ip());
+            }
+        }
         let routing = self.routing.clone();
         Ok(async move {
             let _permit = permit;
@@ -393,6 +396,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Client<'_, S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // HTTP header validation already read these bytes from the client.
         if self.buffered.has_remaining() {
             let count = self.buffered.remaining().min(buf.remaining());
             buf.put_slice(&self.buffered[..count]);
@@ -401,7 +405,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for Client<'_, S> {
         }
         let before = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if buf.filled().len() > before {
+        let read = buf.filled().len() - before;
+        if read > 0 {
+            for traffic in self.observation.proxy_traffic() {
+                traffic.rx_bytes.fetch_add(read as u64, Ordering::Relaxed);
+            }
             *self.last.lock().unwrap() = Instant::now();
         }
         self.observation.client_result(result)
@@ -415,7 +423,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Client<'_, S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+        if let Poll::Ready(Ok(n @ 1..)) = result {
+            for traffic in self.observation.proxy_traffic() {
+                traffic.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
             *self.last.lock().unwrap() = Instant::now();
         }
         self.observation.client_result(result)
@@ -436,20 +447,26 @@ struct Exchange {
 }
 
 async fn serve(
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     entry: &Entry,
     transport: &Transport,
     last: &Mutex<Instant>,
     routing: Option<&Routing>,
     observation: &Observation,
 ) -> End {
-    let head = timeout(SETUP, read_head(&mut tcp))
+    let mut stream = Client {
+        stream: tcp,
+        buffered: Bytes::new(),
+        last,
+        observation,
+    };
+    let head = timeout(SETUP, read_head(&mut stream))
         .await
         .unwrap_or(Err(End::Timeout));
-    let buffered = match head {
+    stream.buffered = match head {
         Ok(buffered) => buffered,
         Err(reason) => {
-            let _ = tcp
+            let _ = stream
                 .write_all(
                     b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                 )
@@ -457,20 +474,15 @@ async fn serve(
             return reason;
         }
     };
-    *last.lock().unwrap() = Instant::now();
     let source = routing.map_or("", |r| r.source);
     let client = if source == "Published" {
-        tcp.peer_addr()
+        stream
+            .stream
+            .peer_addr()
             .ok()
             .map(|addr| transport.analytics.published(addr.ip()))
     } else {
         None
-    };
-    let stream = Client {
-        stream: tcp,
-        buffered,
-        last,
-        observation,
     };
     let (driver, mut drivers) = mpsc::channel(1);
     let exchange = Exchange {
@@ -479,6 +491,10 @@ async fn serve(
     };
     let service = service_fn(|request: Request<Incoming>| async {
         let connect = request.method() == Method::CONNECT;
+        let docker = observation
+            .docker
+            .as_ref()
+            .map(|connection| (connection, connection.request(connect)));
         let host = request.uri().host().unwrap_or_default().to_owned();
         let enabled = routing.filter(|r| r.routes.rules.enabled);
         let profile = enabled.and_then(|r| r.routes.rules.matching(&host));
@@ -503,6 +519,9 @@ async fn serve(
         ))
         .await;
         let received = result.is_ok();
+        if let (Some((connection, sequence)), Ok(_)) = (docker, &result) {
+            connection.routed(sequence, &attempt);
+        }
         let timed_out = matches!(result, Err(Error::Timeout));
         let reply = match result {
             Ok(reply) => reply,
@@ -815,4 +834,46 @@ async fn relay<'a>(
     }
     strip(response.headers_mut()).map_err(|_| Error::Upstream)?;
     Ok(response.map(|body| body.boxed()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proxy_traffic_counts_buffered_and_live_client_bytes_once() {
+        let analytics = Arc::new(crate::analytics::Analytics::default());
+        let last = Mutex::new(Instant::now());
+        for (source, counted) in [
+            ("", 0),
+            ("VPN", 0),
+            ("Published", 1),
+            ("Docker", 2),
+            ("Secure", 3),
+        ] {
+            let observation = Observation::new(&analytics, source);
+            let (stream, mut peer) = tokio::io::duplex(16);
+            let mut client = Client {
+                stream,
+                buffered: Bytes::new(),
+                last: &last,
+                observation: &observation,
+            };
+            peer.write_all(b"ab").await.unwrap();
+            let mut prefix = [0; 2];
+            client.read_exact(&mut prefix).await.unwrap();
+            client.buffered = Bytes::copy_from_slice(&prefix);
+            peer.write_all(b"cde").await.unwrap();
+            let mut received = [0; 5];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"abcde");
+            client.write_all(b"123").await.unwrap();
+            assert_eq!(
+                serde_json::json!(analytics.proxy_traffic),
+                serde_json::json!({"rx_bytes":5*counted, "tx_bytes":3*counted})
+            );
+        }
+        analytics.clear();
+        assert_eq!(serde_json::json!(analytics.proxy_traffic)["rx_bytes"], 15);
+    }
 }

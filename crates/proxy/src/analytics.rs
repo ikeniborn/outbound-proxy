@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     hash::{BuildHasher, RandomState},
     net::IpAddr,
-    sync::Mutex,
+    sync::{atomic::AtomicU64, Mutex},
     time::SystemTime,
 };
 
@@ -165,11 +165,19 @@ fn now() -> u64 {
         .as_secs()
 }
 
+// Process totals survive catalog changes and clearing the route history.
+#[derive(Default, Serialize)]
+pub(crate) struct ProxyTraffic {
+    pub rx_bytes: AtomicU64,
+    pub tx_bytes: AtomicU64,
+}
+
 #[derive(Default)]
 pub(crate) struct Analytics {
     history: Mutex<History>,
     aliases: RandomState,
     pub quality: crate::quality::Quality,
+    pub proxy_traffic: ProxyTraffic,
 }
 
 impl Analytics {

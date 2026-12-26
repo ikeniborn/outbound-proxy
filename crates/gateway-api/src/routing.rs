@@ -84,6 +84,13 @@ impl Routing {
                 .any(|p| !p.disabled && !p.domains.is_empty() && !p.upstreams.is_empty())
     }
 
+    pub fn active_member(&self, name: &str) -> bool {
+        self.enabled
+            && self.profiles.iter().any(|p| {
+                !p.disabled && !p.domains.is_empty() && p.upstreams.iter().any(|u| u == name)
+            })
+    }
+
     pub fn same_routes(&self, other: &Self) -> bool {
         self.enabled == other.enabled
             && self.profiles.len() == other.profiles.len()
@@ -177,6 +184,21 @@ impl Routing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_uses_only_members_of_enabled_profiles_with_domains() {
+        let mut rules = Routing::legacy_vpn(vec!["work".into()]);
+        assert!(rules.active_member("work"));
+        assert!(!rules.active_member("other"));
+        rules.enabled = false;
+        assert!(!rules.active_member("work"));
+        rules.enabled = true;
+        rules.profiles[0].disabled = true;
+        assert!(!rules.active_member("work"));
+        rules.profiles[0].disabled = false;
+        rules.profiles[0].domains.clear();
+        assert!(!rules.active_member("work"));
+    }
 
     #[test]
     fn check_domain_is_a_hostname_independent_of_matching_and_omitted_by_default() {

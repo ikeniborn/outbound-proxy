@@ -37,7 +37,7 @@ sudo docker exec outbound-proxy-proxy-1 outbound-proxy status
 ```
 
 The CLI check waits for validation. A failed operation returns 1. Invalid syntax returns 2.
-Verify the selected name, `running`, `recovery_pending` and `deployment.endpoints`. Test the [published path](../README.md#enable-forwarding).
+Verify `running`, `recovery_pending` and `deployment.endpoints`. With rules off, check the selected name. With rules on, check the matching profile in **Overview**. Test the [published path](../README.md#enable-forwarding).
 A rejected selection leaves the previous route intact. A successful switch can close existing tunnels.
 
 | Operation | Effect |
@@ -46,10 +46,10 @@ A rejected selection leaves the previous route intact. A successful switch can c
 | `add NAME`, `update NAME` | With [domain rules](#configure-routing-profiles) on, supply `--profile PROFILE` when adding. Enter the URI interactively. Leave an update blank to keep the saved URI. |
 | `update NAME --new-name NEW_NAME` | Rename the entry. Submit a blank line at the URI prompt to keep credentials. |
 | `priority NAME POSITION` | Move an entry to a one-based position in the saved order. |
-| `check NAME`, `use NAME`, `remove NAME` | Validate a route, select it or remove a nonselected entry. Select a replacement before removing the current entry. |
-| `enable`, `disable` | Start or stop forwarding and save the boot preference. Preserve the selection and failover preference. |
+| `check NAME`, `use NAME`, `remove NAME` | Validate an upstream, set the standalone selection or remove an entry. Only standalone mode protects the selected entry. |
+| `enable`, `disable` | Start or stop forwarding and save the boot preference. With rules on, activation requires a successful probe of an active profile member. |
 | `docker on`, `docker off` | Set the runtime preference for an authorized [client bridge](container-install.md#docker-clients-and-inventory). |
-| `failover on`, `failover off`, `tick` | Opt into automatic route changes, opt out or run the failover check. |
+| `failover on`, `failover off`, `tick` | Set the standalone failover preference or run its check. The check is suspended while rules are on. |
 | `recover` | Reconcile interrupted catalog activation. Use the host installer for a pending deployment. |
 | `port` | Refused by the container. Change the mapping through the [host installer](container-install.md#change-the-host-port-or-image). |
 
@@ -60,17 +60,24 @@ The panel uses an HTTP-only cookie and a CSRF token. Sessions expire after 1,800
 A new session can evict an older one at the 256-session limit.
 The panel remains available when forwarding is disabled. The upstream list's **Check** buttons queue health measurements without selecting a route.
 
-Use **Overview** for forwarding controls and the first upstream choice per profile. Service status and **Refresh status** remain available across screens.
+Use **Overview** for forwarding controls, the first upstream choice per profile and **Listener settings**. Check the published addresses or local port and automatic failover there.
+Service status and **Refresh status** remain available across screens.
+The status bar shows **HTTP** or **HTTP + HTTPS** for active listeners. A stopped service shows neither. HTTPS requires an active password or device-certificate listener.
 Open **Routing** for profiles and DNS, **Upstreams** for the catalog, and **VPN** for WireGuard devices.
-Open **Access** for [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows changes.
-Open **Settings** for listeners, automatic failover and the Docker bridge. Open **Analytics** for client routes, totals or connection quality.
+Open **Proxy** for [total proxy traffic](#read-proxy-traffic) and [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows login changes.
+Open **Docker** for [bridge access, clients and traffic](#read-docker-client-traffic). Open **Analytics** for client routes, totals or connection quality.
 Use Tab and Enter or Space to switch screens. Changing screens does not apply settings.
 
-In **Upstreams**, each row offers **Check** and **Edit**. **Remove** is available only for entries other than the selected upstream.
-Before enabling forwarding for the first time, choose an upstream in **Overview** and click **Select**.
-With domain rules off, you can use the same controls to switch to another upstream.
-With rules on and a saved selection, the controls disappear. Profiles choose their members automatically.
-To change the global selection without disabling rules, use the [CLI](#add-an-upstream-and-verify-the-route).
+In **Upstreams**, each row offers **Check** and **Edit**. The domain rules determine how to start forwarding and remove entries.
+
+| Domain rules | Start forwarding | Remove an upstream |
+| --- | --- | --- |
+| On | Configure a profile with a domain or `*` and a member. Click **Enable forwarding**. The service tests active members until one passes. | Click **Remove** on any row. You can remove the saved standalone choice without a manual switch. |
+| Off | In **Overview**, choose an upstream, click **Select**, then click **Enable forwarding**. | To remove the selected entry, first select a replacement. Other rows offer **Remove** immediately. |
+
+Review the remaining members before confirming removal. Active sessions can close. The service removes the member's DNS override and preserves the other members' settings.
+An empty profile retains its rules and rejects matching requests. Removing the last catalog entry stops forwarding. Losing the last usable VPN profile requires [stopping WireGuard](#configure-routing-profiles).
+On v0.15.0 the saved selection is still protected in both modes. The profile behavior above applies to builds with profile-based removal.
 
 The separate [profile internet check](#check-internet-for-a-profile) uses the first choice of one active profile.
 
@@ -82,7 +89,7 @@ Select **Show** to request the full HTTPS or VLESS URI. Anyone with local panel 
 Avoid screen sharing and browser network captures. The saved preview is read-only. **Hide**, closing the dialog, hiding the tab or waiting 30 seconds clears it.
 To replace the URI, hide the preview and paste a new value. The button then shows the replacement.
 The saved selection, priority and VPN DNS policy follow the new name. An active VPN route refresh can reconnect device flows.
-A duplicate name rejects the entire edit. Replacing the active URI while forwarding requires a successful check.
+A duplicate name rejects the entire edit. While forwarding, replacing the URI of an active profile member or the selected standalone entry requires a successful check of that entry.
 
 After a change from the CLI or another tab, choose **Refresh status** before selecting or editing an upstream.
 If the panel detects a catalog change when you click **Select**, it reloads the settings without applying your choice.
@@ -120,7 +127,7 @@ New installations start with domain rules off. Published endpoints and Docker cl
 2. Separate domains with commas or new lines. For example, enter `example.org` in **Work**. Select one or more upstreams. Set [Profile DNS](#configure-vpn-dns) in the same editor. Choose **Save profile**.
 3. Save **Regional** separately with `*.ru`. Assign every remaining upstream to a profile. To transfer an upstream, edit its destination profile, select the upstream and confirm the move. A profile without members retains its rules and fails matching requests.
 4. Click **Domain rules off** to turn the rules on. Confirm the change. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Drafts saved while rules are off keep connections open. After a conflict, cancel the edit and select **Refresh profiles** before retrying.
-5. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
+5. If forwarding is stopped, choose **Enable forwarding** in **Overview**. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
 
 | Destination | Route with these rules enabled |
 | --- | --- |
@@ -150,7 +157,7 @@ A rename preserves membership. Removing the last member leaves the rule in place
 The arrows on each profile show catalog priority. Use **Priority** in **Upstreams** to change it.
 With three members, the service tries those without known failures first, in catalog order. It tries the others last.
 A recovered first choice regains priority for new connections. The service does not migrate open streams.
-With one member, there is no backup. A failure cannot select another profile. Global **Automatic failover** controls the selected upstream separately.
+With one member, there is no backup. A failure cannot select another profile. The global **Automatic failover** setting applies only when rules are off.
 
 With rules and forwarding on, check **First choice for new connections** under **Forwarding** or on the profile itself.
 **Overview** shows **Selected upstream** only when domain rules are off.
@@ -160,7 +167,7 @@ The panel refreshes the choice with availability data. It uses the service's cur
 **Retry via** names the first member the service will try. The warning clears when a member recovers and the panel refreshes.
 A failed primary with a usable backup shows the backup as the first choice.
 **No upstream** means the profile has no members. **No data** means a current choice is unavailable.
-VPN DNS uses this order for every matching question. Use **Check upstreams** for all members. Use **Check internet** for the first choice and its exit IP. The global selection still handles automatic failover probes. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
+VPN DNS uses this order for every matching question. Use **Check upstreams** for all members. Use **Check internet** for the first choice and its exit IP. Use [Domain analytics](#read-domain-analytics) to see which upstream handled a connection.
 
 To investigate a failed route or add a failed DIRECT domain to a profile, open [**Analytics → Errors**](#read-domain-analytics).
 
@@ -172,7 +179,11 @@ DIRECT uses permitted public IPv4 TCP from the service. The device still sends t
 
 If an older installation has WireGuard on without a usable profile, startup creates **Default** with `*` and every upstream in catalog order. It keeps existing usable profiles unchanged. Before replacing inactive profiles it saves their rules in the private catalog as `routing-before-generation-<id>.json`. Keep that file private. If the catalog is empty, device traffic stays blocked. Add an upstream, save a profile and enable the rules.
 
-To return published endpoints and Docker clients to the selected upstream, click **Domain rules on**. If WireGuard is on, disabling rules or removing the last usable profile requires confirmation. Cancel to leave both settings unchanged. Confirm to disconnect every device before saving. If the catalog changes during confirmation, refresh the status and review the upstream or profile before retrying. CLI users must stop WireGuard from the panel first. If the save then fails, check both settings before retrying. WireGuard stays off until you enable it again. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
+For compatibility with older versions, the catalog keeps a standalone name while forwarding is on. After removal, the service prefers another member of the same active profile, then another active profile, then any remaining entry. Catalog priority breaks ties. This name does not override domain matches or establish availability.
+
+To turn off rules, click **Domain rules on**. Check the upstream named in the confirmation before switching published endpoints and Docker clients to it. Removing a profile that turns rules off shows the same warning. If no name is saved, choose an upstream in **Overview** before starting forwarding.
+
+If WireGuard is on, disabling rules or removing the last usable profile requires confirmation. Cancel to leave both settings unchanged. Confirm to disconnect every device before saving. If the catalog changes during confirmation, refresh the status and review the upstream or profile before retrying. CLI users must stop WireGuard from the panel first. If the save then fails, check both settings before retrying. WireGuard stays off until you enable it again. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
 
 ## Read domain analytics
 
@@ -244,6 +255,30 @@ The counters use upstream names. Renaming a link can split rows. Reusing a name 
 **No upstream** includes connections that ended before exit selection. **DIRECT** requires an actual direct attempt.
 A connection still open at clear time contributes its result when it ends. Compare similar observation windows before changing priorities.
 
+## Read proxy traffic
+
+Open **Proxy** to see bytes received from clients, bytes sent to clients and their sum since the service started.
+Each value shows the average rate over the last two readings. The panel samples every five seconds while this screen is visible.
+A dash means there is no reliable rate yet. Zero means no bytes moved during the interval.
+
+The totals include published and Docker HTTP streams, including their proxy headers and DIRECT routes, plus authenticated HTTPS tunnel data.
+They exclude TLS setup, HTTPS authentication, internal checks and separate WireGuard traffic.
+Removing an upstream or clearing analytics keeps these totals. Restarting the process resets them.
+
+## Read Docker client traffic
+
+Open **Docker** to check the [configured bridge](container-install.md#docker-clients-and-inventory), its subnet and the proxy address inside the network.
+Check both **Docker bridge access** and the running status before using that address.
+
+The proxy lists each client IP it has seen on the bridge. **Active connections** includes open sockets waiting for a request.
+**Last request** distinguishes HTTP forwarding from CONNECT. **Last route** shows the profile and actual upstream after retries, the global upstream with rules off, or DIRECT.
+A dash means there is no route to report, for example during setup or after a connection failure. The row follows the latest request even if an earlier one finishes later.
+
+The byte totals and rates cover only traffic through this proxy. Direction and sampling match [Proxy](#read-proxy-traffic).
+The service retains up to 500 IPs in memory, evicting the oldest inactive address first. Restarting clears the list.
+If inventory is available, **Refresh status** updates the container names and lists attached containers with no observed requests.
+Names refer to the current inventory. A reused IP can include traffic from its previous owner.
+
 ## Read upstream traffic
 
 The **Traffic** column shows incoming **RX** and outgoing **TX** rates and totals per link.
@@ -251,14 +286,14 @@ Keep the panel visible for two readings, normally 15 seconds apart. Each graph c
 A dash means the panel lacks two reliable samples. Zero means no bytes moved during the interval.
 Hiding the tab, a failed read, a counter decrease or a 30-second gap resets the rate history.
 
-Counters include proxy headers, tunnel data and route checks that use the forwarding stream. DIRECT traffic contributes only to applicable device counters.
+Upstream counters include proxy headers, tunnel data and route checks that use the forwarding stream. DIRECT traffic bypasses upstream counters.
 They exclude outer transport overhead. They measure actual use, including gateway traffic.
 The graphs generate no speed-test traffic. Totals reset after restart, removal or link replacement.
 
 ## Connect one WireGuard device
 
 1. On the host, open [the local panel](http://127.0.0.1:18890/). Reload an older tab after an upgrade.
-2. Check the selected upstream and select **Enable forwarding** if needed. [Configure a routing profile](#configure-routing-profiles) with at least one domain and one upstream. Enable domain rules. Under **WireGuard**, verify the public endpoint and turn the gateway on.
+2. [Configure a routing profile](#configure-routing-profiles) with at least one domain and one upstream. Enable domain rules. Select **Enable forwarding** if needed. Under **WireGuard**, verify the public endpoint and turn the gateway on.
 3. Choose **Add device**. Enter a unique name of 1–64 characters and confirm. Use a separate device record for each client.
 4. In the WireGuard app, scan the QR code or import `outbound.conf` from **Download .conf**. Both contain the same private key.
 5. To display the QR code again, save the file in private storage. Close the dialog and remove unneeded copies securely. Connect with application proxy settings off.
@@ -384,7 +419,7 @@ For active profiles, each automatic or manual availability attempt allows five s
 
 This retry applies only to availability measurements. Client connections, selection, automatic failover and **Check internet** keep their existing deadlines. A real traffic failure can still affect the next connection immediately.
 
-A site outage or a block on automated requests can mark every member unavailable. Check the site's response and DNS before replacing upstreams. The same site and each member’s own DNS apply to individual, bulk and scheduled checks, candidate validation, selection and automatic failover. Each alternate uses its own profile. A failed member cannot borrow another member's result.
+A site outage or a block on automated requests can mark every member unavailable. Check the site's response and DNS before replacing upstreams. Individual, bulk and scheduled checks, URI replacement and forwarding activation use each member's own DNS and profile test site. A failed member cannot borrow another member's result.
 
 **Before downgrading to v0.8.0**, back up the current catalog. Use the newer panel to reset every custom test domain to `example.com`, including drafts. Save and verify the catalog with both versions on a copy. The default is omitted on disk. The old service and backup reader reject the new `check_domain` field.
 
@@ -487,7 +522,7 @@ Monitoring informs profile member selection. The saved global selection stays un
 
 Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
 New entries go last. Reordering preserves the saved selection. With domain rules enabled, it can close active connections.
-Automatic failover controls the global selection for server checks and for proxy traffic with rules off. Domain profiles independently choose among their own members for TCP and DNS.
+Automatic failover controls the global selection with rules off. Enabling rules suspends the scheduler and retains the preference. Domain profiles independently choose among their own members for TCP and DNS.
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.

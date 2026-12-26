@@ -57,7 +57,7 @@ $Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0
    - **HTTPS** uses a link like `https://user:password@proxy.example:443`. Replace the example with your provider's actual URI.
    - **VLESS** supports TCP with TLS, REALITY or REALITY with Vision. Check the [required link parameters](docs/operations.md#use-vless-over-tcp).
 3. Click **Check** in the new row. Wait for **Available**.
-4. Open **Overview**, choose `office` from the list and click **Select**. On v0.5.0, use **Select** in the upstream row. Click **Enable forwarding**.
+4. Open **Overview**. With domain rules off, choose `office` and click **Select**. On v0.5.0, use **Select** in the upstream row. With [active profiles](docs/operations.md#configure-routing-profiles), skip manual selection. Click **Enable forwarding**.
 5. Set the application's HTTP proxy to `http://127.0.0.1:18888`. Use the same address for HTTPS traffic. Keep your existing bypass settings.
 
 Treat provider links as passwords. Keep them out of terminal arguments, logs and screenshots.
@@ -77,7 +77,7 @@ curl.exe -q --noproxy unused.invalid --proxy http://127.0.0.1:18888 --max-time 1
 ```
 
 Expect `200 200`. The first status confirms the CONNECT tunnel. The second confirms the HTTPS response.
-If the test fails, check **Selected upstream**, **Forwarding** and the published port. [Availability](docs/operations.md#read-upstream-availability) and forwarding are separate checks.
+If the test fails, check **Forwarding**, the published port and the matching profile's first choice. With rules off, check **Selected upstream**. [Availability](docs/operations.md#read-upstream-availability) and forwarding are separate checks.
 **Disable forwarding** stops forwarding and leaves the panel available.
 
 ## Manage upstreams
@@ -94,7 +94,8 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Investigate interruptions | Open [**Connection quality**](docs/operations.md#compare-connection-quality) in **Domain analytics**. Compare setup failures, retries and transfer outcomes by input and exit. |
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
 | Change the global selection | With domain rules off, choose another upstream in **Overview** and click **Select**. A route change can close existing connections. |
-| Switch the global selection after an outage | Enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
+| Remove an upstream | With rules on, choose **Remove** on any row. Check the [remaining members and VPN impact](docs/operations.md#open-the-browser-panel). With rules off, select a replacement before removing the selected entry. |
+| Switch the global selection after an outage | With rules off, enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
 | Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
 
 For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. With domain rules off, you can switch back to `office` in **Overview** after it recovers.

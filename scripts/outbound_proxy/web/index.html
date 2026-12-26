@@ -34,6 +34,7 @@
       <div class="panel-bar">
         <div class="service-state">
           <span id="service-dot" aria-hidden="true"></span><strong id="running"></strong>
+          <span id="proxy-listeners" hidden dir="ltr"></span>
           <button id="refresh" type="button">Refresh status</button>
         </div>
         <nav id="navigation" aria-label="Panel sections">
@@ -46,15 +47,16 @@
           <button type="button" id="nav-upstreams" data-view="upstreams">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v6H3z M3 14h18v6H3z M7 7h1 M7 17h1"/></svg>Upstreams</button>
           <button type="button" id="nav-access" data-view="access">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 12a6 6 0 1 0-5-5L2 14v6h6v-3h3v-3z"/><circle cx="15" cy="7" r="1"/></svg>Access</button>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18m-5-5 5 5-5 5M21 16H3m5-5-5 5 5 5"/></svg>Proxy</button>
           <button type="button" id="nav-vpn" data-view="vpn">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5z M9 12l2 2 4-5"/></svg>VPN</button>
           <button type="button" id="nav-settings" data-view="settings">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4 M11 7h10 M3 17h10 M17 17h4 M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg>Settings</button>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4"/></svg>Docker</button>
         </nav>
       </div>
         <p id="pending" class="warning" hidden>Recovery pending. Check the service before changing settings.</p>
-      <section class="card" data-screen="overview">
+      <div data-screen="overview">
+      <section class="card">
         <h2>Forwarding</h2>
         <dl class="summary">
           <div><dt>Configured forwarding</dt><dd id="enabled"></dd></div>
@@ -76,6 +78,21 @@
           <button type="button" id="disable">Disable forwarding</button>
         </div>
       </section>
+      <section class="card">
+        <h2>Listener settings</h2>
+        <div class="settings">
+          <div id="host-listeners" hidden><strong>Published forwarding endpoints</strong><p id="endpoints"></p><small>Change these endpoints with the deployment script.</small></div>
+          <form id="port-form" method="post">
+            <label for="port">Loopback port</label>
+            <div class="port-input"><input type="number" id="port" min="1024" max="65535" required><button type="submit">Save port</button></div>
+          </form>
+          <div class="prefs">
+            <label><input type="checkbox" id="failover"> Automatic failover</label>
+            <small id="failover-note" hidden>Automatic failover applies only with domain rules off. Profiles switch independently.</small>
+          </div>
+        </div>
+      </section>
+      </div>
       <section class="card" id="routing" data-screen="routing" hidden aria-labelledby="routing-heading">
         <div class="section-head">
           <h2 id="routing-heading">Routing profiles</h2>
@@ -169,7 +186,16 @@
           <small id="analytics-help">Updates every 15 seconds while visible. VPN names can be hidden. DNS and health checks are excluded.</small>
         </div>
       </section>
-      <section class="card" id="access" data-screen="access" hidden aria-labelledby="access-heading">
+      <section class="card" id="access" data-screen="access" hidden aria-labelledby="proxy-heading">
+        <div class="section-head">
+          <h2 id="proxy-heading">Proxy traffic</h2>
+          <small>Since service start · Updates every 5 seconds</small>
+        </div>
+        <dl class="summary" id="proxy-traffic">
+          <div><dt>From clients</dt><dd id="proxy-rx">—</dd><dd id="proxy-rx-rate">—</dd></div>
+          <div><dt>To clients</dt><dd id="proxy-tx">—</dd><dd id="proxy-tx-rate">—</dd></div>
+          <div><dt>Total traffic</dt><dd id="proxy-total">—</dd><dd id="proxy-total-rate">—</dd></div>
+        </dl>
         <div class="section-head">
           <h2 id="access-heading">HTTPS password access</h2>
           <button type="button" class="primary" id="access-add" hidden>Add login</button>
@@ -228,36 +254,38 @@
       </div>
       <div data-screen="settings" hidden>
       <section class="card">
-        <h2>Listener settings</h2>
-        <div class="settings">
-          <div id="host-listeners" hidden><strong>Published forwarding endpoints</strong><p id="endpoints"></p><small>Change these endpoints with the deployment script.</small></div>
-          <form id="port-form" method="post">
-            <label for="port">Loopback port</label>
-            <div class="port-input"><input type="number" id="port" min="1024" max="65535" required><button type="submit">Save port</button></div>
-          </form>
-          <div class="prefs">
-            <label><input type="checkbox" id="failover"> Automatic failover</label>
-            <small id="failover-note" hidden>Automatic failover changes the global selection. Profiles switch independently.</small>
-            <label><input type="checkbox" id="docker"> Docker bridge access</label>
-            <small id="docker-unavailable" hidden>Docker bridge access is unavailable on this platform.</small>
-          </div>
+        <div class="section-head">
+          <h2 id="docker-heading">Docker clients</h2>
+          <label><input type="checkbox" id="docker"> Docker bridge access</label>
         </div>
-      </section>
-      <section class="card" id="bridge" hidden>
-        <div class="section-head"><h2>Docker bridge</h2><strong id="bridge-name"></strong></div>
-        <p id="bridge-status"></p>
-        <div id="bridge-details" hidden>
-          <dl class="summary">
+        <small id="docker-unavailable" hidden>Docker bridge access is unavailable on this platform.</small>
+        <div id="bridge" hidden>
+          <dl id="docker-network" class="summary">
+            <div><dt>Docker bridge</dt><dd id="bridge-name"></dd></div>
+            <div><dt>Subnet</dt><dd id="docker-subnet">—</dd></div>
+            <div><dt>HTTP proxy</dt><dd id="docker-endpoint">—</dd></div>
+          </dl>
+          <p id="bridge-status"></p>
+          <dl id="bridge-details" class="summary" hidden>
             <div><dt>Interface</dt><dd id="bridge-interface"></dd></div>
             <div><dt>Link state</dt><dd id="bridge-link"></dd></div>
-            <div><dt>Subnet</dt><dd id="bridge-subnet"></dd></div>
             <div><dt>Gateway</dt><dd id="bridge-gateway"></dd></div>
           </dl>
-          <strong id="member-count"></strong>
-          <div id="member-table" class="table-scroll" hidden><table aria-label="Attached containers">
-            <thead><tr><th scope="col">Container</th><th scope="col">IPv4 address</th></tr></thead>
+          <div class="section-head">
+            <strong id="member-count"></strong>
+            <small>Traffic by IP · Updates every 5 seconds</small>
+          </div>
+          <p id="docker-message" role="status" hidden></p>
+          <div id="member-table" hidden><table aria-labelledby="docker-heading">
+            <thead><tr>
+              <th scope="col">Container</th><th scope="col">IPv4 address</th>
+              <th scope="col">Last request</th><th scope="col">Last route</th><th scope="col">Active connections</th>
+              <th scope="col">From clients</th><th scope="col">To clients</th><th scope="col">Total traffic</th>
+            </tr></thead>
             <tbody id="members"></tbody>
+            <tbody id="docker-rows"></tbody>
           </table></div>
+          <small>Names reflect the last inventory refresh. Traffic stays with the IP if Docker reassigns it.</small>
         </div>
       </section>
       </div>

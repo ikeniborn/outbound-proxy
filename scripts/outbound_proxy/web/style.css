@@ -40,7 +40,9 @@ input[type="checkbox"] { accent-color: var(--accent); width: 1.1rem; height: 1.1
 .section-head, .settings, .dialog-actions, .port-input, #service-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
 .section-head { justify-content: space-between; }
 .panel-bar { position: sticky; top: 0; z-index: 2; background: #eef2f3; padding: .85rem 0; }
-.service-state { display: flex; align-items: center; gap: .55rem; font-size: .92rem; margin-bottom: .75rem; }
+.service-state { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; font-size: .92rem; margin-bottom: .75rem; }
+#proxy-listeners { color: var(--accent); background: white; border: 1px solid var(--border);
+  border-radius: .4rem; padding: .2rem .45rem; font-size: .8rem; font-weight: 600; }
 #refresh { margin-left: auto; padding: .35rem .75rem; }
 #navigation { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .25rem;
   padding: .3rem; border: 1px solid var(--border); background: white; border-radius: .85rem; }
@@ -213,6 +215,18 @@ dialog h2 { margin-bottom: 1rem; }
 #wg-download:hover { background: #0d5141; }
 #wg-download:focus-visible { outline: 3px solid #386e99; outline-offset: 2px; }
 #routing-form textarea { margin-bottom: .4rem; }
+#proxy-traffic { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; margin-top: .75rem;
+  font-variant-numeric: tabular-nums; }
+#proxy-traffic dd { font-size: clamp(.95rem, 3vw, 1.3rem); }
+#proxy-traffic dd:last-child { font-size: .85rem; color: var(--accent); }
+#docker-network { margin-top: .75rem; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#bridge-details { border-top: 0; padding-top: 0; }
+#bridge-status, #docker-message { color: var(--muted); font-size: .9rem; margin-bottom: .75rem; }
+#member-table { font-variant-numeric: tabular-nums; margin-bottom: .8rem; }
+#member-table table { table-layout: fixed; }
+#member-table th, #member-table td { overflow-wrap: anywhere; }
+#member-table small { display: block; color: var(--accent); }
+#member-table td:nth-child(5) { font-weight: 600; }
 #access-message, #access-rows small, #access-dialog small { display: block; color: var(--muted); }
 #access-message { margin-top: .6rem; }
 #access-rows th, #access-issued-to { overflow-wrap: anywhere; }
@@ -231,6 +245,16 @@ dialog h2 { margin-bottom: 1rem; }
   #navigation button:nth-child(n+5) { grid-column: span 4; }
 }
 @media (max-width: 58rem) {
+  #member-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #member-table table, #member-table tbody { display: block; }
+  #member-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem;
+    padding: .8rem 0; border-top: 1px solid var(--border); }
+  #member-table td { border: 0; padding: 0; }
+  #member-table td:first-child { grid-column: span 2; font-weight: 600; }
+  #member-table td:nth-child(4) { grid-row: 3; grid-column: 1 / -1; }
+  #member-table td:nth-child(5) { grid-row: 2; grid-column: 2 / -1; }
+  #member-table td:nth-child(n+3)::before { content: attr(data-label); display: block; color: var(--muted);
+    font-weight: 400; font-size: .8rem; }
   #access-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   #access-table table, #access-rows { display: block; }
   #access-rows tr { display: grid; gap: .35rem; padding: .75rem 0; border-top: 1px solid var(--border); }
@@ -268,6 +292,10 @@ dialog h2 { margin-bottom: 1rem; }
   #wg-devices button { min-height: 2.6rem; margin: 0; }
 }
 @media (max-width: 34rem) {
+  #docker-network, #bridge-details { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; }
+  #docker-network div:last-child { grid-column: 1 / -1; }
+  #member-table td:first-child { grid-column: auto; }
+  #member-table td:nth-child(2) { grid-column: span 2; }
   #editor { padding: .9rem; }
   .wrap { padding-inline: .65rem; }
   header .wrap { gap: .5rem; }
@@ -275,7 +303,9 @@ dialog h2 { margin-bottom: 1rem; }
   #language { font-size: .85rem; padding: .4rem .2rem; }
   .mark { width: 1.8rem; height: 1.8rem; font-size: 1.2rem; }
   .panel-bar { padding-block: .45rem; }
-  .service-state { margin-bottom: .4rem; }
+  .service-state { flex-wrap: nowrap; gap: .4rem; margin-bottom: .4rem; font-size: .85rem; }
+  #proxy-listeners { white-space: nowrap; padding-inline: .35rem; font-size: .75rem; }
+  #refresh { font-size: .82rem; padding-inline: .45rem; }
   #navigation button { font-size: .79rem; gap: .1rem; flex-direction: column; }
   #navigation svg { width: 1rem; height: 1rem; }
   #analytics select, #analytics-filter { flex: 1 1 100%; width: 100%; }
