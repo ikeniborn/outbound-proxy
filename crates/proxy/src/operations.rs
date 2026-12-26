@@ -1151,8 +1151,12 @@ mod tests {
         }
 
         async fn docker_client(&self) -> TcpStream {
+            self.docker_client_from("127.0.1.3:0").await
+        }
+
+        async fn docker_client_from(&self, source: &str) -> TcpStream {
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.1.3:0".parse().unwrap()).unwrap();
+            socket.bind(source.parse().unwrap()).unwrap();
             let bridge = SocketAddr::new("127.0.1.2".parse().unwrap(), self.address.port());
             socket.connect(bridge).await.unwrap()
         }
@@ -1604,7 +1608,14 @@ check_domain: "example.com".into(),
             let rows = serde_json::to_value(f.owner.analytics().rows()).unwrap();
             assert_eq!(rows.as_array().unwrap().len(), 4);
             assert_eq!(rows[0]["source"], "Docker");
-            assert_eq!(f.owner.analytics().clients().len(), 3);
+            assert!(rows[0].get("client").is_none());
+            let details = || serde_json::to_value(f.owner.analytics().clients()).unwrap();
+            let clients = details();
+            assert_eq!(clients.as_array().unwrap().len(), 4);
+            let alias = &clients[0]["client"]["docker"];
+            assert_eq!(alias.as_str().unwrap().len(), 16);
+            assert!(!clients.to_string().contains("127.0.1.3"));
+            assert!(!clients.to_string().contains("192.0.2.11"));
             assert_eq!(rows[0]["profile"], "office");
             assert_eq!(rows[0]["upstream"], "backup");
             assert_eq!(rows[0]["successes"], 1);
@@ -1626,6 +1637,7 @@ check_domain: "example.com".into(),
             let latest = bridge_clients();
             assert_eq!(latest["clients"][0]["method"], "HTTP");
             assert!(latest["clients"][0]["route"].is_null());
+            assert_eq!(&details()[0]["client"]["docker"], alias);
 
             let entries = f.owner.entries();
             {
@@ -1651,6 +1663,13 @@ check_domain: "example.com".into(),
                 bridge_clients()["clients"][0]["rx_bytes"],
                 request.len() + local.len()
             );
+            let mut other = f.docker_client_from("127.0.1.4:0").await;
+            other.write_all(local).await.unwrap();
+            assert!(head(&mut other).await.starts_with("HTTP/1.1 502"));
+            let other_alias = &details()[0]["client"]["docker"];
+            assert!(other_alias.is_string() && other_alias != alias);
+            let totals = serde_json::to_value(f.owner.analytics().rows()).unwrap();
+            assert_eq!(totals[0]["failures"], 2);
             f.owner.shutdown().await;
         })
         .await;

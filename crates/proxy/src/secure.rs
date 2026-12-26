@@ -1,6 +1,6 @@
 //! Dedicated authenticated ingress. No global selection or direct dial.
 use crate::{
-    analytics::Attempt,
+    analytics::{Attempt, Client},
     catalog::parse_uri,
     forward,
     password::Passwords,
@@ -187,7 +187,12 @@ pub(crate) struct Gateway {
 }
 
 impl Gateway {
-    async fn connect(&self, host: &str, observation: &Observation) -> Result<TunnelIo, Error> {
+    async fn connect(
+        &self,
+        host: &str,
+        client: Client,
+        observation: &Observation,
+    ) -> Result<TunnelIo, Error> {
         let profile = self.routes.rules.matching(host).ok_or(Error::Refused)?;
         let candidates = self
             .transport
@@ -217,7 +222,7 @@ impl Gateway {
             self.transport.analytics.record(
                 &Attempt {
                     source: "Secure",
-                    client: None,
+                    client: Some(client),
                     host,
                     profile: Some(profile),
                     upstream: Some(&member.name),
@@ -237,14 +242,14 @@ impl Gateway {
     }
 
     pub async fn session(&self, tcp: TcpStream) -> Result<(), Error> {
-        let (mut client, head) = bounded(SETUP, async {
+        let (mut client, head, device) = bounded(SETUP, async {
             let mut client = self
                 .identity
                 .tls
                 .accept(tcp)
                 .await
                 .map_err(|_| Error::Refused)?;
-            if let Access::Devices(devices) = &self.identity.access {
+            let device = if let Access::Devices(devices) = &self.identity.access {
                 let leaf = client
                     .get_ref()
                     .1
@@ -254,11 +259,14 @@ impl Gateway {
                 if !devices.contains(leaf) {
                     return Err(Error::Refused);
                 }
-            }
+                Some(self.transport.analytics.device(leaf.as_ref()))
+            } else {
+                None
+            };
             let head = forward::read_head(&mut client)
                 .await
                 .map_err(|_| Error::InvalidUri)?;
-            Ok((client, head))
+            Ok((client, head, device))
         })
         .await?;
         let (name, value) = match parse(&head) {
@@ -296,21 +304,27 @@ impl Gateway {
             None
         };
         drop(head);
-        let tunnel = self.tunnel(client, &name);
         if let Some(grant) = &mut grant {
+            let account = self.transport.analytics.account(grant.analytics_id());
             tokio::select! {
                 biased;
                 _ = grant.revoked() => Err(Error::Refused),
-                result = tunnel => result,
+                result = self.tunnel(client, &name, account) => result,
             }
         } else {
-            tunnel.await
+            self.tunnel(client, &name, device.ok_or(Error::Refused)?)
+                .await
         }
     }
 
-    async fn tunnel(&self, mut client: TlsStream<TcpStream>, name: &str) -> Result<(), Error> {
+    async fn tunnel(
+        &self,
+        mut client: TlsStream<TcpStream>,
+        name: &str,
+        identity: Client,
+    ) -> Result<(), Error> {
         let observation = Observation::new(&self.transport.analytics, "Secure");
-        let result = Box::pin(self.connect(name, &observation)).await;
+        let result = Box::pin(self.connect(name, identity, &observation)).await;
         let upstream = match result {
             Ok(stream) => stream,
             Err(error) => {

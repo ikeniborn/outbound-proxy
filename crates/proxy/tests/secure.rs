@@ -112,6 +112,7 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
     let server = listener().await;
     let ca = Ca::new();
     let device = ca.issue("allowed.test");
+    let another = ca.issue("allowed.test");
     let (leaf, key) = ca.issue("127.0.0.4");
     fs::write(root.join("server.pem"), pem("CERTIFICATE", leaf.der())).unwrap();
     fs::write(
@@ -136,7 +137,11 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
     .unwrap();
     assert!(network.enable_secure(std::path::Path::new("")).is_err());
     assert!(network.enable_secure(root).is_err());
-    fs::write(root.join("devices.pem"), pem("CERTIFICATE", device.0.der())).unwrap();
+    fs::write(
+        root.join("devices.pem"),
+        pem("CERTIFICATE", device.0.der()) + &pem("CERTIFICATE", another.0.der()),
+    )
+    .unwrap();
     network.enable_secure(root).unwrap();
     let owner = Owner::new(root.join("catalog"), network.clone(), ca.transport());
     let store = Store::open(root.join("catalog")).unwrap();
@@ -213,6 +218,23 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
         });
         let reply = reply.unwrap();
         assert!(reply.starts_with("HTTP/1.1 200") && reply.ends_with("pinned"));
+        let rows = panel_request(&owner, &ca, "analytics/clients", None).await;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["client"]["device"].as_str().unwrap().len(), 16);
+        assert_eq!(rows[0]["successes"], 1);
+        assert_eq!(rows[0]["failures"], 2);
+        assert!(!rows.to_string().contains("allowed.test"));
+        // A second allowed leaf can carry the same subject.
+        let second = client(&ca, Some(another));
+        let (reply, ()) = tokio::join!(
+            request(&second, "site.test"),
+            dns(&ca, &server, [127, 0, 0, 1])
+        );
+        assert!(reply.unwrap().starts_with("HTTP/1.1 502"));
+        let both = panel_request(&owner, &ca, "analytics/clients", None).await;
+        assert_eq!(both.as_array().unwrap().len(), 2);
+        assert_ne!(both[0]["client"], rows[0]["client"]);
+        assert_eq!(both[1], rows[0]);
     })
     .await;
     owner.shutdown().await;
@@ -297,16 +319,23 @@ async fn password_request(
 }
 
 // Exercise the real session and write paths against the owner serving CONNECT.
-async fn reset_via_panel(owner: &Owner, ca: &Ca) -> String {
+async fn panel_request(
+    owner: &Owner,
+    ca: &Ca,
+    path: &str,
+    body: Option<&str>,
+) -> serde_json::Value {
     use proxy::{control::Service, health::Monitor, panel::Panel};
-    async fn post(
+    async fn request(
         panel: &Panel,
         path: &str,
         auth: &str,
-        body: &str,
+        body: Option<&str>,
     ) -> (String, serde_json::Value) {
         let (mut client, server) = support::pair().await;
-        let request = format!("POST /api/{path} HTTP/1.1\r\nHost: 127.0.0.1:18890\r\nOrigin: http://127.0.0.1:18890\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\n\r\n{body}", body.len());
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let body = body.unwrap_or_default();
+        let request = format!("{method} /api/{path} HTTP/1.1\r\nHost: 127.0.0.1:18890\r\nOrigin: http://127.0.0.1:18890\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\n\r\n{body}", body.len());
         client.write_all(request.as_bytes()).await.unwrap();
         panel.serve(server).await;
         let headers = head(&mut client).await;
@@ -322,7 +351,7 @@ async fn reset_via_panel(owner: &Owner, ca: &Ca) -> String {
         Monitor::new(owner.entries(), ca.transport()),
         worker.abort_handle(),
     );
-    let (headers, session) = post(&panel, "session", "", "{}").await;
+    let (headers, session) = request(&panel, "session", "", Some("{}")).await;
     let cookie = headers
         .split_once("Set-Cookie: ")
         .unwrap()
@@ -334,14 +363,19 @@ async fn reset_via_panel(owner: &Owner, ca: &Ca) -> String {
         "Cookie: {cookie}\r\nX-CSRF-Token: {}\r\n",
         session["csrf"].as_str().unwrap()
     );
-    let (_, reply) = post(
-        &panel,
+    let (_, reply) = request(&panel, path, &auth, body).await;
+    worker.abort();
+    reply
+}
+
+async fn reset_via_panel(owner: &Owner, ca: &Ca) -> String {
+    let reply = panel_request(
+        owner,
+        ca,
         "access",
-        &auth,
-        r#"{"revision":"0","login":"alice","change":{"action":"reset"}}"#,
+        Some(r#"{"revision":"0","login":"alice","change":{"action":"reset"}}"#),
     )
     .await;
-    worker.abort();
     assert_eq!(reply["accounts"][1]["connections"], 1);
     basic("alice", reply["password"].as_str().unwrap())
 }
@@ -484,6 +518,15 @@ async fn password_challenge_and_targeted_revocation() {
         .0
         .starts_with("HTTP/1.1 503"));
     let (mut second, mut second_up) = within(open(other)).await;
+    let rows = panel_request(&owner, &ca, "analytics/clients", None).await;
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["client"]["account"].as_str().unwrap().len(), 16);
+        assert!(row.get("label").is_none());
+        assert_eq!(row["successes"], 1);
+        assert_eq!(row["failures"], 0);
+    }
+    assert_ne!(rows[0]["client"], rows[1]["client"]);
     let rotated = record("alice", "new");
     replace(&[&rotated, &bob]);
     within(async {
@@ -555,6 +598,16 @@ async fn password_challenge_and_targeted_revocation() {
     assert!(owner.run(Action::Boot).await.unwrap().running);
     let (mut first, mut first_up) = within(open(auth.clone())).await;
     let (mut second, mut second_up) = within(open(basic("bob", "second"))).await;
+    let rows = panel_request(&owner, &ca, "analytics/clients", None).await;
+    assert_eq!(rows[0]["label"], "Laptop");
+    assert_eq!(rows[1]["label"], "Phone");
+    for excluded in ["alice", "bob", "127.0.0.", "first", "second"] {
+        assert!(!rows.to_string().contains(excluded));
+    }
+    let totals = panel_request(&owner, &ca, "analytics", None).await;
+    assert_eq!(totals.as_array().unwrap().len(), 1);
+    assert_eq!(totals[0]["successes"], 2);
+    assert!(totals[0].get("label").is_none() && totals[0].get("client").is_none());
     let mut waiting = send_password(&ca, &auth).await;
     let mut provider = within(async {
         let mut stream = ca
@@ -579,6 +632,12 @@ async fn password_challenge_and_targeted_revocation() {
         .0
         .starts_with("HTTP/1.1 407"));
     let _renewed = within(open(replacement)).await;
+    let after = panel_request(&owner, &ca, "analytics/clients", None).await;
+    assert_eq!(after[0]["label"], "Phone");
+    assert_ne!(after[0]["client"], rows[1]["client"]);
+    assert_eq!(after[1], rows[0]);
+    assert_eq!(after[2]["client"], rows[1]["client"]);
+    assert!(after[2].get("label").is_none());
     second_up.write_all(b"b").await.unwrap();
     assert_eq!(within(second.read_u8()).await.unwrap(), b'b');
     owner.shutdown().await;

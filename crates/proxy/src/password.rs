@@ -13,7 +13,10 @@ use std::{
     io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -103,6 +106,7 @@ impl Record {
 struct Account {
     record: Record,
     slots: Arc<Semaphore>,
+    analytics_id: u64,
 }
 
 type Accounts = HashMap<String, Arc<Account>>;
@@ -113,7 +117,18 @@ fn admit(accounts: &mut Accounts, record: Record) -> Result<(), Error> {
         return Err(Error::InvalidSettings);
     }
     let slots = Arc::new(Semaphore::new(record.limit.into()));
-    accounts.insert(record.login.clone(), Arc::new(Account { record, slots }));
+    // publish retains the same Arc for an unchanged grant. Recreated logins
+    // must not inherit the previous grant's route history.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let analytics_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    accounts.insert(
+        record.login.clone(),
+        Arc::new(Account {
+            record,
+            slots,
+            analytics_id,
+        }),
+    );
     Ok(())
 }
 
@@ -148,6 +163,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn analytics_id(&self) -> u64 {
+        self.account.analytics_id
+    }
+
     pub async fn revoked(&mut self) {
         let account = &self.account;
         let withdrawn = self.updates.wait_for(|accounts| {
