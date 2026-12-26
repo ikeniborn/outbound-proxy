@@ -187,8 +187,8 @@ If WireGuard is on, disabling rules or removing the last usable profile requires
 
 ## Read domain analytics
 
-1. Open **Analytics**. **By client** shows VPN and Published attempts. Select a client or search by label and domain.
-2. Select **Domain attempts** for independent route totals across VPN, Published and Docker. Use the search field for a domain, input, profile or upstream.
+1. Open **Analytics**. In **By client**, select a VPN, Published, Docker or HTTPS client. Search by label, temporary ID or domain.
+2. Select **Domain attempts** for independent route totals across all four inputs. Use the search field for a domain, input, profile or upstream.
 3. Compare **Actual exit**, **Success**, **Errors** and **Last seen**. The totals reflect visible rows. Unknown names do not increase the domain count.
 4. Select **Errors** to inspect up to 100 recent routing failures since restart, including VPN DNS failures. Each entry shows the time, input, visible host, profile or DIRECT, and reason. A refused CONNECT shows the response status, such as 429.
 5. For a failed DIRECT domain, choose a profile in the row, review the domain in the editor and save. For a failed profile, check its members and their availability in **Routing**.
@@ -203,14 +203,22 @@ For example, a remote 504 appears as **504 Gateway Timeout**. The phase alone ca
 
 VPN labels show the current device name and its numeric ID. If the device was removed or the gateway is unavailable, use the number.
 Replacing a key on the same device preserves its ID. Recreating a device with the same name assigns a new ID.
-Published labels group connections from the same source address until the proxy restarts. A shared address can represent multiple devices.
+Published and Docker group connections by source address within each input. A shared or reassigned address can represent multiple devices or containers.
+For current bridge addresses and available container names, open **Docker**.
+
+HTTPS groups connections by authenticated account or allowed device certificate. Two accounts behind the same gateway have separate IDs.
+For an active managed account, the panel shows its current label beside the ID. Use a descriptive label without sensitive information.
+An empty label, a label matching the login or an unavailable account list leaves only the temporary ID.
+Renaming a label updates existing rows on refresh. Replacing or withdrawing a grant removes its label from those rows.
+Resetting a password, disconnecting the account or recreating a login starts a separate group on the next successful connection.
+Rejected authentication attempts have no route to report. Restarting clears the reports and changes temporary IDs.
 An unavailable source appears as **Unknown client**. A label cannot identify a person.
 
 The panel refreshes the selected report every 15 seconds while visible. Choose **Refresh** for an immediate update. Screen changes preserve the filter within the session.
 In **Errors**, the panel keeps the focused DIRECT selector in place while the profile list is current. Move focus out of the selector to see new rows on the next refresh.
 The client and route lists can evict different rows. Use **Domain attempts** for the overall picture.
 
-Each row groups a destination name, input (VPN, Published or Docker), profile and actual exit.
+Each row groups a destination name, input, profile and actual exit. **By client** also groups by client ID.
 If setup fails through one upstream and succeeds through a backup, the first row records an error and the backup records a success.
 **DIRECT** identifies an attempt from the service. **No upstream** identifies a failed match to an empty profile.
 **Global selection** identifies traffic with domain rules off. Names reflect each attempt, so renames can produce separate rows.

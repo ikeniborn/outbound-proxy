@@ -10,11 +10,14 @@ use std::{
 
 const LIMIT: usize = 500;
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Client {
     Vpn(u64),
     Published(#[serde(serialize_with = "alias")] u64),
+    Docker(#[serde(serialize_with = "alias")] u64),
+    Account(#[serde(serialize_with = "alias")] u64),
+    Device(#[serde(serialize_with = "alias")] u64),
 }
 
 // Keep all 64 bits when the browser parses JSON.
@@ -34,7 +37,10 @@ pub(crate) struct Attempt<'a> {
 pub(crate) struct Row {
     source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    client: Option<Client>,
+    pub client: Option<Client>,
+    // Only populated on the authenticated response copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     host: String,
     profile: Option<String>,
     upstream: Option<String>,
@@ -96,8 +102,8 @@ impl History {
     fn record(&mut self, attempt: &Attempt<'_>, success: bool, now: u64) {
         self.advance(now);
         Self::add(&mut self.rows, attempt, None, success, now);
-        // Client churn cannot evict aggregate routes. Docker remains aggregate-only.
-        if matches!(attempt.source, "VPN" | "Published") {
+        // Client churn cannot evict aggregate routes.
+        if matches!(attempt.source, "VPN" | "Published" | "Docker" | "Secure") {
             Self::add(&mut self.clients, attempt, attempt.client, success, now);
         }
     }
@@ -127,6 +133,7 @@ impl History {
                 row: Row {
                     source: attempt.source,
                     client,
+                    label: None,
                     host: host.to_ascii_lowercase(),
                     profile: profile.map(str::to_owned),
                     upstream: attempt.upstream.map(str::to_owned),
@@ -184,6 +191,18 @@ impl Analytics {
     // A per-instance random seed groups equal source addresses only for this process.
     pub fn published(&self, ip: IpAddr) -> Client {
         Client::Published(self.aliases.hash_one(ip.to_canonical()))
+    }
+
+    pub fn docker(&self, ip: IpAddr) -> Client {
+        Client::Docker(self.aliases.hash_one(("docker", ip.to_canonical())))
+    }
+
+    pub fn device(&self, leaf: &[u8]) -> Client {
+        Client::Device(self.aliases.hash_one(("device", leaf)))
+    }
+
+    pub fn account(&self, grant: u64) -> Client {
+        Client::Account(self.aliases.hash_one(("password", grant)))
     }
 
     pub fn record(&self, attempt: &Attempt<'_>, success: bool) {

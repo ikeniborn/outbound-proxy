@@ -57,7 +57,7 @@ The device socket verifies the original client over TLS passthrough. The two tru
 The [edge configuration](../crates/installer/src/https/traefik.rs) reserves two exact SNI names and advertises HTTP/1.1 on the password route.
 The proxy gains no Docker access from these settings. The optional inventory helper keeps its existing privilege boundary.
 
-Each listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel reports aggregate attempts under `Secure`.
+Each listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel displays the `Secure` input as HTTPS in the route reports.
 
 ## Optional routing profiles
 
@@ -156,7 +156,7 @@ For an active profile the health worker limits each DNS and HTTPS probe to five 
 | [Availability](operations.md#read-upstream-availability) | The health worker measures each entry at startup, after relevant edits, hourly and on request. Profile members use encrypted DNS and end-to-end HTTPS. Outside profiles, HTTPS measures CONNECT and VLESS probes the site. | Updates the panel and informs profile priority. It preserves the global selection. |
 | Route validation | Selection, activation and the failover scheduler check the member’s profile site or the legacy `example.com` target outside active profiles. | Can reject a candidate or commit a verified replacement. |
 | Profile choices | The authenticated health response uses the live routing snapshot and the same candidate ordering as forwarding. | Shows the first candidate for each active profile, including a retry warning if all members previously failed. |
-| [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes on the VPN, published and Docker paths. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
+| [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes for VPN, Published, Docker and authenticated HTTPS. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
 | [Connection quality](operations.md#compare-connection-quality) | The proxy records retries and terminal outcomes by input and observed exit. | Reports setup and transfer failures independently of routing decisions. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
 | [Proxy traffic](operations.md#read-proxy-traffic) | Two process-wide counters measure client reads and writes for published HTTP, Docker HTTP and authenticated HTTPS tunnels. Authenticated GET `/api/proxy/traffic` returns only `rx_bytes` and `tx_bytes`. | Proxy shows both totals, their sum and rates from consecutive readings. It never polls login records for traffic. |
@@ -168,12 +168,16 @@ A rename keeps the same link counters. Restarting the process, removing an entry
 [Domain analytics](../crates/proxy/src/analytics.rs) uses a shared in-memory list of at most 500 routes ordered by last use.
 Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
 The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
-Authenticated GET `/api/analytics/clients` reads a separate list of up to 500 VPN and Published client routes with the same expiry rules.
-Both lists update under one lock. Eviction from one list leaves the other intact. Within domain analytics, Docker contributes only to the route totals.
+Authenticated GET `/api/analytics/clients` reads a separate list of up to 500 VPN, Published, Docker and Secure client routes with the same expiry rules.
+Both lists update under one lock. Eviction from one list leaves the other intact. The aggregate response omits client IDs and labels.
 The separate Docker table keeps IPs in memory on the proxy. Its latest request records the method and resolved profile and exit without retaining destinations.
 Newer requests supersede earlier ones per IP. A missing route differs from a completed DIRECT request. Live connections keep their counters during eviction.
 VPN uses the admitted device ID. The panel joins names by ID from the authenticated WireGuard status and falls back to numbers.
-Published uses a 64-bit alias from a process-local randomized hash of the TCP peer address. Ports and forwarding headers do not affect it.
+Published and Docker use separate 64-bit aliases for the TCP peer address. Ports and forwarding headers do not affect them.
+For Secure, each attempt carries the alias of the authenticated password grant or the verified device leaf. The edge IP cannot identify these clients.
+The client object uses `published`, `docker`, `account` or `device` for these temporary hexadecimal strings. The process randomizes aliases on startup.
+The panel joins the optional row field `label` to active managed grants only when reading the report. An edit holding the account lock can temporarily hide labels.
+The history retains no account name, label or certificate. A replaced grant has a new identity even when its login is reused.
 Shared addresses and possible hash collisions make the alias unsuitable for authentication or access control.
 The panel polls the selected analytics report only while visible. It persists no analytics data.
 

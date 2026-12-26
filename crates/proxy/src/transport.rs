@@ -544,7 +544,7 @@ mod tests {
             };
             let open = async || {
                 let mut route = crate::analytics::Attempt {
-                    client: None,
+                    client: Some(transport.analytics.docker("192.0.2.1".parse().unwrap())),
                     source: "Docker",
                     host: "example.com",
                     profile: Some(&profile),
@@ -591,6 +591,12 @@ mod tests {
             assert_eq!(rows[0]["successes"], 1);
             assert_eq!(rows[1]["upstream"], "one");
             assert_eq!(rows[1]["failures"], 1);
+            let clients = serde_json::to_value(transport.analytics.clients()).unwrap();
+            assert_eq!(clients.as_array().unwrap().len(), 2);
+            assert!(clients[0]["client"]["docker"].is_string());
+            assert_eq!(clients[0]["client"], clients[1]["client"]);
+            assert_eq!(clients[0]["successes"], 1);
+            assert_eq!(clients[1]["failures"], 1);
             let (result, ()) = tokio::join!(open(), reply(&backup, 403));
             assert!(matches!(
                 result,
