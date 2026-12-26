@@ -3,6 +3,7 @@ mod analytics;
 pub mod bootstrap;
 pub mod catalog;
 pub mod control;
+mod docker;
 pub mod doh;
 pub mod failover;
 pub mod forward;

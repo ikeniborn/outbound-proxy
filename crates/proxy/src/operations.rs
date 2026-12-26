@@ -104,6 +104,8 @@ pub struct View {
     pub upstreams: Vec<Upstream>,
     pub running: bool,
     #[serde(skip)]
+    pub(crate) https_running: bool,
+    #[serde(skip)]
     pub(crate) vpn: Option<CheckRoute>,
     #[serde(skip)]
     pub(crate) dns: Vec<DnsEdit>,
@@ -146,6 +148,7 @@ impl View {
             interval: state.interval,
             upstreams,
             running: routes.running(),
+            https_running: routes.https_running(),
             vpn: routes.check_route(),
             routing: if !recovery_pending {
                 Some(Box::new(RoutingEdit {
@@ -204,6 +207,7 @@ struct Inner {
     root: PathBuf,
     passwords: Option<crate::password::Passwords>,
     vpn_installed: bool,
+    docker_listener: Option<serde_json::Value>,
     vpn_transition: Arc<tokio::sync::Mutex<()>>,
     routes: Mutex<Option<Routes>>,
     schedule: watch::Sender<Schedule>,
@@ -261,6 +265,7 @@ impl Owner {
             root: root.into(),
             passwords: network.passwords(),
             vpn_installed: network.vpn_installed(),
+            docker_listener: network.docker_listener(),
             policy: Arc::new(network.destination_policy()),
             vpn_transition: Arc::default(),
             routes: Mutex::new(Some(Routes::new(network, transport.clone()))),
@@ -339,6 +344,13 @@ impl Owner {
 
     pub(crate) fn analytics(&self) -> &crate::analytics::Analytics {
         &self.0.transport.analytics
+    }
+
+    pub(crate) fn docker_traffic(&self) -> serde_json::Value {
+        serde_json::json!({
+            "listener": self.0.docker_listener,
+            "clients": self.0.transport.docker.rows(),
+        })
     }
 
     pub(crate) fn routing_errors(&self) -> std::collections::VecDeque<serde_json::Value> {
@@ -1138,6 +1150,13 @@ mod tests {
             }
         }
 
+        async fn docker_client(&self) -> TcpStream {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.1.3:0".parse().unwrap()).unwrap();
+            let bridge = SocketAddr::new("127.0.1.2".parse().unwrap(), self.address.port());
+            socket.connect(bridge).await.unwrap()
+        }
+
         async fn tunnel(&self) -> (TcpStream, TlsStream<TcpStream>) {
             self.owner.run(Action::Boot).await.unwrap();
             let mut client = TcpStream::connect(self.address).await.unwrap();
@@ -1378,11 +1397,70 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Requires 93.184.216.34 on loopback in an isolated network namespace"]
+    async fn direct_namespace_docker_reports_the_origin_only_after_connecting() {
+        within(async {
+            let f = office_profile_with_listeners(true).await;
+            let origin = TcpListener::bind("93.184.216.34:0").await.unwrap();
+            let addr = origin.local_addr().unwrap();
+            let mut client = f.docker_client().await;
+            client
+                .write_all(
+                    format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut target = origin.accept().await.unwrap().0;
+            assert!(head(&mut target).await.starts_with("GET / HTTP/1.1"));
+            assert!(f.owner.docker_traffic()["clients"][0]["route"].is_null());
+            target
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+            let seen = f.owner.docker_traffic();
+            assert_eq!(seen["clients"][0]["method"], "HTTP");
+            assert_eq!(
+                seen["clients"][0]["route"],
+                serde_json::json!({"profile":null,"upstream":null})
+            );
+            assert!(!seen.to_string().contains("93.184.216.34"));
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn proxy_traffic_counts_the_admitted_stream_before_header_validation() {
+        within(async {
+            let f = Fixture::with_listeners("127.0.0.2", false).await;
+            f.owner.run(Action::Boot).await.unwrap();
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            let partial = b"GET http://example.org/ HTTP/1.1\r\n";
+            client.write_all(partial).await.unwrap();
+            client.shutdown().await.unwrap();
+            let reply = head(&mut client).await;
+            assert!(reply.starts_with("HTTP/1.1 400"));
+            assert_eq!(
+                serde_json::json!(f.owner.analytics().proxy_traffic),
+                serde_json::json!({"rx_bytes":partial.len(),"tx_bytes":reply.len()})
+            );
+            assert_eq!(f.owner.docker_traffic()["clients"], serde_json::json!([]));
+            f.owner.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn analytics_tracks_the_actual_http_backup_and_direct_without_paths_or_probes() {
         within(async {
             let f = Fixture::with_listeners("127.0.0.2", true).await;
             let (client, peer) = f.tunnel().await;
             drop((client, peer));
+            let traffic = || serde_json::json!(f.owner.analytics().proxy_traffic);
+            let published = traffic();
+            assert!(published["rx_bytes"].as_u64().unwrap() > 0);
+            assert!(published["tx_bytes"].as_u64().unwrap() > 0);
             let original = serde_json::to_value(f.owner.analytics().rows()).unwrap();
             assert_eq!(original[0]["upstream"], "selected");
             assert!(original[0]["profile"].is_null());
@@ -1440,6 +1518,7 @@ check_domain: "example.com".into(),
                 .unwrap();
             let _peer = f.upstream_connect(&f.upstream, "probe.test:443").await;
             assert!(head(&mut probe).await.starts_with("HTTP/1.1 200"));
+            assert_eq!(traffic(), published);
             assert!(f.owner.analytics().rows().is_empty());
             assert!(f.owner.analytics().clients().is_empty());
 
@@ -1496,18 +1575,32 @@ check_domain: "example.com".into(),
             assert_eq!(choices()[0]["upstream"], "backup");
             assert_eq!(choices()[0]["retry"], false);
             // The same domain on the bridge has its own counter and uses the healthy member.
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.1.3:0".parse().unwrap()).unwrap();
-            let bridge = SocketAddr::new("127.0.1.2".parse().unwrap(), f.address.port());
-            let mut docker = socket.connect(bridge).await.unwrap();
-            docker
-                .write_all(
-                    b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            let before_docker = traffic();
+            let bridge_clients = || f.owner.docker_traffic();
+            assert_eq!(bridge_clients()["clients"], serde_json::json!([]));
+            assert_eq!(
+                bridge_clients()["listener"],
+                serde_json::json!({"ip":"127.0.1.2","port":f.address.port(),"subnet":"127.0.1.0/28"})
+            );
+            let mut docker = f.docker_client().await;
+            let request = b"CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\nX-Forwarded-For: 192.0.2.11\r\n\r\n";
+            docker.write_all(request).await.unwrap();
             let _docker_peer = f.upstream_connect(&backup, "api.example.org:443").await;
-            assert!(head(&mut docker).await.starts_with("HTTP/1.1 200"));
+            let response = head(&mut docker).await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            let seen = bridge_clients();
+            assert_eq!(
+                seen["clients"],
+                serde_json::json!([{"ip":"127.0.1.3","active":1,"method":"CONNECT",
+                    "route":{"profile":"office","upstream":"backup"},
+                    "rx_bytes":request.len(),"tx_bytes":response.len()}])
+            );
+            for key in ["rx_bytes", "tx_bytes"] {
+                assert_eq!(
+                    traffic()[key].as_u64().unwrap() - before_docker[key].as_u64().unwrap(),
+                    seen["clients"][0][key]
+                );
+            }
             let rows = serde_json::to_value(f.owner.analytics().rows()).unwrap();
             assert_eq!(rows.as_array().unwrap().len(), 4);
             assert_eq!(rows[0]["source"], "Docker");
@@ -1526,6 +1619,14 @@ check_domain: "example.com".into(),
             assert!(rows[0]["upstream"].is_null());
             assert_eq!(rows[0]["failures"], 1);
 
+            let mut denied = f.docker_client().await;
+            let local = b"GET http://127.0.0.1/ HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            denied.write_all(local).await.unwrap();
+            assert!(head(&mut denied).await.starts_with("HTTP/1.1 502"));
+            let latest = bridge_clients();
+            assert_eq!(latest["clients"][0]["method"], "HTTP");
+            assert!(latest["clients"][0]["route"].is_null());
+
             let entries = f.owner.entries();
             {
                 let entries = entries.borrow();
@@ -1540,14 +1641,28 @@ check_domain: "example.com".into(),
                 f.owner.0.transport.channels.get(&entries[0].entry).observed(true);
                 assert_eq!(choices()[0]["retry"], false);
             }
+            let before_removal = traffic();
+            f.owner.run(Action::Remove("selected".into())).await.unwrap();
+            assert_eq!(traffic(), before_removal);
+            while bridge_clients()["clients"][0]["active"] != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                bridge_clients()["clients"][0]["rx_bytes"],
+                request.len() + local.len()
+            );
             f.owner.shutdown().await;
         })
         .await;
     }
 
     async fn office_profile() -> Fixture {
+        office_profile_with_listeners(false).await
+    }
+
+    async fn office_profile_with_listeners(docker: bool) -> Fixture {
         // The internal 127.0.0.1 listener is reserved for selected-upstream probes.
-        let f = Fixture::with_listeners("127.0.0.2", false).await;
+        let f = Fixture::with_listeners("127.0.0.2", docker).await;
         let view = f.owner.run(Action::Boot).await.unwrap();
         let mut edit = *view.routing.unwrap();
         edit.routing = serde_json::from_value(serde_json::json!({

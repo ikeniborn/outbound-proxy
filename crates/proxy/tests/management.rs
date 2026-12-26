@@ -1225,6 +1225,61 @@ async fn routing_edits_bind_new_upstreams_atomically_and_track_catalog_changes()
 }
 
 #[tokio::test]
+async fn proxy_traffic_is_private_and_the_header_tracks_live_listeners() {
+    let dir = private_dir();
+    let file = dir.path().join("accounts.json");
+    fs::write(&file, r#"{"revision":0,"accounts":[]}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = Fixture::with_accounts(None, Some(dir.path())).await;
+    let auth = server.session().await;
+    let url = "/api/proxy/traffic";
+    server.get(url, "", 403).await;
+    server.get("/api/docker/traffic", "", 403).await;
+    assert_eq!(
+        server.get("/api/docker/traffic", &auth, 200).await.json(),
+        json!({"listener":null,"clients":[]})
+    );
+    assert_eq!(
+        server.get(url, &auth, 200).await.json(),
+        json!({"rx_bytes":0,"tx_bytes":0})
+    );
+    let state = server.get("/api/state", &auth, 200).await;
+    assert!(!state.headers.contains("X-Proxy-Listeners"));
+    // Restore forwarding from disk without probing an external upstream.
+    server
+        .action(
+            r#"{"action":"add","name":"one","uri":"https://test:fixture@one.test"}"#,
+            &auth,
+            200,
+        )
+        .await;
+    for (rules, expected) in [(false, "HTTP"), (true, "HTTP + HTTPS")] {
+        {
+            let store = proxy::store::Store::open(server._dir.path().join("catalog")).unwrap();
+            let mut state = store.load().unwrap();
+            state.selected = Some("one".into());
+            state.enabled = true;
+            state.routing = serde_json::from_value(json!({"enabled":rules,
+                "profiles":[{"name":"all","domains":["*"],"upstreams":["one"]}]}))
+            .unwrap();
+            store.commit(&store.stage(&state).unwrap()).unwrap();
+        }
+        let cli = server.command(r#"{"action":"recover"}"#).await;
+        assert_eq!(cli["running"], true);
+        let state = server.get("/api/state", &auth, 200).await;
+        assert_eq!(state.json(), cli);
+        assert!(state
+            .headers
+            .lines()
+            .any(|line| line == format!("X-Proxy-Listeners: {expected}")));
+        let stopped = server
+            .post("/api/action", r#"{"action":"disable"}"#, &auth, 200)
+            .await;
+        assert!(!stopped.headers.contains("X-Proxy-Listeners"));
+    }
+}
+
+#[tokio::test]
 async fn panel_catalog_responses_identify_the_displayed_generation() {
     let server = Fixture::new(None).await;
     let auth = server.session().await;

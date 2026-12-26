@@ -81,6 +81,7 @@ enum Request {
     Access(Option<crate::password::Edit>, Instant),
     Analytics { clear: bool, expiry: Instant },
     Clients(Instant),
+    Traffic { docker: bool, expiry: Instant },
     Quality { details: bool, expiry: Instant },
     RevealUri(MemberRequest, Instant),
     CompareDns(MemberRequest, Instant),
@@ -229,6 +230,10 @@ impl Panel {
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
             "/api/analytics/clients" => Ok(Request::Clients(self.authenticate(headers)?)),
+            "/api/proxy/traffic" | "/api/docker/traffic" => Ok(Request::Traffic {
+                docker: path == "/api/docker/traffic",
+                expiry: self.authenticate(headers)?,
+            }),
             "/api/access" => Ok(Request::Access(None, self.authenticate(headers)?)),
             "/api/quality" | "/api/quality/details" => Ok(Request::Quality {
                 details: path == "/api/quality/details",
@@ -440,6 +445,16 @@ impl Panel {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Traffic { docker, expiry } => {
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
+                }
+                if docker {
+                    Reply::json(200, self.service.owner.docker_traffic())
+                } else {
+                    Reply::json(200, &self.service.owner.analytics().proxy_traffic)
+                }
+            }
             Request::Clients(expiry) => {
                 if Instant::now() >= expiry {
                     return Reply::error(403, "Request rejected.");
@@ -666,6 +681,13 @@ impl Panel {
                     if let Some(edit) = view.routing {
                         reply.extra_header =
                             format!("X-Catalog-Generation: {}\r\n", edit.generation);
+                    }
+                    if view.running {
+                        reply.extra_header.push_str(if view.https_running {
+                            "X-Proxy-Listeners: HTTP + HTTPS\r\n"
+                        } else {
+                            "X-Proxy-Listeners: HTTP\r\n"
+                        });
                     }
                     reply
                 }

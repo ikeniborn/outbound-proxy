@@ -45,6 +45,7 @@ pub struct Transport {
     tls_connector: TlsConnector,
     pub(crate) channels: Arc<Channels>,
     pub(crate) analytics: Arc<crate::analytics::Analytics>,
+    pub(crate) docker: Arc<crate::docker::Clients>,
     errors: Arc<Mutex<VecDeque<serde_json::Value>>>,
 }
 
@@ -249,6 +250,7 @@ impl Transport {
             tls_connector: TlsConnector::from(Arc::new(config)),
             channels: Arc::default(),
             analytics: Arc::default(),
+            docker: Arc::default(),
             errors: Arc::default(),
         })
     }

@@ -60,10 +60,12 @@ The panel uses an HTTP-only cookie and a CSRF token. Sessions expire after 1,800
 A new session can evict an older one at the 256-session limit.
 The panel remains available when forwarding is disabled. The upstream list's **Check** buttons queue health measurements without selecting a route.
 
-Use **Overview** for forwarding controls and the first upstream choice per profile. Service status and **Refresh status** remain available across screens.
+Use **Overview** for forwarding controls, the first upstream choice per profile and **Listener settings**. Check the published addresses or local port and automatic failover there.
+Service status and **Refresh status** remain available across screens.
+The status bar shows **HTTP** or **HTTP + HTTPS** for active listeners. A stopped service shows neither. HTTPS requires an active password or device-certificate listener.
 Open **Routing** for profiles and DNS, **Upstreams** for the catalog, and **VPN** for WireGuard devices.
-Open **Access** for [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows changes.
-Open **Settings** for listeners, automatic failover and the Docker bridge. Open **Analytics** for client routes, totals or connection quality.
+Open **Proxy** for [total proxy traffic](#read-proxy-traffic) and [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows login changes.
+Open **Docker** for [bridge access, clients and traffic](#read-docker-client-traffic). Open **Analytics** for client routes, totals or connection quality.
 Use Tab and Enter or Space to switch screens. Changing screens does not apply settings.
 
 In **Upstreams**, each row offers **Check** and **Edit**. The domain rules determine how to start forwarding and remove entries.
@@ -253,6 +255,30 @@ The counters use upstream names. Renaming a link can split rows. Reusing a name 
 **No upstream** includes connections that ended before exit selection. **DIRECT** requires an actual direct attempt.
 A connection still open at clear time contributes its result when it ends. Compare similar observation windows before changing priorities.
 
+## Read proxy traffic
+
+Open **Proxy** to see bytes received from clients, bytes sent to clients and their sum since the service started.
+Each value shows the average rate over the last two readings. The panel samples every five seconds while this screen is visible.
+A dash means there is no reliable rate yet. Zero means no bytes moved during the interval.
+
+The totals include published and Docker HTTP streams, including their proxy headers and DIRECT routes, plus authenticated HTTPS tunnel data.
+They exclude TLS setup, HTTPS authentication, internal checks and separate WireGuard traffic.
+Removing an upstream or clearing analytics keeps these totals. Restarting the process resets them.
+
+## Read Docker client traffic
+
+Open **Docker** to check the [configured bridge](container-install.md#docker-clients-and-inventory), its subnet and the proxy address inside the network.
+Check both **Docker bridge access** and the running status before using that address.
+
+The proxy lists each client IP it has seen on the bridge. **Active connections** includes open sockets waiting for a request.
+**Last request** distinguishes HTTP forwarding from CONNECT. **Last route** shows the profile and actual upstream after retries, the global upstream with rules off, or DIRECT.
+A dash means there is no route to report, for example during setup or after a connection failure. The row follows the latest request even if an earlier one finishes later.
+
+The byte totals and rates cover only traffic through this proxy. Direction and sampling match [Proxy](#read-proxy-traffic).
+The service retains up to 500 IPs in memory, evicting the oldest inactive address first. Restarting clears the list.
+If inventory is available, **Refresh status** updates the container names and lists attached containers with no observed requests.
+Names refer to the current inventory. A reused IP can include traffic from its previous owner.
+
 ## Read upstream traffic
 
 The **Traffic** column shows incoming **RX** and outgoing **TX** rates and totals per link.
@@ -260,7 +286,7 @@ Keep the panel visible for two readings, normally 15 seconds apart. Each graph c
 A dash means the panel lacks two reliable samples. Zero means no bytes moved during the interval.
 Hiding the tab, a failed read, a counter decrease or a 30-second gap resets the rate history.
 
-Counters include proxy headers, tunnel data and route checks that use the forwarding stream. DIRECT traffic contributes only to applicable device counters.
+Upstream counters include proxy headers, tunnel data and route checks that use the forwarding stream. DIRECT traffic bypasses upstream counters.
 They exclude outer transport overhead. They measure actual use, including gateway traffic.
 The graphs generate no speed-test traffic. Totals reset after restart, removal or link replacement.
 

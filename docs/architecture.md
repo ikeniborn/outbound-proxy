@@ -119,6 +119,8 @@ Older readers require a valid `selected` name while forwarding is enabled. First
 
 Authenticated `/api/state` and `/api/action` responses that return a catalog view carry its generation in `X-Catalog-Generation`. The JSON format stays unchanged. During pending recovery, the service omits the header. Each removal uses the displayed row's generation. If it is missing or differs from the routing snapshot, the panel asks for a refresh before confirmation.
 
+Running views also carry `X-Proxy-Listeners` from the live HTTP and HTTPS listener tasks. Both HTTPS authentication methods share one label.
+
 ```mermaid
 flowchart TD
     probe["Probe the active listener"] --> failed{"Probe result?"}
@@ -157,6 +159,8 @@ For an active profile the health worker limits each DNS and HTTPS probe to five 
 | [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes on the VPN, published and Docker paths. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
 | [Connection quality](operations.md#compare-connection-quality) | The proxy records retries and terminal outcomes by input and observed exit. | Reports setup and transfer failures independently of routing decisions. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
+| [Proxy traffic](operations.md#read-proxy-traffic) | Two process-wide counters measure client reads and writes for published HTTP, Docker HTTP and authenticated HTTPS tunnels. Authenticated GET `/api/proxy/traffic` returns only `rx_bytes` and `tx_bytes`. | Proxy shows both totals, their sum and rates from consecutive readings. It never polls login records for traffic. |
+| [Docker clients](operations.md#read-docker-client-traffic) | Authenticated GET `/api/docker/traffic` reads the configured listener and up to 500 [bridge peers](../crates/proxy/src/docker.rs). The listener ACL precedes socket address collection. | The browser joins observed IPs to the last optional inventory. Traffic polling never queries the Docker daemon. |
 | [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |
 
 A rename keeps the same link counters. Restarting the process, removing an entry or replacing its link resets the corresponding totals. A hidden panel or a gap in readings can reset the graph while the service continues counting.
@@ -165,7 +169,9 @@ A rename keeps the same link counters. Restarting the process, removing an entry
 Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
 The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
 Authenticated GET `/api/analytics/clients` reads a separate list of up to 500 VPN and Published client routes with the same expiry rules.
-Both lists update under one lock. Eviction from one list leaves the other intact. Docker contributes only to the route totals.
+Both lists update under one lock. Eviction from one list leaves the other intact. Within domain analytics, Docker contributes only to the route totals.
+The separate Docker table keeps IPs in memory on the proxy. Its latest request records the method and resolved profile and exit without retaining destinations.
+Newer requests supersede earlier ones per IP. A missing route differs from a completed DIRECT request. Live connections keep their counters during eviction.
 VPN uses the admitted device ID. The panel joins names by ID from the authenticated WireGuard status and falls back to numbers.
 Published uses a 64-bit alias from a process-local randomized hash of the TCP peer address. Ports and forwarding headers do not affect it.
 Shared addresses and possible hash collisions make the alias unsuitable for authentication or access control.

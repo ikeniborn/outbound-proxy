@@ -15,6 +15,7 @@ function showScreen(next) {
   if (activeScreen === "analytics") domainAnalytics.pause();
   if (activeScreen === "vpn") window.wireguard.leave();
   if (activeScreen === "access") passwordAccess.leave();
+  if (activeScreen === "access" || activeScreen === "settings") clearProxyTraffic();
   if (activeScreen === "routing") routingPanel.clearChecks();
   if (activeScreen === "upstreams") hideUri();
   el("nav-" + activeScreen).removeAttribute("aria-current");
@@ -27,6 +28,7 @@ function showScreen(next) {
   if (document.activeElement !== selected) selected.focus({preventScroll:true});
   window.scrollTo(0, 0);
   restartHealthPoll();
+  if (next === "access" || next === "settings") refreshProxyTraffic();
   if (next === "vpn") window.wireguard.refresh();
   if (next === "access") passwordAccess.load().catch(error => notice(error.message, true));
   if (next === "analytics") domainAnalytics.load();
@@ -124,8 +126,64 @@ function clearUpstreamRates() {
   for (const {traffic} of healthRows) traffic.textContent = "—";
 }
 
+const proxySamples = new Map();
+const proxyInterval = 5000;
+let proxyTimer, proxyRead = 0;
+let inventory = null;
+
+function trafficTotals(data, id, now) {
+  const {rx_bytes: rx, tx_bytes: tx} = data;
+  if (![rx, tx, rx + tx].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error();
+  const last = sampleTraffic(proxySamples, {...data, id}, true, now, proxyInterval).at(-1);
+  return [["rx", rx], ["tx", tx], ["total", rx + tx]].map(([direction, total]) => {
+    const rate = last && (direction === "total" ? last.rx + last.tx : last[direction]);
+    return [direction, total, last ? bytes(rate) + "/s" : "—"];
+  });
+}
+
+function clearProxyTraffic() {
+  ++proxyRead;
+  clearTimeout(proxyTimer);
+  proxySamples.clear();
+  drawDockerTraffic(null);
+  for (const cell of el("proxy-traffic").querySelectorAll("dd")) {
+    cell.textContent = "—";
+    cell.removeAttribute("title");
+  }
+}
+
+async function refreshProxyTraffic() {
+  const docker = activeScreen === "settings" && !el("bridge").hidden;
+  if (!csrf || (!docker && activeScreen !== "access") || document.hidden) return clearProxyTraffic();
+  clearTimeout(proxyTimer);
+  const current = ++proxyRead;
+  try {
+    const data = await request(docker ? "/api/docker/traffic" : "/api/proxy/traffic");
+    if (current !== proxyRead) return;
+    if (docker) {
+      drawDockerTraffic(data);
+    } else {
+      for (const [direction, total, speed] of trafficTotals(data, "proxy", performance.now())) {
+        const cell = el("proxy-" + direction);
+        cell.textContent = bytes(total);
+        cell.title = total + " B";
+        el(cell.id + "-rate").textContent = speed;
+      }
+    }
+  } catch {
+    if (current !== proxyRead) return;
+    clearProxyTraffic();
+    if (docker) {
+      el("docker-message").textContent = t("Client traffic is unavailable.");
+      el("docker-message").hidden = false;
+    }
+  }
+  proxyTimer = setTimeout(refreshProxyTraffic, proxyInterval);
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) clearUpstreamRates();
+  if (activeScreen === "access" || activeScreen === "settings") refreshProxyTraffic();
 });
 
 function notice(text, failed = false) {
@@ -138,6 +196,7 @@ async function request(path, data) {
   const headers = {};
   if (csrf) headers["X-CSRF-Token"] = csrf;
   const options = {method: "GET", headers, credentials: "same-origin", cache: "no-store"};
+  if (path.endsWith("/traffic")) options.signal = AbortSignal.timeout(proxyInterval);
   if (data !== undefined) {
     headers["Content-Type"] = "application/json";
     options.method = "POST";
@@ -149,6 +208,10 @@ async function request(path, data) {
     const wasSignedIn = Boolean(csrf);
     csrf = "";
     clearUpstreamRates();
+    drawBridge(null);
+    clearProxyTraffic();
+    el("proxy-listeners").textContent = "";
+    el("proxy-listeners").hidden = true;
     routingPanel.clearChecks();
     window.wireguard?.reset();
     passwordAccess.leave();
@@ -172,6 +235,7 @@ async function request(path, data) {
   }
   if (path === "/api/state" || path === "/api/action") {
     result.catalogGeneration = response.headers.get("X-Catalog-Generation");
+    result.proxyListeners = response.headers.get("X-Proxy-Listeners");
   }
   return result;
 }
@@ -340,29 +404,73 @@ function showSelection(selected, started) {
 }
 
 function drawBridge(bridge) {
+  inventory = bridge?.status === "present" ? bridge : null;
   el("bridge").hidden = !bridge;
-  el("members").replaceChildren();
+  drawDockerTraffic(null);
+  el("bridge-name").textContent = bridge?.name || "";
+  el("bridge-details").hidden = !inventory;
+  for (const field of ["interface", "link", "gateway"]) {
+    el("bridge-" + field).textContent = inventory?.[field] || "";
+  }
   if (!bridge) return;
-  el("bridge-name").textContent = bridge.name;
   const messages = {
     missing: t("Network has not been created."),
-    unavailable: t("Docker network information is unavailable."),
+    unavailable: t("Container names are unavailable. Showing clients seen by the proxy."),
     conflict: t("The existing network configuration conflicts with the dedicated bridge.")
   };
   el("bridge-status").textContent = messages[bridge.status] || "";
-  el("bridge-details").hidden = bridge.status !== "present";
-  if (bridge.status !== "present") return;
-  for (const field of ["interface", "link", "subnet", "gateway"]) {
-    el("bridge-" + field).textContent = bridge[field];
+  el("bridge-status").hidden = !el("bridge-status").textContent;
+}
+
+function drawDockerTraffic(data) {
+  const listener = data?.listener;
+  el("docker-endpoint").textContent = listener ? "http://" + listener.ip + ":" + listener.port : "—";
+  el("docker-subnet").textContent = listener?.subnet || inventory?.subnet || "—";
+  const peers = new Map(data?.clients.map(client => [client.ip, client]));
+  if (data) {
+    for (const ip of proxySamples.keys()) if (!peers.has(ip)) proxySamples.delete(ip);
   }
-  const count = bridge.members.length;
-  el("member-count").textContent = t("Attached containers") + " (" + count + ")";
-  el("member-table").hidden = count === 0;
-  for (const member of bridge.members) {
-    const row = el("members").insertRow();
-    row.insertCell().textContent = member.name;
-    row.insertCell().textContent = member.ip || t("Unassigned");
+  const members = inventory?.members || [];
+  el("members").replaceChildren();
+  el("docker-rows").replaceChildren();
+  el("members").hidden = !members.length;
+  el("member-table").hidden = !members.length && !peers.size;
+  el("member-count").textContent = inventory ? t("Attached containers") + " (" + members.length + ")"
+    : t("Observed addresses") + (data ? " (" + peers.size + ")" : "");
+  el("docker-message").hidden = !data || peers.size > 0;
+  el("docker-message").textContent = t("No Docker client has connected yet.");
+  const headers = el("member-table").querySelectorAll("th");
+  const now = performance.now();
+  function add(row, ip, name) {
+    const peer = peers.get(ip);
+    const totals = peer && trafficTotals(peer, ip, now);
+    const route = peer?.route;
+    let exit = "—";
+    if (route?.upstream) exit = (route.profile || t("Global selection")) + " → " + route.upstream;
+    else if (route?.upstream === null && route.profile === null) exit = "DIRECT";
+    for (const value of [name, ip, peer?.method || "—", exit, peer?.active ?? (data ? 0 : "—")]) {
+      row.insertCell().textContent = value;
+    }
+    for (let i = 0; i < 3; i++) {
+      const cell = row.insertCell();
+      if (!totals) {
+        cell.textContent = "—";
+        continue;
+      }
+      const [, total, rate] = totals[i];
+      cell.title = total + " B";
+      cell.textContent = bytes(total);
+      const speed = document.createElement("small");
+      speed.textContent = rate;
+      cell.append(speed);
+    }
+    for (const cell of row.cells) cell.dataset.label = headers[cell.cellIndex].textContent;
   }
+  for (const {ip, name} of members) {
+    add(el("members").insertRow(), ip, name);
+    peers.delete(ip);
+  }
+  for (const ip of peers.keys()) add(el("docker-rows").insertRow(), ip, "—");
 }
 
 function draw(state, updatedUpstream) {
@@ -370,6 +478,8 @@ function draw(state, updatedUpstream) {
   el("panel").hidden = false;
   el("running").textContent = state.running === null ? t("Unknown") : state.running ? t("Running") : t("Stopped");
   el("service-dot").classList.toggle("online", state.running);
+  el("proxy-listeners").textContent = state.running ? state.proxyListeners || "" : "";
+  el("proxy-listeners").hidden = !el("proxy-listeners").textContent;
   el("enabled").textContent = state.enabled ? t("Enabled") : t("Disabled");
   el("boot").textContent = state.boot_enabled === null ? t("Unknown") : state.boot_enabled ? t("Enabled") : t("Disabled");
   el("pending").hidden = !state.recovery_pending;
@@ -385,7 +495,7 @@ function draw(state, updatedUpstream) {
   if (state.deployment) {
     el("docker-unavailable").textContent = t("Enable Docker clients in the deployment to use this listener.");
   }
-  drawBridge(state.bridge);
+  drawBridge(state.docker_supported ? state.bridge : null);
   el("empty").hidden = state.upstreams.length !== 0;
   el("catalog").hidden = state.upstreams.length === 0;
   const previous = healthRows.find(row => row.entry.name === state.selected)?.entry;
@@ -403,6 +513,7 @@ function draw(state, updatedUpstream) {
   routingPanel.updateChoices(null);
   checking(false);
   refreshHealth();
+  if (activeScreen === "access" || activeScreen === "settings") refreshProxyTraffic();
   if (activeScreen === "vpn") window.wireguard?.refresh(state, replaced);
   const routing = request("/api/routing");
   if (activeScreen === "analytics" && !el("analytics-view").disabled) domainAnalytics.load(false, routing);
