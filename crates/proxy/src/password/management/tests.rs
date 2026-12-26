@@ -47,6 +47,64 @@ fn header(name: &str, password: &str) -> String {
 }
 
 #[tokio::test]
+async fn client_labels_follow_the_current_grant_without_retaining_login_or_label() {
+    let (_tmp, users) = fixture();
+    let stats = Analytics::default();
+    let create_user = |revision| {
+        users
+            .access(Some(create("alice", revision)), until())
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    let password = create_user(0);
+    let grant = users
+        .authenticate(
+            "127.0.0.1".parse().unwrap(),
+            header("alice", &password).as_bytes(),
+        )
+        .await
+        .unwrap();
+    let client = stats.account(grant.analytics_id());
+    let attempt = crate::analytics::Attempt {
+        source: "Secure",
+        host: "site.test",
+        client: Some(client),
+        profile: None,
+        upstream: Some("first"),
+    };
+    stats.record(&attempt, false);
+    stats.record(&attempt, true);
+    let read = || {
+        let mut rows = stats.clients();
+        users.label_clients(&stats, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].client == Some(client));
+        rows.pop().unwrap().label
+    };
+    assert_eq!(read().as_deref(), Some("Tablet"));
+    let rename = |version, label| {
+        let op = json!({"action":"update","label":label,"expires":null,"limit":1});
+        users
+            .access(Some(edit("alice", version, op)), until())
+            .unwrap();
+    };
+    rename(1, "Phone");
+    assert_eq!(read().as_deref(), Some("Phone"));
+    assert!(stats.clients()[0].label.is_none());
+    rename(2, "Alice");
+    assert_eq!(read(), None);
+    rename(3, "");
+    assert_eq!(read(), None);
+    users
+        .access(Some(edit("alice", 4, json!({"action":"delete"}))), until())
+        .unwrap();
+    assert_eq!(read(), None);
+    let _replacement = create_user(5);
+    assert_eq!(read(), None);
+}
+
+#[tokio::test]
 async fn live_edits_preserve_unrelated_grants_and_replace_only_the_target() {
     let (_tmp, users) = fixture();
     let add = |name, revision| {

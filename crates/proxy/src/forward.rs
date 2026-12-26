@@ -475,14 +475,15 @@ async fn serve(
         }
     };
     let source = routing.map_or("", |r| r.source);
-    let client = if source == "Published" {
-        stream
-            .stream
-            .peer_addr()
-            .ok()
-            .map(|addr| transport.analytics.published(addr.ip()))
-    } else {
-        None
+    let client = match source {
+        "Published" | "Docker" => stream.stream.peer_addr().ok().map(|addr| {
+            if source == "Docker" {
+                transport.analytics.docker(addr.ip())
+            } else {
+                transport.analytics.published(addr.ip())
+            }
+        }),
+        _ => None,
     };
     let (driver, mut drivers) = mpsc::channel(1);
     let exchange = Exchange {

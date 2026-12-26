@@ -1681,12 +1681,18 @@ const domainAnalytics = (() => {
   }
 
   function clientKey(row) {
-    return row.client?.vpn != null ? "vpn-" + row.client.vpn : row.client?.published || "unknown";
+    for (const kind of ["vpn", "account", "device", "docker"]) {
+      if (row.client?.[kind] != null) return kind + "-" + row.client[kind];
+    }
+    return row.client?.published || "unknown-" + row.source;
   }
 
   function clientLabel(row) {
     const id = row.client?.vpn;
     if (id != null) return devices.has(id) ? devices.get(id) + " · VPN #" + id : t("VPN #{0} · unavailable", id);
+    if (row.client?.account) return (row.label ? row.label + " · " : "") + "HTTPS · " + row.client.account;
+    if (row.client?.device) return t("HTTPS (certificate)") + " · " + row.client.device;
+    if (row.client?.docker) return "Docker · " + row.client.docker;
     return row.client?.published ? "Published · " + row.client.published : t("Unknown client");
   }
 
@@ -1707,7 +1713,7 @@ const domainAnalytics = (() => {
     let successes = 0, failures = 0;
     const date = new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle:"short", timeStyle:"medium"});
     for (const row of rows) {
-      const fields = [row.host || t("Unknown name"), t(row.source),
+      const fields = [row.host || t("Unknown name"), row.source === "Secure" ? "HTTPS" : t(row.source),
         row.profile || (row.upstream ? t("Global selection") : "—"),
         row.upstream ? t("Via {0}", row.upstream) : (row.profile ? t("No upstream") : "DIRECT")];
       if (view.value === "clients") {

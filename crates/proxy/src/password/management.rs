@@ -1,6 +1,9 @@
 //! The panel owns one account snapshot. TLS identities and the catalog stay separate.
 use super::{admit, issue, private_input, valid_login, Accounts, Error, Passwords, Record, MAX};
-use crate::store::Directory;
+use crate::{
+    analytics::{Analytics, Client, Row as ClientRow},
+    store::Directory,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -222,6 +225,38 @@ impl Passwords {
 
     pub(crate) fn writable(&self) -> bool {
         self.managed.is_some()
+    }
+
+    pub(crate) fn label_clients(&self, analytics: &Analytics, rows: &mut [ClientRow]) {
+        let Some(managed) = &self.managed else { return };
+        if !rows
+            .iter()
+            .any(|r| matches!(r.client, Some(Client::Account(_))))
+        {
+            return;
+        }
+        // An edit can hold this lock across file I/O. Prefer aliases to blocking the panel.
+        let Ok(current) = managed.current.try_lock() else {
+            return;
+        };
+        let grants = self.accounts.borrow();
+        let mut labels = std::collections::HashMap::new();
+        for entry in &current.snapshot.accounts {
+            let login = &entry.record.login;
+            // Older imports may use the login itself as the default label.
+            if entry.label.is_empty() || entry.label.eq_ignore_ascii_case(login) {
+                continue;
+            }
+            if let Some(grant) = grants.get(login).filter(|a| a.record.active()) {
+                labels.insert(analytics.account(grant.analytics_id), &entry.label);
+            }
+        }
+        for row in rows {
+            row.label = row
+                .client
+                .and_then(|client| labels.get(&client).copied())
+                .cloned();
+        }
     }
 
     // Keep the check and any resulting withdrawal under the same lock as

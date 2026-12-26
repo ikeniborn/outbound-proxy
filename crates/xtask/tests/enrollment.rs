@@ -1317,7 +1317,11 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
       const original = window.fetch;
       const route = {host:"work.test",source:"VPN",profile:"Office",upstream:"first",successes:1,failures:0,last_seen:42};
       const items = [1,3,4].map(vpn=>({...route,client:{vpn}}));
-      items.push({...route, source:"Published", client:{published:"7527f0b0f4987c14"}}, {...route,source:"Published"});
+      const alias = "7527f0b0f4987c14";
+      items.push({...route, source:"Published", client:{published:alias}}, {...route,source:"Published"},
+        {...route, source:"Secure", client:{account:alias}, label:"Phone <img>"},
+        {...route, source:"Secure", client:{device:alias}},
+        {...route, source:"Docker", client:{docker:alias}});
       let status = 200, count = 0, releaseRead;
       window.fetch = async (path,opts) => {
         if (path !== "/api/analytics/clients") return original(path,opts);
@@ -1330,10 +1334,19 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
       const picker = $("#analytics-client");
       const select = key => { picker.value = key; picker.dispatchEvent(new Event("change")); };
       click("#nav-analytics");
-      if (!await until(()=>rows.rows.length===5) || rows.querySelector("img") || !rows.innerText.includes("Tablet · VPN #3")
+      if (!await until(()=>rows.rows.length===8) || rows.querySelector("img") || !rows.innerText.includes("Tablet · VPN #3")
           || !rows.innerText.includes("VPN #4 · unavailable") || !rows.innerText.includes("Unknown client")) return false;
-      select("7527f0b0f4987c14");
-      if (rows.rows.length!==1 || !rows.innerText.includes("Published · 7527f0b0f4987c14")) return false;
+      for (const [prefix, label] of [["", "Published"], ["account-", "Phone <img> · HTTPS"],
+          ["device-", "HTTPS (certificate)"], ["docker-", "Docker"]]) {
+        select(prefix + alias);
+        const expected = label + " · " + alias;
+        if (rows.rows.length!==1 || rows.rows[0].cells[1].textContent!==expected ||
+            picker.selectedOptions[0].textContent!==expected) return false;
+      }
+      select("");
+      $("#analytics-filter").value="phone";
+      $("#analytics-filter").dispatchEvent(new Event("input"));
+      if (rows.rows.length!==1 || !rows.innerText.includes("Phone <img>")) return false;
       select("vpn-3");
       $("#analytics-filter").value="work.test";
       $("#analytics-filter").dispatchEvent(new Event("input"));
