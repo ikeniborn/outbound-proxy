@@ -675,40 +675,10 @@ fn delayed(peer: &Peer, fixture: &Fixture, change: impl FnOnce() -> Result) -> R
     )
 }
 
-fn routes(
-    browser: &crate::browser::Browser,
-    id: &str,
-    peer: &Peer,
-    fixture: &Fixture,
-    p: &mut Value,
-    observer: &Observer,
-) -> Result {
-    let lab = &fixture.1;
-    lab.invalid_upstream.store(true, SeqCst);
-    cli(id, &["add", "invalid", "--profile", "Reserve"], load::THIRD)?;
-    let before = lab.bad_tls.load(SeqCst);
-    let result = command(&["docker", "exec", id, "outbound-proxy", "use", "invalid"]).output()?;
-    require(
-        result.status.code() == Some(1)
-            && lab.bad_tls.load(SeqCst) > before
-            && cli(id, &["status"], "")?["selected"] == "first",
-        "Invalid upstream was not rejected",
-    )?;
-    transfer(Some(peer), "https", "retained", 26443)?;
-    delayed(peer, fixture, || {
-        cli(id, &["use", "second"], "")?;
-        Ok(())
-    })?;
-    // The global selection must not override a profile for TCP or DNS.
-    transfer(Some(peer), "https", "profile-retained", 26443)?;
-    routed_dns(peer, fixture, 26443)?;
-    fixture_route(browser, Some("second"))?;
-    transfer(Some(peer), "https", "switched", 26444)?;
-    p["second_exit"] = 26444.into();
-    routed_dns(peer, fixture, 26444)?;
+// Exercise the global scheduler before the guest enables profiles and WireGuard.
+fn standalone_failover(id: &str, lab: &Origins, p: &mut Value, observer: &Observer) -> Result {
+    cli(id, &["use", "second"], "")?;
     lab.unavailable.store(26444, SeqCst);
-    denied(peer, fixture)?;
-    blocked_dns(peer, fixture, p, "dns_outage_blocked")?;
     require(
         cli(id, &["tick"], "")?["selected"] == "second",
         "Failover changed a route without consent",
@@ -743,7 +713,59 @@ fn routes(
             .output()?,
         "Reset active checks",
     )?;
+    cli(id, &["failover", "off"], "")?;
+    lab.unavailable.store(0, SeqCst);
+    Ok(())
+}
+
+fn routes(
+    browser: &crate::browser::Browser,
+    id: &str,
+    peer: &Peer,
+    fixture: &Fixture,
+    p: &mut Value,
+    observer: &Observer,
+) -> Result {
+    let lab = &fixture.1;
+    lab.invalid_upstream.store(true, SeqCst);
+    cli(id, &["add", "invalid", "--profile", "Reserve"], load::THIRD)?;
+    let before = lab.bad_tls.load(SeqCst);
+    let result = command(&["docker", "exec", id, "outbound-proxy", "use", "invalid"]).output()?;
+    require(
+        result.status.code() == Some(1)
+            && lab.bad_tls.load(SeqCst) > before
+            && cli(id, &["status"], "")?["selected"] == "first",
+        "Invalid upstream was not rejected",
+    )?;
+    transfer(Some(peer), "https", "retained", 26443)?;
+    delayed(peer, fixture, || {
+        cli(id, &["use", "second"], "")?;
+        Ok(())
+    })?;
+    // The global selection must not override a profile for TCP or DNS.
+    transfer(Some(peer), "https", "profile-retained", 26443)?;
+    routed_dns(peer, fixture, 26443)?;
+    fixture_route(browser, Some("second"))?;
+    transfer(Some(peer), "https", "switched", 26444)?;
+    p["second_exit"] = 26444.into();
+    routed_dns(peer, fixture, 26444)?;
+    lab.unavailable.store(26444, SeqCst);
+    denied(peer, fixture)?;
+    blocked_dns(peer, fixture, p, "dns_outage_blocked")?;
+    cli(id, &["failover", "on"], "")?;
+    let tick = cli(id, &["tick"], "")?;
+    require(
+        tick["failover"] == true
+            && tick["selected"] == "second"
+            && observer.counters()?["active_checks"] == 0,
+        "A global failover check ran while profiles were active",
+    )?;
     fixture_route(browser, Some("first"))?;
+    let removed = cli(id, &["remove", "second"], "")?;
+    require(
+        removed["running"] == true && removed["selected"] == "first",
+        "Removing the saved upstream did not preserve the active profile",
+    )?;
     transfer(Some(peer), "https", "alternate", 26443)?;
     routed_dns(peer, fixture, 26443)?;
     cli(id, &["failover", "off"], "")?;
@@ -1112,6 +1134,7 @@ pub(crate) fn connect(image: &str, report: &mut Value) -> Result {
         "Gateway public identity changed",
     )?;
     transfer(None, "https", "gateway-off", 26443)?;
+    standalone_failover(&proxy, &fixture.1, &mut p, &proxy_view)?;
     eprintln!("Enrolling two independent Linux clients");
     let first = enroll(&browser, "One", None)?;
     let second = enroll(&browser, "Two", None)?;

@@ -264,6 +264,15 @@ impl Network {
         self.client.is_some()
     }
 
+    pub(crate) fn docker_listener(&self) -> Option<serde_json::Value> {
+        let client = self.client.as_ref()?;
+        Some(serde_json::json!({
+            "ip": client.ip,
+            "port": self.forward_port,
+            "subnet": client.sources.first()?.to_string(),
+        }))
+    }
+
     pub fn bind_management(&self) -> Result<Management, Error> {
         Ok(Management(
             self.management
@@ -505,6 +514,10 @@ impl Routes {
 
     pub fn running(&self) -> bool {
         self.live.is_some() && !self.accepting.is_empty()
+    }
+
+    pub(crate) fn https_running(&self) -> bool {
+        self.running() && !self.secure_tasks.is_empty()
     }
 
     pub(crate) fn active_profiles(&self) -> Option<Arc<ProfileRoutes>> {

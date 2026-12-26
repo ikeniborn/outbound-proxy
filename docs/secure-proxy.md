@@ -47,7 +47,7 @@ No forwarded header can override the peer address. Behind Traefik, all clients s
 
 ### Issue and revoke passwords
 
-Use these file operations only in the default mode. If you enabled [panel management](#manage-passwords-in-the-panel), use **Access** instead.
+Use these file operations only in the default mode. If you enabled [panel management](#manage-passwords-in-the-panel), use **Proxy** instead.
 
 Use the matching Linux `proxy` binary in a private, unrecorded terminal. Run it outside the service.
 The following example assumes a trusted binary on PATH and a private staging directory on the same filesystem as the account file.
@@ -73,7 +73,7 @@ Choose a unique, case-sensitive login of 1–64 ASCII letters, digits, dots, und
 
 ## Manage passwords in the panel
 
-The private **Access** screen shows whether password access is off, file-managed or panel-managed.
+The private **Proxy** screen shows whether password access is off, file-managed or panel-managed. On v0.15.0 this screen is called **Access**.
 Only the last mode permits edits. Anyone with access to the local panel can issue or revoke logins.
 Keep the panel on the Docker host. Never expose it through the public HTTPS entrance.
 
@@ -112,7 +112,7 @@ services:
           create_host_path: false
 ```
 
-7. Open [the private panel](operations.md#open-the-browser-panel). Confirm the expected logins and limits in **Access**.
+7. Open [the private panel](operations.md#open-the-browser-panel). Confirm the expected logins and limits in **Proxy**.
    Test a retained login and a denied login before reopening inbound access. Forwarding and profile routing still control the listener.
 
 ### Issue and change access

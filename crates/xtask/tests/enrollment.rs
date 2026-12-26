@@ -136,16 +136,19 @@ let errorCode = 0, block = false, release, failGet = 0, reads = 0, lostReply = f
 let checkProfile, stage = "passed", holdReads = false, upstreams = [], docker = false;
 const checks = [], pendingReads = [];
 const panelState = () => Response.json({upstreams, selected:qa.selected, enabled:qa.forwarding,
-  running:qa.forwarding, docker, docker_supported:true});
+  running:qa.forwarding, docker, docker_supported:true, bridge:qa.bridge}, {headers:{"X-Catalog-Generation":qa.generation || "empty",
+    ...(qa.forwarding ? {"X-Proxy-Listeners":qa.listeners || "HTTP"} : {})}});
 window.fetch = async (path, opts) => {
   requests.push(JSON.stringify([path, opts]));
   if (path === "/api/session") return Response.json({csrf:"session"});
   if (path === "/api/state") return panelState();
-  if (path === "/api/routing") return Response.json({generation:qa.generation || "empty",routing:qa.routing || {enabled:false,profiles:[]},
+  if (path === "/api/routing") return Response.json({generation:qa.generation || "empty",selected:qa.selected,routing:qa.routing || {enabled:false,profiles:[]},
     upstreams:upstreams.map(u=>u.name),errors:[]});
-  if (path === "/api/health") return Response.json({generation:qa.generation || "empty",rows:qa.health || [],choices:qa.choices});
+  if (path === "/api/health") return Response.json({generation:qa.routing?.enabled ? qa.generation || "empty" : undefined,rows:qa.health || [],choices:qa.choices});
   if (opts.headers["X-CSRF-Token"] !== "session") throw new Error();
   if (path === "/api/access") return Response.json({mode:"off"});
+  if (path === "/api/proxy/traffic") return Response.json({rx_bytes:0,tx_bytes:0});
+  if (path === "/api/docker/traffic") return Response.json({listener:null,clients:[]});
   if (path === "/api/action" && opts.method === "POST") {
     const change = JSON.parse(opts.body);
     if (change.action === "docker") docker = change.value;
@@ -381,8 +384,8 @@ fn internet_check_tracks_external_selection() -> Result {
           [...row.querySelectorAll('td:last-child button')].filter(b=>b.getClientRects().length)
             .map(b=>b.textContent).join(',')).join('|');
         click('#nav-upstreams');
-        if (actions() !== 'Check,Edit|Check,Edit,Remove'
-            || !$('[aria-label="Remove first"]').disabled) return false;
+        const all = 'Check,Edit,Remove|Check,Edit,Remove';
+        if (actions() !== all || $('[aria-label="Remove first"]').disabled) return false;
         click('#nav-vpn');
         qa.status.enabled=true; qa.route_id='7'; await wireguard.refresh();
         holdReads = true;
@@ -391,9 +394,14 @@ fn internet_check_tracks_external_selection() -> Result {
         holdReads = false; await wireguard.refresh();
         pendingReads.shift()(); await old;
         click('#nav-upstreams');
-        return $('#selected').textContent === 'second' && !checks.length
-          && actions() === 'Check,Edit,Remove|Check,Edit'
-          && !$('[aria-label="Remove first"]').disabled && $('[aria-label="Remove second"]').disabled;
+        if ($('#selected').textContent !== 'second' || checks.length || actions() !== all
+            || $('[aria-label="Remove second"]').disabled) return false;
+        qa.routing.enabled = false;
+        await refresh();
+        if (actions() !== 'Check,Edit,Remove|Check,Edit' || !$('[aria-label="Remove second"]').disabled) return false;
+        qa.selected = 'first';
+        await wireguard.refresh();
+        return actions() === 'Check,Edit|Check,Edit,Remove' && $('[aria-label="Remove first"]').disabled;
     "#,
     )
 }
@@ -404,12 +412,11 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
     let browser = fixture("overview")?;
     check(
         &browser,
-        "Keep selection out of the catalog and let profiles control active routes after setup",
+        "Use active profiles without a global choice and require selection only with rules off",
         r###"
         const original = window.fetch;
         const changes = [];
         window.fetch = async (path,opts) => {
-          if (path === "/api/health" && !qa.routing.enabled) return Response.json({rows:[]});
           if (path !== "/api/action") return original(path,opts);
           const change = JSON.parse(opts.body);
           changes.push(change);
@@ -427,7 +434,14 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
         if (!shown("#upstream-choice") || !select.disabled || !$("#enable").disabled) return false;
         qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
         await refresh();
-        if (!shown("#upstream-choice") || shown("#selected")) return false;
+        if (shown("#upstream-choice") || shown("#selected") || $("#enable").disabled ||
+            !$("#failover").disabled || changes.length) return false;
+        qa.routing.profiles[0].disabled = true;
+        await refresh();
+        if (!$("#enable").disabled) return false;
+        qa.routing.enabled = false;
+        await refresh();
+        if (!shown("#upstream-choice") || !$("#enable").disabled || $("#failover").disabled) return false;
         const choose = async name => {
           choice.value = name;
           choice.dispatchEvent(new Event("change"));
@@ -435,9 +449,7 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
           select.click();
           return await until(()=>!$("#panel").disabled && qa.selected === name);
         };
-        if (!await choose("second") || shown("#upstream-choice") || $("#enable").disabled) return false;
-        qa.routing.enabled = false;
-        await refresh();
+        if (!await choose("second") || $("#enable").disabled) return false;
         if (!shown("#upstream-choice") || choice.value || !select.disabled || !await choose("first")) return false;
         if ($("#selected").textContent !== "first" || changes.length !== 2 ||
             changes.some(c=>c.action !== "use")) return false;
@@ -453,11 +465,12 @@ fn overview_discards_an_initial_choice_completed_in_another_tab() -> Result {
     let browser = fixture("overview")?;
     check(
         &browser,
-        "A stale setup tab must not overwrite the saved selection before or after a health poll",
+        "A stale standalone tab must not change the selection after profiles become active",
         r###"
         upstreams = ["first","second"].map(name=>({name,host:name+".test",port:443}));
-        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
+        qa.routing = {enabled:false,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
         for (const poll of [false,true]) {
+          qa.routing.enabled = false;
           qa.selected = null;
           qa.generation = "setup";
           await refresh();
@@ -465,6 +478,7 @@ fn overview_discards_an_initial_choice_completed_in_another_tab() -> Result {
           choice.value = "second";
           choice.dispatchEvent(new Event("change"));
           if (!shown("#select-upstream") || $("#select-upstream").disabled) return false;
+          qa.routing.enabled = true;
           qa.selected = "first";
           qa.generation = "saved";
           if (poll) {
@@ -1351,6 +1365,158 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn docker_joins_live_peers_with_optional_inventory_and_resets_stale_rates() -> Result {
+    let browser = fixture("overview")?;
+    for width in [1280, 320] {
+        browser.cdp(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":777,"deviceScaleFactor":1,"mobile":false}),
+        )?;
+        check(
+            &browser,
+            "Show Docker peers from the proxy even without a socket and join the inventory by IP",
+            r###"
+        const old=window.fetch;
+        const peer={ip:"172.29.241.5",method:"CONNECT",active:2,rx_bytes:1024,tx_bytes:2048};
+        peer.route={profile:"office",upstream:"backup"};
+        const traffic={listener:{ip:"172.29.241.2",port:18888,subnet:"172.29.241.0/28"},clients:[peer]};
+        let now=1000, samples=0, failure=false, hold;
+        performance.now=()=>now;
+        window.fetch=async (path,opts)=>{
+          if (path!=="/api/docker/traffic") return old(path,opts);
+          if (opts.method!=="GET" || opts.headers["X-CSRF-Token"]!=="session") throw new Error();
+          samples++;
+          if (failure) return Response.json({}, {status:503});
+          if (hold) await new Promise(resolve=>hold=resolve);
+          return Response.json(traffic);
+        };
+        qa.forwarding=docker=true;
+        qa.bridge={status:"unavailable",name:"qa-bridge"};
+        await refresh();
+        if (samples) return false;
+        click("#nav-settings");
+        const observed=()=>$("#docker-rows tr"), rows=()=>document.querySelectorAll("#members tr");
+        if (!await until(observed) || rows().length || !shown("#member-table") ||
+            $("#bridge-name").textContent!=="qa-bridge" || $("#docker-endpoint").textContent!=="http://172.29.241.2:18888" ||
+            $("#docker-subnet").textContent!==traffic.listener.subnet) return false;
+        const cells=row=>Array.from(row.cells,cell=>cell.textContent);
+        if (cells(observed()).slice(1,6).join()!=="172.29.241.5,CONNECT,office → backup,2,1 KiB—") return false;
+        qa.bridge={...qa.bridge,status:"present",interface:"qa0",link:"up",subnet:traffic.listener.subnet,gateway:"172.29.241.1",
+          members:[{name:"idle",ip:"172.29.241.4"},{name:"<svg/onload=bad>",ip:peer.ip}]};
+        peer.rx_bytes+=2048;
+        peer.tx_bytes+=1024;
+        now+=2000;
+        await refresh();
+        if (!await until(()=>rows().length===2 && rows()[1].textContent.includes("1.5 KiB/s")) ||
+            observed() || $("#member-count").textContent!=="Attached containers (2)" || $("#members svg") ||
+            cells(rows()[0]).slice(0,5).join()!=="idle,172.29.241.4,—,—,0" ||
+            cells(rows()[1]).join()!=="<svg/onload=bad>,172.29.241.5,CONNECT,office → backup,2,3 KiB1 KiB/s,3 KiB512 B/s,6 KiB1.5 KiB/s" ||
+            document.documentElement.scrollWidth>innerWidth) return false;
+        for (const [route,expected] of [[{profile:null,upstream:null},"DIRECT"],
+            [{profile:null,upstream:"single"},"Global selection → single"],[null,"—"]]) {
+          peer.route=route;
+          await refreshProxyTraffic();
+          if (cells(rows()[1])[3]!==expected) return false;
+        }
+        failure=true;
+        await refreshProxyTraffic();
+        if (rows().length!==2 || rows()[1].textContent.includes("KiB") || !shown("#docker-message")) return false;
+        failure=false;
+        qa.bridge.members=[];
+        await refresh();
+        if (!await until(observed) || rows().length || observed().textContent.includes("/s")) return false;
+        hold=true;
+        const delayed=refreshProxyTraffic();
+        if (!await until(()=>typeof hold==="function")) return false;
+        click("#nav-overview");
+        hold();
+        await delayed;
+        window.fetch=old;
+        return !observed() && !posts.length;
+    "###,
+        )?;
+    }
+    check(
+        &browser,
+        "Clear Docker identities, listener details and rates when the session expires",
+        r###"
+        const old=window.fetch;
+        const ip="172.29.241.5";
+        qa.bridge.members=[{name:"private-client",ip}];
+        await refresh();
+        let expired=false;
+        window.fetch=(path,opts)=>path!=="/api/docker/traffic" ? old(path,opts) : expired
+          ? Response.json({}, {status:403})
+          : Response.json({listener:{ip:"172.29.241.2",port:18888,subnet:qa.bridge.subnet},
+              clients:[{ip,active:1,method:"HTTP",route:{profile:"site",upstream:"private-route"},rx_bytes:17,tx_bytes:42}]});
+        click("#nav-settings");
+        if (!await until(()=>$("#members").textContent.includes("private-route"))) return false;
+        expired=true;
+        await refreshProxyTraffic();
+        return !csrf && !shown("#panel") && !$("#members tr") && !$("#docker-rows tr") &&
+          !/172\.29\.241|private-client|private-route|qa-bridge|17 B/.test($("#bridge").textContent);
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn proxy_shows_live_listeners_and_aggregate_rates_without_polling_logins() -> Result {
+    let browser = fixture("overview")?;
+    check(
+        &browser,
+        "Show only active listeners and reset traffic samples between visits",
+        r###"
+        const old = window.fetch;
+        let now=1000, counts={rx_bytes:1024,tx_bytes:2048}, accesses=0, samples=0, hold, fail=false;
+        performance.now=()=>now;
+        window.fetch=async (path,opts)=>{
+          if (path==="/api/access") accesses++;
+          if (path!=="/api/proxy/traffic") return old(path,opts);
+          if (opts.method!=="GET" || opts.headers["X-CSRF-Token"]!=="session") throw new Error();
+          samples++;
+          if (fail) return Response.json({}, {status:503});
+          if (hold) await new Promise(resolve=>hold=resolve);
+          return Response.json(counts);
+        };
+        qa.forwarding=true;
+        await refresh();
+        if ($("#proxy-listeners").textContent!=="HTTP" || samples) return false;
+        qa.listeners="HTTP + HTTPS";
+        await refresh();
+        if ($("#proxy-listeners").textContent!==qa.listeners || $("#nav-access").textContent.trim()!=="Proxy") return false;
+        click("#nav-access");
+        const total=()=>$("#proxy-total").textContent, rate=()=>$("#proxy-total-rate").textContent;
+        if (!await until(()=>total()==="3 KiB") || rate()!=="—" || !shown("#access-message")) return false;
+        counts={rx_bytes:3072,tx_bytes:3072};
+        now+=2000;
+        await refreshProxyTraffic();
+        if ($("#proxy-rx").textContent!=="3 KiB" || $("#proxy-tx").textContent!=="3 KiB" ||
+            total()!=="6 KiB" || rate()!=="1.5 KiB/s" || $("#proxy-rx-rate").textContent!=="1 KiB/s" ||
+            $("#proxy-tx-rate").textContent!=="512 B/s" || accesses!==1) return false;
+        now+=2000;
+        await refreshProxyTraffic();
+        if (rate()!=="0 B/s") return false;
+        fail=true;
+        await refreshProxyTraffic();
+        if (total()!=="—" || rate()!=="—") return false;
+        fail=false;
+        hold=true;
+        const delayed=refreshProxyTraffic();
+        if (!await until(()=>typeof hold==="function")) return false;
+        click("#nav-overview");
+        hold();
+        await delayed;
+        if (total()!=="—" || accesses!==1) return false;
+        qa.forwarding=false;
+        await refresh();
+        return !shown("#proxy-listeners") && !$("#proxy-listeners").textContent && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn password_access_handles_stale_changes_and_clears_one_time_credentials() -> Result {
     let browser = fixture("overview")?;
     check(
@@ -1445,6 +1611,8 @@ fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
             "Keep active screen, keyboard focus and viewport across languages",
             r###"
           upstreams=[{name:"first",host:"proxy.test",port:443}];
+          qa.forwarding=true;
+          qa.listeners="HTTP + HTTPS";
           qa.installed=false;
           const previous=window.fetch;
           window.fetch=async (path,opts)=>path==="/api/analytics/clients" ?
@@ -1454,10 +1622,14 @@ fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
             $("#language").value=lang;
             $("#language").dispatchEvent(new Event("change"));
             if (!await until(()=>!$("#panel").disabled)) return false;
+            if ($("#nav-access").textContent.trim()!==(lang==="ru" ? "Прокси" : "Proxy") ||
+                $("#nav-settings").textContent.trim()!=="Docker" || $("#proxy-listeners").textContent!==qa.listeners) return false;
             for (const section of ["analytics","vpn","routing","upstreams","access","settings","overview"]) {
               const button=$("#nav-"+section);
               button.focus();
               button.click();
+              if (shown("#failover")!==(section==="overview") || shown("#port-form")!==(section==="overview") ||
+                  shown("#docker")!==(section==="settings")) return false;
               if (section==="vpn" && !await until(()=>shown("#wg-absent"))) return false;
               if (section==="analytics" && !await until(()=>shown("#analytics-rows td"))) return false;
               if (document.querySelectorAll("[data-screen]:not([hidden])").length!==1 ||
@@ -1861,6 +2033,85 @@ fn profile_editor_saves_its_dns_and_confirms_vpn_shutdown() -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn upstream_removal_rejects_a_replacement_between_state_and_routing_reads() -> Result {
+    let browser = fixture("upstreams")?;
+    check(
+        &browser,
+        "Never confirm an old row with a newer catalog generation",
+        r###"
+        const original = window.fetch, prompts = [], edits = [];
+        upstreams = ["first","other"].map(name=>({name,host:name+".test",port:443}));
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","other"]}]};
+        qa.generation = "old";
+        qa.forwarding = true;
+        window.confirm = text => { prompts.push(text); return true; };
+        window.fetch = async (path,opts) => {
+          if (path === "/api/action") {
+            edits.push(JSON.parse(opts.body));
+            return panelState();
+          }
+          const result = await original(path,opts);
+          if (path === "/api/state" && qa.generation === "old") {
+            upstreams = [{name:"first",host:"replacement.test",port:443}];
+            qa.routing.profiles[0].upstreams = ["first"];
+            qa.generation = "replacement";
+          }
+          return result;
+        };
+        await refresh();
+        if (!$("#upstreams").textContent.includes("first.test")) return false;
+        click('[aria-label="Remove first"]');
+        if (edits.length || prompts.length || !$("#notice").textContent.includes("Refresh status")) return false;
+        await refresh();
+        if (!$("#upstreams").textContent.includes("replacement.test")) return false;
+        click('[aria-label="Remove first"]');
+        return await until(()=>!$("#panel").disabled) && prompts.length === 1 && prompts[0].includes("stop forwarding")
+          && edits.length === 1 && edits[0].name === "first" && edits[0].generation === "replacement";
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn profile_removal_names_the_new_standalone_route_before_switching_modes() -> Result {
+    let browser = fixture("upstreams")?;
+    check(
+        &browser,
+        "Show the current return route and warn before removing the last upstream",
+        r###"
+        const original = window.fetch;
+        const edits = [], prompts = [];
+        upstreams = ["first","other"].map(name=>({name, host:name+".test", port:443}));
+        qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","other"]}]};
+        qa.generation = "before";
+        qa.forwarding = true;
+        window.confirm = text => { prompts.push(text); return prompts.length === 1; };
+        window.fetch = async (path,opts) => {
+          if (path !== "/api/action") return original(path,opts);
+          edits.push(JSON.parse(opts.body));
+          upstreams.shift();
+          qa.routing.profiles[0].upstreams.shift();
+          qa.selected = "other";
+          qa.generation = "after";
+          return panelState();
+        };
+        await refresh();
+        click('[aria-label="Remove first"]');
+        if (!await until(()=>edits.length === 1 && !$("#panel").disabled)) return false;
+        if (edits[0].action !== "remove" || edits[0].generation !== "before" || edits[0].name !== "first") return false;
+        click('[aria-label="Remove other"]');
+        click("#nav-routing");
+        click("#routing-enabled");
+        click('[aria-label="Remove profile All"]');
+        return prompts.length === 4 && prompts[1].includes("stop forwarding")
+          && prompts[2].includes("upstream other") && prompts[3].includes("upstream other")
+          && edits.length === 1 && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
     let browser = fixture("upstreams")?;
     check(
@@ -1869,6 +2120,11 @@ fn upstream_removal_keeps_its_generation_across_confirmed_shutdown() -> Result {
         r###"
       const original=window.fetch;
       upstreams=[{name:"first",host:"one.example",port:443},{name:"next",host:"two.example",port:443}];
+      qa.routing={enabled:true,profiles:[
+        {name:"All",domains:["*"],upstreams:["next"]},
+        {name:"Draft",domains:[],upstreams:["first"]}
+      ]};
+      qa.selected="next";
       qa.status.enabled=true;
       qa.dns_settings=[{generation:"empty"}];
       const removals=[];

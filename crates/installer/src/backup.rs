@@ -102,7 +102,7 @@ impl Drop for Entry {
 #[derive(PartialEq, Eq)]
 pub(crate) struct Evidence {
     pub view: Catalog<Upstream>,
-    pub profile_routing: bool,
+    pub profile_members: Option<Vec<String>>,
     pub credentials: [u8; 32],
     inherited_dns: Option<[u8; 32]>,
     pub(crate) default_profile: Option<[u8; 32]>,
@@ -269,8 +269,15 @@ fn decode(data: &[u8], generation: &str) -> Result<Evidence> {
     if !view.valid() {
         return Err(INVALID);
     }
+    let profile_members = state.routing.enabled.then(|| {
+        view.upstreams
+            .iter()
+            .filter(|entry| state.routing.active_member(&entry.name))
+            .map(|entry| entry.name.clone())
+            .collect()
+    });
     Ok(Evidence {
-        profile_routing: state.routing.enabled,
+        profile_members,
         view,
         credentials,
         inherited_dns,

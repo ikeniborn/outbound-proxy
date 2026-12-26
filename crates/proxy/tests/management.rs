@@ -1225,6 +1225,148 @@ async fn routing_edits_bind_new_upstreams_atomically_and_track_catalog_changes()
 }
 
 #[tokio::test]
+async fn proxy_traffic_is_private_and_the_header_tracks_live_listeners() {
+    let dir = private_dir();
+    let file = dir.path().join("accounts.json");
+    fs::write(&file, r#"{"revision":0,"accounts":[]}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = Fixture::with_accounts(None, Some(dir.path())).await;
+    let auth = server.session().await;
+    let url = "/api/proxy/traffic";
+    server.get(url, "", 403).await;
+    server.get("/api/docker/traffic", "", 403).await;
+    assert_eq!(
+        server.get("/api/docker/traffic", &auth, 200).await.json(),
+        json!({"listener":null,"clients":[]})
+    );
+    assert_eq!(
+        server.get(url, &auth, 200).await.json(),
+        json!({"rx_bytes":0,"tx_bytes":0})
+    );
+    let state = server.get("/api/state", &auth, 200).await;
+    assert!(!state.headers.contains("X-Proxy-Listeners"));
+    // Restore forwarding from disk without probing an external upstream.
+    server
+        .action(
+            r#"{"action":"add","name":"one","uri":"https://test:fixture@one.test"}"#,
+            &auth,
+            200,
+        )
+        .await;
+    for (rules, expected) in [(false, "HTTP"), (true, "HTTP + HTTPS")] {
+        {
+            let store = proxy::store::Store::open(server._dir.path().join("catalog")).unwrap();
+            let mut state = store.load().unwrap();
+            state.selected = Some("one".into());
+            state.enabled = true;
+            state.routing = serde_json::from_value(json!({"enabled":rules,
+                "profiles":[{"name":"all","domains":["*"],"upstreams":["one"]}]}))
+            .unwrap();
+            store.commit(&store.stage(&state).unwrap()).unwrap();
+        }
+        let cli = server.command(r#"{"action":"recover"}"#).await;
+        assert_eq!(cli["running"], true);
+        let state = server.get("/api/state", &auth, 200).await;
+        assert_eq!(state.json(), cli);
+        assert!(state
+            .headers
+            .lines()
+            .any(|line| line == format!("X-Proxy-Listeners: {expected}")));
+        let stopped = server
+            .post("/api/action", r#"{"action":"disable"}"#, &auth, 200)
+            .await;
+        assert!(!stopped.headers.contains("X-Proxy-Listeners"));
+    }
+}
+
+#[tokio::test]
+async fn panel_catalog_responses_identify_the_displayed_generation() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    let generation = |reply: &Reply| {
+        reply
+            .headers
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Catalog-Generation: "))
+            .map(str::to_owned)
+    };
+    assert!(generation(&server.get("/api/state", "", 403).await).is_none());
+    let before = server.get("/api/state", &auth, 200).await;
+    let initial = server.get("/api/routing", &auth, 200).await.json();
+    assert_eq!(json!(generation(&before)), initial["generation"]);
+    assert!(before.json().get("generation").is_none());
+    let add = r#"{"action":"add","name":"old","uri":"https://test:fixture@old.test"}"#;
+    let after = server.post("/api/action", add, &auth, 200).await;
+    let current = server.get("/api/routing", &auth, 200).await.json();
+    assert_ne!(initial["generation"], current["generation"]);
+    assert_eq!(json!(generation(&after)), current["generation"]);
+    assert!(after.json().get("generation").is_none());
+    let remove = json!({"action":"remove","name":"old","generation":generation(&before)});
+    server.action(&remove.to_string(), &auth, 409).await;
+    assert_eq!(server.get("/api/routing", &auth, 200).await.json(), current);
+}
+
+#[tokio::test]
+async fn panel_removes_the_saved_upstream_only_under_current_profile_rules() {
+    let server = Fixture::new(None).await;
+    let auth = server.session().await;
+    for name in ["old", "draft", "other", "keep"] {
+        let add =
+            json!({"action":"add","name":name,"uri":format!("https://test:fixture@{name}.test")});
+        server.action(&add.to_string(), &auth, 200).await;
+    }
+    // Seed a verified legacy selection without contacting an upstream.
+    {
+        let store = proxy::store::Store::open(server._dir.path().join("catalog")).unwrap();
+        let mut state = store.load().unwrap();
+        state.selected = Some("old".into());
+        store.commit(&store.stage(&state).unwrap()).unwrap();
+    }
+    let path = "/api/routing";
+    let before = server.get(path, &auth, 200).await.json();
+    let mut remove = json!({"action":"remove","name":"old","generation":before["generation"]});
+    server.action(&remove.to_string(), &auth, 409).await;
+    let enable = json!({"generation":before["generation"],"routing":{"enabled":true,
+        "profiles":[{"name":"all","domains":["*"],"upstreams":["old","keep"]},
+                    {"name":"work","domains":["work.test"],"upstreams":["other"]},
+                    {"name":"draft","domains":[],"upstreams":["draft"]}]}});
+    server.post(path, &enable.to_string(), &auth, 200).await;
+    server.action(&remove.to_string(), &auth, 409).await;
+    let active = server.get(path, &auth, 200).await.json();
+    assert_eq!(active["selected"], "old");
+    remove["generation"] = active["generation"].clone();
+    server.action(&remove.to_string(), "", 403).await;
+    let result = server.action(&remove.to_string(), &auth, 200).await;
+    assert_eq!(result["enabled"], false);
+    // Keep the same profile when possible, even if a different one has higher priority.
+    assert_eq!(result["selected"], "keep");
+    let current = server.get(path, &auth, 200).await.json();
+    assert_eq!(current["selected"], "keep");
+    assert_eq!(current["upstreams"], json!(["draft", "other", "keep"]));
+    assert_eq!(
+        current["routing"]["profiles"][0]["upstreams"],
+        json!(["keep"])
+    );
+    let mut off = json!({"generation":current["generation"],"routing":current["routing"]});
+    off["routing"]["enabled"] = false.into();
+    remove["name"] = "keep".into();
+    remove["generation"] = current["generation"].clone();
+    let next = server.action(&remove.to_string(), &auth, 200).await;
+    assert_eq!(next["selected"], "other");
+    // A previous confirmation named "keep". It must not activate "other".
+    server.post(path, &off.to_string(), &auth, 409).await;
+    let latest = server.get(path, &auth, 200).await.json();
+    assert_eq!(latest["routing"]["enabled"], true);
+    assert_eq!(latest["selected"], "other");
+    let mut off = json!({"generation":latest["generation"],"routing":latest["routing"]});
+    off["routing"]["enabled"] = false.into();
+    server.post(path, &off.to_string(), &auth, 200).await;
+    remove["name"] = "other".into();
+    remove["generation"] = server.get(path, &auth, 200).await.json()["generation"].clone();
+    server.action(&remove.to_string(), &auth, 409).await;
+}
+
+#[tokio::test]
 async fn a_delayed_remove_cannot_delete_a_replacement_with_the_same_name() {
     let server = Fixture::new(None).await;
     let auth = server.session().await;

@@ -82,7 +82,7 @@ The browser sends the profile name and catalog generation. The service selects t
 It releases both locks before testing DNS and Cloudflare HTTPS. Route retirement cancels the probe.
 The service rechecks the generation and member before reporting the result. The legacy WireGuard API shares the concurrency limit and deadline.
 
-The internal loopback probe always tests the selected upstream. With rules enabled the published HTTPS probe may use DIRECT or a different profile. The installer separately checks the selection and rechecks the committed generation.
+The internal loopback listener retains the standalone route for legacy probes. With rules enabled, a published HTTPS probe can use DIRECT. The installer also checks members of enabled profiles with domains in catalog order until one passes. It rejects a deployment if all candidates fail or the published probe fails. It rechecks the committed generation.
 
 ## Listeners and management
 
@@ -111,7 +111,15 @@ The [managed MiniPC](legacy-minipc.md) has its own Compose override, external vo
 
 The [catalog](../crates/proxy/src/catalog.rs) stores entries in priority order and records the selected name separately. An entry's position is its priority, so two entries cannot tie. Reordering changes the next search and refreshes active domain routes.
 
-A rename updates the selected name when necessary. Leaving the URI blank preserves the credentials and per-entry DNS settings. Replacing the active URI during forwarding requires a successful probe.
+A rename updates the selected name when necessary. Leaving the URI blank preserves the credentials and per-entry DNS settings. During forwarding, an edited URI must pass its own probe if it belongs to an active profile or the selected standalone entry.
+
+With rules on, forwarding activation probes eligible profile members using their own DNS and test domains. It prefers members without known failures and preserves catalog priority within each group. One success permits activation. The operation checks the original generation again before publication.
+
+Older readers require a valid `selected` name while forwarding is enabled. First activation without a name stores the first passing member. Removing that entry stores another member of the same active profile, then a member of another active profile, then any remaining entry, in catalog order. Removing the last entry stops forwarding. The journal commits the reference, membership and member DNS changes together. The panel reads the return route and generation together from `/api/routing`.
+
+Authenticated `/api/state` and `/api/action` responses that return a catalog view carry its generation in `X-Catalog-Generation`. The JSON format stays unchanged. During pending recovery, the service omits the header. Each removal uses the displayed row's generation. If it is missing or differs from the routing snapshot, the panel asks for a refresh before confirmation.
+
+Running views also carry `X-Proxy-Listeners` from the live HTTP and HTTPS listener tasks. Both HTTPS authentication methods share one label.
 
 ```mermaid
 flowchart TD
@@ -126,9 +134,9 @@ flowchart TD
     fresh -->|Yes| commit["Activate the verified route"]
 ```
 
-The [scheduler](../crates/proxy/src/failover.rs) is opt-in. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
+The [scheduler](../crates/proxy/src/failover.rs) is opt-in. It suspends global failover while domain rules are on and preserves the preference. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
 
-The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. Each candidate uses its own active profile DNS and check domain. VPN devices use the matching profile policy. For controls and examples, see [automatic failover](operations.md#automatic-failover).
+The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. Each active profile independently orders its members for TCP and VPN DNS. For controls and examples, see [automatic failover](operations.md#automatic-failover).
 
 ## Measurements and traffic
 
@@ -139,7 +147,7 @@ When Linux reports no IPv6 address outside loopback in `/proc/net/if_inet6`, the
 This prevents a lost AAAA reply from delaying a usable A record. An unreadable interface list or another IPv6 address preserves system address selection.
 Each lookup checks the current namespace. The service tries the returned addresses in order and keeps the original TLS name.
 
-The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with its effective DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. The active failover check sends this CONNECT through the private listener. Other checks use the member directly. Neither path applies domain rules again or follows redirects.
+The [availability check](operations.md#check-profile-upstream-availability) pins each attempt to one upstream. It resolves the test name through that member with its effective DNS policy. It accepts A records only for the question name or its validated CNAME chain. The deployment policy filters addresses before numeric CONNECT. TLS and HTTP keep the original name. Profile checks use the member directly without applying domain rules again or following redirects. With rules off, automatic failover tests the current upstream through the private listener.
 
 For an active profile the health worker limits each DNS and HTTPS probe to five seconds. The resolver divides this budget equally among the configured DNS addresses. The outer deadline also covers HTTPS. On the first failure the worker schedules one retry for the same target after three seconds. Other targets can run during the delay. Only the final result updates the measurement and member priority. Replacing or removing the target discards the pending retry.
 
@@ -151,6 +159,8 @@ For an active profile the health worker limits each DNS and HTTPS probe to five 
 | [Domain analytics](operations.md#read-domain-analytics) | The proxy records individual setup outcomes on the VPN, published and Docker paths. A retry records the preceding failure. | Shows attempts by destination, input, profile and actual exit. DNS and private probes are excluded. |
 | [Connection quality](operations.md#compare-connection-quality) | The proxy records retries and terminal outcomes by input and observed exit. | Reports setup and transfer failures independently of routing decisions. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
+| [Proxy traffic](operations.md#read-proxy-traffic) | Two process-wide counters measure client reads and writes for published HTTP, Docker HTTP and authenticated HTTPS tunnels. Authenticated GET `/api/proxy/traffic` returns only `rx_bytes` and `tx_bytes`. | Proxy shows both totals, their sum and rates from consecutive readings. It never polls login records for traffic. |
+| [Docker clients](operations.md#read-docker-client-traffic) | Authenticated GET `/api/docker/traffic` reads the configured listener and up to 500 [bridge peers](../crates/proxy/src/docker.rs). The listener ACL precedes socket address collection. | The browser joins observed IPs to the last optional inventory. Traffic polling never queries the Docker daemon. |
 | [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |
 
 A rename keeps the same link counters. Restarting the process, removing an entry or replacing its link resets the corresponding totals. A hidden panel or a gap in readings can reset the graph while the service continues counting.
@@ -159,7 +169,9 @@ A rename keeps the same link counters. Restarting the process, removing an entry
 Per-minute counters expire after 24 hours on reads, writes and an idle timer. A clock rollback across a minute boundary clears the list.
 The authenticated panel reads a summary through GET `/api/analytics`. An explicit same-origin POST with `{"clear":true}` clears it independently of routing errors.
 Authenticated GET `/api/analytics/clients` reads a separate list of up to 500 VPN and Published client routes with the same expiry rules.
-Both lists update under one lock. Eviction from one list leaves the other intact. Docker contributes only to the route totals.
+Both lists update under one lock. Eviction from one list leaves the other intact. Within domain analytics, Docker contributes only to the route totals.
+The separate Docker table keeps IPs in memory on the proxy. Its latest request records the method and resolved profile and exit without retaining destinations.
+Newer requests supersede earlier ones per IP. A missing route differs from a completed DIRECT request. Live connections keep their counters during eviction.
 VPN uses the admitted device ID. The panel joins names by ID from the authenticated WireGuard status and falls back to numbers.
 Published uses a 64-bit alias from a process-local randomized hash of the TCP peer address. Ports and forwarding headers do not affect it.
 Shared addresses and possible hash collisions make the alias unsuitable for authentication or access control.
