@@ -161,7 +161,7 @@ dialog h2 { margin-bottom: 1rem; }
 #routing-assignments label { display: flex; align-items: center; gap: .5rem; padding: .35rem; margin: 0; cursor: pointer; }
 #routing-assignments label:hover { background: #ebf4f1; }
 #routing-assignments input { margin: 0; flex-shrink: 0; }
-#editor-profile, #routing-form textarea, #profile-dns select { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
+#editor-profile, #routing-form textarea, #country-picker, #profile-dns select { width: 100%; font: inherit; padding: .5rem; border: 1px solid #95a7af;
   border-radius: .4rem; margin-bottom: 1rem; color: inherit; background: white; }
 #routing-form textarea { resize: vertical; margin: 0; }
 #profile-dns .dns-block { display: flex; align-items: center; gap: .5rem; margin-top: .65rem; }

@@ -27,7 +27,15 @@ async fn serve(network: Network, channel: Option<UnixStream>) -> Result<(), Erro
     let mut interrupt = signal(SignalKind::interrupt())?;
     let management = network.bind_management()?;
     let cli = bootstrap::bind_control(Path::new(CONTROL))?;
-    let transport = Transport::system()?;
+    let mut transport = Transport::system()?;
+    if transport
+        .load_geoip(Path::new("/run/op-geoip/GeoLite2-Country.mmdb"))
+        .is_err()
+    {
+        eprintln!(
+            "Cannot load GeoLite2 Country. Requests requiring country rules will be refused."
+        );
+    }
     let owner = Owner::new(STATE, network, transport.clone());
     if owner.run(Action::Boot).await.is_err() {
         eprintln!("Forwarding startup failed. Inspect the local panel.");

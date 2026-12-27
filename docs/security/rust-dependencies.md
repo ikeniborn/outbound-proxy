@@ -1,5 +1,13 @@
 # Rust dependency review
 
+## GeoLite2 Country on 2026-12-27
+
+The proxy uses [maxminddb 0.34.1](https://docs.rs/maxminddb/0.34.1/maxminddb/) with default features.
+It reads a bounded local snapshot and verifies the database before use. Memory mapping and unsafe string decoding stay off.
+The lockfile adds only this package. The proxy also uses the existing ipnetwork and thiserror 2 dependencies.
+The [notices](rust-notices.txt) include the ISC license. The database is a separate site input.
+The tests use a synthetic three-network [MMDB fixture](../../crates/proxy/tests/support/country.b64) with no MaxMind records.
+
 ## Selection on 2026-12-16
 
 The workspace uses Cargo resolver 2 and Rust 1.96.1. The default minimum Rust version is 1.88. The gateway requires 1.95.

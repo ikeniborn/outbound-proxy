@@ -582,6 +582,8 @@ impl Panel {
                     data["upstreams"] =
                         json!(view.upstreams.iter().map(|u| &u.name).collect::<Vec<_>>());
                     data["errors"] = json!(self.service.owner.routing_errors());
+                    data["geoip_epoch"] = json!(self.service.owner.geoip_epoch());
+                    data["country_codes"] = json!(gateway_api::country_codes().collect::<Vec<_>>());
                     Reply::json(200, data)
                 }
                 _ => Reply::error(503, "Routing settings unavailable. Check recovery status."),
@@ -596,12 +598,15 @@ impl Panel {
                     Err(crate::Error::GatewayUnavailable) => {
                         Reply::error(503, &crate::Error::GatewayUnavailable.to_string())
                     }
+                    Err(crate::Error::GeoipUnavailable) => {
+                        Reply::error(503, &crate::Error::GeoipUnavailable.to_string())
+                    }
                     Err(crate::Error::InvalidDns) => {
                         Reply::error(400, &crate::Error::InvalidDns.to_string())
                     }
                     Err(crate::Error::InvalidSettings) => Reply::error(
                         400,
-                        "Check profile names, overlapping domains and upstream membership.",
+                        "Check profile names, domains, countries, public subnets and upstream membership. Manual subnets must not overlap.",
                     ),
                     Err(crate::Error::InvalidGeneration) => {
                         Reply::error(409, "Settings changed. Reopen routing profiles.")

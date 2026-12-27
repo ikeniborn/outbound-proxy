@@ -242,16 +242,16 @@ Use a different controlled public name for each run. Record the client versions,
 Both authenticated entrances accept HTTP/1.1 CONNECT on port 443. The application checks the destination certificate. The proxy cannot verify the protocol inside a tunnel.
 
 - For a hostname, the matching profile member resolves the name over encrypted DNS. The resolver can see the name. The proxy pins an allowed IPv4 answer.
-- For a public IPv4 address, only an enabled profile with `*` can supply the route. The proxy forwards the exact address through that member without a DNS lookup. No service-specific list is required.
+- For a public IPv4 address, use an enabled [subnet, country or wildcard profile](operations.md#route-ipv4-addresses-without-a-hostname). The proxy forwards the exact address through that member without a DNS lookup. No service-specific list is required.
 - The proxy rejects ordinary HTTP requests, IPv6 targets, private or special addresses, deployment exclusions and requests without a usable route. It never falls back to DIRECT or the global upstream.
 
-A client can supply an IP address without revealing a domain. A domain-specific routing or exclusion rule cannot match that request. For hostname-only access, remove `*` and configure explicit domains before upgrading. Check the effect on HTTP and WireGuard first. These inputs share the profile rules.
+A client can supply an IP address without revealing a domain. A domain-specific routing or exclusion rule cannot match that request. For hostname-only access, remove `*`, clear subnet and country rules and configure explicit domains before upgrading. Check the effect on HTTP and WireGuard first. These inputs share the profile rules.
 
 A failed profile member can retry within that profile. For a hostname, each new member repeats encrypted resolution. Other services and existing clients retain their original DNS behavior. A provider with a hostname can still cause independent lookups during background health checks. Use only numeric providers throughout an isolated test deployment when measuring host-wide DNS.
 
 ## Local test coverage
 
-The [integration test](../crates/proxy/tests/secure.rs) uses ephemeral certificates and a local HTTPS provider. It verifies encrypted hostname resolution and public IPv4 forwarding through the wildcard. The password test checks all bytes of an 8 MiB upload with a delayed reader. It covers revoked and missing client identities, invalid routes, a named provider, a private answer and a resolver outage.
+The [integration test](../crates/proxy/tests/secure.rs) uses ephemeral certificates and a local HTTPS provider. It verifies encrypted hostname resolution and public IPv4 forwarding through subnet and wildcard rules, plus rejection for unavailable country profiles. The password test checks all bytes of an 8 MiB upload with a delayed reader. It covers revoked and missing client identities, invalid routes, a named provider, a private answer and a resolver outage.
 
 The password fixture checks HTTP 407, account limits, simultaneous device authentication, password rotation and revocation during setup and relay. A separate local curl 8.5.0 check received 407 without credentials and 200 for both CONNECT and the synthetic HTTPS response with credentials. This check used standalone TLS. Browser and mobile password compatibility remain unverified.
 

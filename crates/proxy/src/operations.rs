@@ -365,6 +365,14 @@ impl Owner {
         })
     }
 
+    pub(crate) fn geoip_epoch(&self) -> Option<u64> {
+        self.0
+            .transport
+            .geoip
+            .as_ref()
+            .map(|db| db.metadata().build_epoch)
+    }
+
     pub(crate) fn routing_errors(&self) -> std::collections::VecDeque<serde_json::Value> {
         self.0.transport.routing_errors()
     }
@@ -620,6 +628,7 @@ impl Owner {
         expiry: tokio::time::Instant,
         status: impl std::future::Future<Output = Result<bool, Error>>,
     ) -> Result<(), Error> {
+        let geoip_ready = self.geoip_epoch().is_some();
         let transition = self.vpn_transition().await;
         let enabled = if self.vpn_installed() && !edit.routing.vpn_ready() {
             status.await
@@ -669,6 +678,14 @@ impl Owner {
                     .valid(state.upstreams.iter().map(|e| e.name.as_str()))
                 {
                     return Err(Error::InvalidSettings);
+                }
+                // A restored catalog can still be repaired one profile at a time.
+                if !geoip_ready
+                    && edit.routing.enabled
+                    && edit.routing.has_countries()
+                    && !(state.routing.enabled && state.routing.has_countries())
+                {
+                    return Err(Error::GeoipUnavailable);
                 }
                 check_profile_loss(&state.routing, &edit.routing, enabled)?;
                 let same_routes = state.routing.same_routes(&edit.routing);
@@ -999,7 +1016,7 @@ fn begin(
                 let peers = before
                     .profiles
                     .iter()
-                    .find(|p| !p.disabled && !p.domains.is_empty() && p.upstreams.contains(&name));
+                    .find(|p| !p.disabled && p.has_rules() && p.upstreams.contains(&name));
                 state.selected = state
                     .upstreams
                     .iter()
@@ -1288,6 +1305,8 @@ mod tests {
                 check_domain: "example.com".into(),
                 dns: None,
                 name: "draft".into(),
+                countries: vec![],
+                subnets: vec![],
                 domains: vec!["example.org".into()],
                 upstreams: vec!["selected".into()],
             });
@@ -1503,6 +1522,8 @@ check_domain: "example.com".into(),
                         dns: None,
                         name: "office".into(),
                         upstreams: vec!["backup".into(), "selected".into()],
+                        countries: vec![],
+                        subnets: vec![],
                         domains: vec!["example.org".into()],
                     },
                     gateway_api::Profile {
@@ -1512,6 +1533,8 @@ check_domain: "example.com".into(),
                         dns: None,
                         name: "empty".into(),
                         upstreams: vec![],
+                        countries: vec![],
+                        subnets: vec![],
                         domains: vec!["empty.test".into()],
                     },
                 ],
@@ -2128,7 +2151,7 @@ check_domain: "example.com".into(),
             assert!(view.profile_ready() && view.running);
             let restored = view.routing.unwrap();
             assert_eq!(restored.routing.profiles.len(), 1);
-            let profile = restored.routing.matching("anything.example").unwrap();
+            let profile = restored.routing.matching_name("anything.example").unwrap();
             assert_eq!(profile.domains, ["*"]);
             assert_eq!(profile.upstreams, ["selected", "reserve"]);
             assert!(profile.dns.is_some());

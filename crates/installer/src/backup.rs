@@ -617,6 +617,25 @@ mod routing_tests {
     }
 
     #[test]
+    fn country_only_profiles_survive_backup_without_a_default_route_migration() {
+        let mut data = serde_json::json!({
+            "selected":"one","enabled":true,"docker":false,"failover":false,"port":18888,"interval":60,
+            "upstreams":[{"name":"one","uri":"https://test:fixture@proxy.invalid"}],
+            "routing":{"enabled":true,"profiles":[{"name":"regional","domains":[],"upstreams":["one"],"countries":["RU","DE"]}]}
+        });
+        let read = |state: &serde_json::Value| decode(&serde_json::to_vec(state).unwrap(), "gen");
+        let before = read(&data).unwrap();
+        assert!(before.default_profile.is_none());
+        assert_eq!(before.profile_members.unwrap(), ["one"]);
+        data["routing"]["profiles"][0]["subnets"] = serde_json::json!(["8.8.8.0/24"]);
+        let after = read(&data).unwrap();
+        assert!(before.view == after.view);
+        assert_ne!(before.credentials, after.credentials);
+        data["routing"]["profiles"][0]["subnets"] = serde_json::json!(["8.8.8.1/24"]);
+        assert!(read(&data).is_err());
+    }
+
+    #[test]
     fn routing_affects_restore_evidence_but_stays_out_of_the_public_view() {
         let mut data = serde_json::json!({"selected":null,"enabled":false,"docker":false,"failover":false,
             "port":18888,"interval":60,"upstreams":[]});

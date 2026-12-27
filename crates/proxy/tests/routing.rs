@@ -147,7 +147,7 @@ impl Lab {
             .loopback_only(port, 0)
             .unwrap();
         let ca = Ca::new();
-        let owner = Owner::new(dir.path().join("catalog"), network, ca.transport());
+        let owner = Owner::new(dir.path().join("catalog"), network, ca.geo_transport());
         Self {
             dir,
             owner,
@@ -952,8 +952,8 @@ async fn profiled_lab(catch_all: bool) -> (Lab, TcpListener, TcpListener) {
         let mut state = store.load().unwrap();
         state.routing = serde_json::from_value(json!({
             "enabled":true, "profiles":[{"name":"work","upstreams":["two"],"domains":["example.com"]},
-                        {"name":"other","upstreams":["one"],"domains":["other.org"]},
-                        {"name":"empty","upstreams":[],"domains":["fail.example"]}]
+                        {"name":"other","upstreams":["one"],"domains":["other.org"],"countries":["RU","DE"]},
+                        {"name":"empty","upstreams":[],"domains":["fail.example"],"subnets":["9.9.9.0/24"]}]
         }))
         .unwrap();
         if catch_all {
@@ -990,12 +990,16 @@ async fn profile_removal_ignores_the_global_choice_and_keeps_empty_matches_close
         assert_eq!(saved.upstreams.len(), 1);
         assert!(saved
             .routing
-            .matching("other.org")
+            .matching_name("other.org")
             .unwrap()
             .upstreams
             .is_empty());
         assert_eq!(
-            saved.routing.matching("example.com").unwrap().upstreams,
+            saved
+                .routing
+                .matching_name("example.com")
+                .unwrap()
+                .upstreams,
             ["two"]
         );
         assert_eq!(
@@ -1149,39 +1153,48 @@ async fn catch_all_on_published_and_docker_never_overrides_a_failing_specific_pr
     within(async {
         let (lab, reserve, selected) = profiled_lab(true).await;
         for docker in [false, true] {
-            let mut client = if docker {
-                let socket = TcpSocket::new_v4().unwrap();
-                socket.bind("127.0.1.5:0".parse().unwrap()).unwrap();
-                socket
-                    .connect(format!("127.0.1.2:{}", lab.port).parse().unwrap())
+            for (target, expected) in [("93.184.216.34", &reserve), ("77.88.55.55", &selected)] {
+                let mut client = if docker {
+                    let socket = TcpSocket::new_v4().unwrap();
+                    socket.bind("127.0.1.5:0".parse().unwrap()).unwrap();
+                    socket
+                        .connect(format!("127.0.1.2:{}", lab.port).parse().unwrap())
+                        .await
+                        .unwrap()
+                } else {
+                    TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap()
+                };
+                client
+                    .write_all(
+                        format!("CONNECT {target}:443 HTTP/1.1\r\nHost: other.org\r\n\r\n")
+                            .as_bytes(),
+                    )
                     .await
-                    .unwrap()
-            } else {
-                TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap()
-            };
-            client
-                .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: other.org\r\n\r\n")
-                .await
-                .unwrap();
-            let mut proxy = lab
-                .ca
-                .server("127.0.0.1")
-                .accept(reserve.accept().await.unwrap().0)
-                .await
-                .unwrap();
-            let headers = head(&mut proxy).await;
-            assert!(headers.starts_with("CONNECT 93.184.216.34:443 HTTP/1.1"));
-            assert!(authenticated(&headers));
-            proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-            proxy.flush().await.unwrap();
-            assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+                    .unwrap();
+                let mut proxy = lab
+                    .ca
+                    .server("127.0.0.1")
+                    .accept(expected.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                let headers = head(&mut proxy).await;
+                assert!(headers.starts_with(&format!("CONNECT {target}:443 HTTP/1.1")));
+                assert!(authenticated(&headers));
+                proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                proxy.flush().await.unwrap();
+                assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+            }
         }
-        let mut client = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
-        client
-            .write_all(b"CONNECT fail.example:443 HTTP/1.1\r\nHost: fail.example\r\n\r\n")
-            .await
-            .unwrap();
-        assert!(head(&mut client).await.starts_with("HTTP/1.1 502"));
+        for target in ["fail.example", "9.9.9.9"] {
+            let mut client = TcpStream::connect(("127.0.0.2", lab.port)).await.unwrap();
+            client
+                .write_all(
+                    format!("CONNECT {target}:443 HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            assert!(head(&mut client).await.starts_with("HTTP/1.1 502"));
+        }
         quiet(&reserve).await;
         quiet(&selected).await;
     })

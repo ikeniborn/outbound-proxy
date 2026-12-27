@@ -191,7 +191,7 @@ impl Gateway {
             return Ok((resolver, reply));
         }
         let host = crate::doh::routing_name(wire)?;
-        let profile = rules.matching(&host);
+        let profile = rules.matching_name(&host);
         // Keep the nested resolver and tunnel futures off the gateway session stack.
         let query = Box::pin(async {
             match profile {
@@ -326,7 +326,22 @@ impl Gateway {
             let host = crate::hostname::read(&mut stream, &mut prefix)
                 .await
                 .inspect_err(|_| observation.end(End::ClientIo))?;
-            let profile = rules.matching(host.as_deref().unwrap_or_default());
+            // A numeric Host cannot replace the destination authorized by the gateway.
+            let host = host.filter(|h| {
+                h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_err()
+            });
+            let profile = match host.as_deref() {
+                Some(name) => rules.matching_name(name),
+                None => self
+                    .transport
+                    .profile_for_ip(rules, *dst.ip())
+                    .map_err(|error| {
+                        setup_error(&error);
+                        io::ErrorKind::PermissionDenied
+                    })?,
+            };
             // A hidden name must not let a client bypass an external DoT ban.
             if dst.port() == 853 {
                 let blocks = |p: &gateway_api::Profile| {
@@ -833,6 +848,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn vpn_subnets_use_the_authorized_destination_only_without_a_name() {
+        within(async {
+            let f = Fixture::new().await;
+            let mut routes = VpnRoutes::default();
+            let mut config = profiles(&f, "example.org");
+            Arc::get_mut(&mut config).unwrap().rules = serde_json::from_value(serde_json::json!({
+                "enabled":true, "profiles":[
+                    {"name":"rest","domains":["*"],"upstreams":[]},
+                    {"name":"regional","domains":[],"countries":["RU","DE"],"upstreams":[f.entry.name]}
+                ]
+            }))
+            .unwrap();
+            routes.resume(f.entry.clone(), config);
+            let transport = f.ca.geo_transport();
+            for data in [
+                b"\x01XX".as_slice(),
+                b"GET / HTTP/1.1\r\nHost: 9.9.9.9\r\n\r\n",
+            ] {
+                let mut client = authorized(&routes, transport.clone(), "77.88.55.55:80");
+                assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+                client.write_all(data).await.unwrap();
+                let mut proxy = f.proxy().await;
+                assert!(head(&mut proxy)
+                    .await
+                    .starts_with("CONNECT 77.88.55.55:80 "));
+                proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                proxy.flush().await.unwrap();
+                let mut buf = vec![0; data.len()];
+                proxy.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, data);
+            }
+            let mut client = authorized(&routes, transport, "77.88.55.55:80");
+            assert_eq!(read_frame::<Ack>(&mut client).await.unwrap(), Ack::Tcp);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: site.test\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn vpn_routes_tls_by_subdomain_and_preserves_the_handshake() {
         within(async {
             let f = Fixture::new().await;
@@ -1282,7 +1340,7 @@ pub(crate) mod tests {
         ] {
             let query = [&QUERY[..12], qname, &QUERY[14..]].concat();
             let host = crate::doh::routing_name(&query).unwrap();
-            assert_eq!(rules.matching(&host).unwrap().name, target);
+            assert_eq!(rules.matching_name(&host).unwrap().name, target);
         }
     }
 

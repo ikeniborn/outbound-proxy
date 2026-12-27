@@ -577,7 +577,7 @@ impl Routes {
             .rules
             .profiles
             .iter()
-            .find(|p| !p.disabled && p.name == name && !p.domains.is_empty())?;
+            .find(|p| !p.disabled && p.name == name && p.has_rules())?;
         let (_, first, _) = self
             .transport
             .profile_candidates(&active.entries, &profile.upstreams)

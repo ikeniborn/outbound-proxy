@@ -1,6 +1,24 @@
 //! Private outgoing routes shared by the catalog and backup verifier.
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::Ipv4Addr,
+};
+
+/// ISO 3166-1 alpha-2 codes accepted by the catalog and the panel.
+pub fn country_codes() -> impl Iterator<Item = &'static str> {
+    // Each fixed-width pair is one country. Keep the codes in alphabetical order.
+    const CODES: &str = concat!(
+        "ADAEAFAGAIALAMAOAQARASATAUAWAXAZBABBBDBEBFBGBHBIBJBLBMBNBOBQBRBSBTBVBWBYBZCACCCDCFCG",
+        "CHCICKCLCMCNCOCRCUCVCWCXCYCZDEDJDKDMDODZECEEEGEHERESETFIFJFKFMFOFRGAGBGDGEGFGGGHGIGL",
+        "GMGNGPGQGRGSGTGUGWGYHKHMHNHRHTHUIDIEILIMINIOIQIRISITJEJMJOJPKEKGKHKIKMKNKPKRKWKYKZLA",
+        "LBLCLILKLRLSLTLULVLYMAMCMDMEMFMGMHMKMLMMMNMOMPMQMRMSMTMUMVMWMXMYMZNANCNENFNGNINLNONP",
+        "NRNUNZOMPAPEPFPGPHPKPLPMPNPRPSPTPWPYQARERORSRURWSASBSCSDSESGSHSISJSKSLSMSNSOSRSSSTSV",
+        "SXSYSZTCTDTFTGTHTJTKTLTMTNTOTRTTTVTWTZUAUGUMUSUYUZVAVCVEVGVIVNVUWFWSYEYTZAZMZW",
+    );
+    (0..CODES.len()).step_by(2).map(|i| &CODES[i..i + 2])
+}
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +29,10 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_dns: BTreeMap<String, crate::Provider>,
     pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subnets: Vec<Ipv4Net>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub countries: Vec<String>,
     pub upstreams: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<crate::DnsRules>,
@@ -39,6 +61,10 @@ fn suffix(domain: &str) -> &str {
 }
 
 impl Profile {
+    pub fn has_rules(&self) -> bool {
+        !self.domains.is_empty() || !self.subnets.is_empty() || !self.countries.is_empty()
+    }
+
     pub fn dns_for(&self, member: &str) -> crate::DnsRules {
         let mut rules = self.dns.clone().unwrap_or_default();
         if let Some(provider) = self.member_dns.get(member) {
@@ -61,6 +87,8 @@ impl Routing {
                 disabled: false,
                 member_dns: Default::default(),
                 domains: vec!["*".into()],
+                subnets: vec![],
+                countries: vec![],
                 upstreams,
                 dns: None,
                 check_domain: default_domain(),
@@ -81,14 +109,15 @@ impl Routing {
             && self
                 .profiles
                 .iter()
-                .any(|p| !p.disabled && !p.domains.is_empty() && !p.upstreams.is_empty())
+                .any(|p| !p.disabled && p.has_rules() && !p.upstreams.is_empty())
     }
 
     pub fn active_member(&self, name: &str) -> bool {
         self.enabled
-            && self.profiles.iter().any(|p| {
-                !p.disabled && !p.domains.is_empty() && p.upstreams.iter().any(|u| u == name)
-            })
+            && self
+                .profiles
+                .iter()
+                .any(|p| !p.disabled && p.has_rules() && p.upstreams.iter().any(|u| u == name))
     }
 
     pub fn same_routes(&self, other: &Self) -> bool {
@@ -98,6 +127,8 @@ impl Routing {
                 a.name == b.name
                     && a.disabled == b.disabled
                     && a.domains == b.domains
+                    && a.subnets == b.subnets
+                    && a.countries == b.countries
                     && (a.disabled || a.upstreams == b.upstreams)
             })
     }
@@ -106,7 +137,42 @@ impl Routing {
         !self.enabled && self.profiles.is_empty()
     }
 
-    pub fn matching(&self, host: &str) -> Option<&Profile> {
+    pub fn has_countries(&self) -> bool {
+        self.profiles.iter().any(|p| !p.countries.is_empty())
+    }
+
+    /// The caller supplies country codes in priority order, only when needed.
+    pub fn matching_ip<'a, E>(
+        &self,
+        ip: Ipv4Addr,
+        lookup: impl FnOnce(Ipv4Addr) -> Result<[Option<&'a str>; 2], E>,
+    ) -> Result<Option<&Profile>, E> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        // Paused rules reserve their targets, including higher-priority country matches.
+        if let Some(p) = self
+            .profiles
+            .iter()
+            .find(|p| p.subnets.iter().any(|net| net.contains(&ip)))
+        {
+            return Ok((!p.disabled).then_some(p));
+        }
+        if self.has_countries() {
+            for code in lookup(ip)?.into_iter().flatten() {
+                if let Some(p) = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.countries.iter().any(|c| c == code))
+                {
+                    return Ok((!p.disabled).then_some(p));
+                }
+            }
+        }
+        Ok(self.matching_name(""))
+    }
+
+    pub fn matching_name(&self, host: &str) -> Option<&Profile> {
         if !self.enabled {
             return None;
         }
@@ -139,6 +205,8 @@ impl Routing {
         let mut available: HashSet<_> = upstreams.into_iter().collect();
         let mut names = HashSet::new();
         let mut domains = HashSet::new();
+        let mut subnets = Vec::new();
+        let mut countries = HashSet::new();
         for p in &self.profiles {
             if p.dns.as_ref().is_some_and(|dns| !dns.valid())
                 || p.member_dns
@@ -152,6 +220,7 @@ impl Routing {
                 || p.name.chars().any(char::is_control)
                 || !names.insert(&p.name)
                 || p.domains.len() > 128
+                || p.subnets.len() > 128
                 || p.domains.iter().map(String::len).sum::<usize>() > 8192
                 || !p
                     .upstreams
@@ -160,12 +229,27 @@ impl Routing {
             {
                 return false;
             }
+            for code in &p.countries {
+                if !country_codes().any(|c| c == code) || !countries.insert(code) {
+                    return false;
+                }
+            }
+            for net in &p.subnets {
+                if net.addr() != net.network() || !crate::Policy::public_subnet(*net) {
+                    return false;
+                }
+                subnets.push((net.addr(), net.broadcast()));
+            }
             for rule in &p.domains {
                 let domain = suffix(rule).to_ascii_lowercase();
                 if (rule != "*" && !crate::dns::domain_suffix(&domain)) || !domains.insert(domain) {
                     return false;
                 }
             }
+        }
+        subnets.sort_unstable();
+        if subnets.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+            return false;
         }
         // Collect first so nested rules conflict regardless of insertion order.
         for domain in &domains {
@@ -212,7 +296,7 @@ mod tests {
         );
         rules = serde_json::from_str(&custom).unwrap();
         assert!(rules.valid(["one"]));
-        assert!(rules.matching("test.example").is_none());
+        assert!(rules.matching_name("test.example").is_none());
         for domain in [
             "",
             "localhost",

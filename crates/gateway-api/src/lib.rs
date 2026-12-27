@@ -8,7 +8,7 @@ mod dns;
 pub use dns::{DnsMode, DnsRules, Protocol, Provider};
 mod policy;
 mod routing;
-pub use routing::{Profile, Routing};
+pub use routing::{country_codes, Profile, Routing};
 
 pub use policy::Policy;
 
