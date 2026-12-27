@@ -106,6 +106,14 @@ fn standalone_is_opt_in_and_survives_reconfiguration() {
     );
     assert_eq!(service["environment"]["OP_SECURE_DIR"], "/run/op-device");
     assert!(service["environment"]["OP_HTTPS_PEER_IP"].is_null());
+    assert_eq!(
+        service["environment"]["OP_HTTPS_PASSWORD_ADDRESS"],
+        "192.0.2.10:443"
+    );
+    assert_eq!(
+        service["environment"]["OP_HTTPS_DEVICE_ADDRESS"],
+        "192.0.2.10:8443"
+    );
     assert_eq!(service["volumes"].as_array().unwrap().len(), 2);
     for mount in service["volumes"].as_array().unwrap() {
         assert_eq!(mount["read_only"], true);
@@ -149,6 +157,11 @@ fn traefik_uses_a_private_backend_and_no_host_publication() {
         );
         assert_eq!(p["environment"]["OP_HTTPS_BACKEND_IP"], "172.29.243.2");
         assert_eq!(p["environment"]["OP_HTTPS_PEER_IP"], "172.29.243.3");
+        assert_eq!(
+            p["environment"]["OP_HTTPS_PASSWORD_ADDRESS"],
+            "proxy.test:443"
+        );
+        assert_eq!(p["environment"]["OP_HTTPS_DEVICE_ADDRESS"], "mtls.test:443");
         assert!(!model.to_string().contains("docker.sock"));
         let labels = &p["labels"];
         assert_eq!(

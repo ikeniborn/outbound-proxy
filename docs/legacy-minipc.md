@@ -52,6 +52,74 @@ Repeat through the configured addresses from the permitted LAN peer and attached
 Verify denial from an excluded routed peer and denial of direct ingress and remote management while the endpoints are live.
 If baseline probes fail, defer the change.
 
+## Show container names without the Docker socket
+
+Use this option only for an independently managed Linux site. The proxy uses its existing UID 10001.
+The host needs Docker, jq, GNU coreutils and systemd. The [export script](../scripts/export-docker-clients.sh) inspects one internal bridge.
+It publishes only the network name, subnet, gateway and IP-to-name mapping. The directory must be dedicated to this service.
+
+1. Install the reviewed script on the host. Run it once for the verified client bridge. Check the output permissions.
+
+```bash
+sudo install -o root -g root -m 0755 scripts/export-docker-clients.sh /usr/local/sbin/export-docker-clients
+sudo /usr/local/sbin/export-docker-clients minipc-outbound-proxy
+sudo stat -c '%u:%g %a' /var/lib/outbound-proxy-inventory/clients.json
+```
+
+2. Expect `0:10001 640`. Save this unit as `/etc/systemd/system/outbound-proxy-inventory.service`.
+
+```ini
+[Unit]
+Description=Publish the outbound proxy bridge membership
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/export-docker-clients minipc-outbound-proxy
+TimeoutStartSec=10s
+```
+
+3. Save this timer as `/etc/systemd/system/outbound-proxy-inventory.timer`.
+
+```ini
+[Unit]
+Description=Refresh the outbound proxy client list
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+```
+
+4. Start the timer. Verify successful refreshes before changing the proxy.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now outbound-proxy-inventory.timer
+sudo systemctl list-timers outbound-proxy-inventory.timer
+```
+
+5. During the approved upgrade, merge these keys into the existing proxy service. Preserve all other mounts and environment settings.
+   Mount the directory so atomic file replacements reach the reader. Include the [verified HTTPS address](https-proxy-deployment.md#display-the-client-addresses) separately.
+
+```yaml
+services:
+  proxy:
+    environment:
+      OP_INVENTORY_NETWORK: minipc-outbound-proxy
+    volumes:
+      - /var/lib/outbound-proxy-inventory:/run/op-inventory:ro
+```
+
+6. Compare **Docker** rows with current membership and a request from each test container. Verify that the gateway has its own label.
+   A missing, invalid or mismatched file supplies no names. The reader rejects files older than 30 seconds or larger than 64 KiB.
+   Traffic remains grouped by socket IP. Names describe a recent snapshot and can lag a reassignment.
+7. To withdraw this option, remove the added mount and environment entry during maintenance. Disable the timer and stop the service.
+   Preserve any pre-existing network selection. No catalog restoration is required.
+
 ## Operate the WireGuard deployment
 
 The site uses the existing `minipc-outbound` project. Run ordinary Compose from the site directory as the deployment owner.

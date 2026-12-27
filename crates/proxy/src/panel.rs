@@ -81,6 +81,7 @@ enum Request {
     Access(Option<crate::password::Edit>, Instant),
     Analytics { clear: bool, expiry: Instant },
     Clients(Instant),
+    Connections(Instant),
     Traffic { docker: bool, expiry: Instant },
     Quality { details: bool, expiry: Instant },
     RevealUri(MemberRequest, Instant),
@@ -229,6 +230,7 @@ impl Panel {
                 "text/javascript; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
+            "/api/proxy/connections" => Ok(Request::Connections(self.authenticate(headers)?)),
             "/api/analytics/clients" => Ok(Request::Clients(self.authenticate(headers)?)),
             "/api/proxy/traffic" | "/api/docker/traffic" => Ok(Request::Traffic {
                 docker: path == "/api/docker/traffic",
@@ -445,12 +447,22 @@ impl Panel {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Connections(expiry) => {
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
+                }
+                Reply::json(200, self.service.owner.connections())
+            }
             Request::Traffic { docker, expiry } => {
                 if Instant::now() >= expiry {
                     return Reply::error(403, "Request rejected.");
                 }
                 if docker {
-                    Reply::json(200, self.service.owner.docker_traffic())
+                    let report = self.service.owner.docker_report().await;
+                    if Instant::now() >= expiry {
+                        return Reply::error(403, "Request rejected.");
+                    }
+                    Reply::json(200, report)
                 } else {
                     Reply::json(200, &self.service.owner.analytics().proxy_traffic)
                 }

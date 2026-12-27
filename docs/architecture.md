@@ -57,7 +57,7 @@ The device socket verifies the original client over TLS passthrough. The two tru
 The [edge configuration](../crates/installer/src/https/traefik.rs) reserves two exact SNI names and advertises HTTP/1.1 on the password route.
 The proxy gains no Docker access from these settings. The optional inventory helper keeps its existing privilege boundary.
 
-Each listener serves one hostname CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. Each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel displays the `Secure` input as HTTPS in the route reports.
+Each listener serves one CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. For a hostname each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. A literal public IPv4 address requires an enabled `*` profile and passes the same destination policy without a DNS lookup. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel displays the `Secure` input as HTTPS in the route reports.
 
 ## Optional routing profiles
 
@@ -120,6 +120,9 @@ Older readers require a valid `selected` name while forwarding is enabled. First
 Authenticated `/api/state` and `/api/action` responses that return a catalog view carry its generation in `X-Catalog-Generation`. The JSON format stays unchanged. During pending recovery, the service omits the header. Each removal uses the displayed row's generation. If it is missing or differs from the routing snapshot, the panel asks for a refresh before confirmation.
 
 Running views also carry `X-Proxy-Listeners` from the live HTTP and HTTPS listener tasks. Both HTTPS authentication methods share one label.
+Authenticated GET `/api/proxy/connections` returns the configured password and device addresses and the Docker listener.
+A null address means the listener is absent. An empty string means the installer supplied no address for an installed listener.
+The panel obtains the host and LAN addresses from the existing deployment endpoints. It never uses request headers to infer a public hostname.
 
 ```mermaid
 flowchart TD
@@ -160,7 +163,7 @@ For an active profile the health worker limits each DNS and HTTPS probe to five 
 | [Connection quality](operations.md#compare-connection-quality) | The proxy records retries and terminal outcomes by input and observed exit. | Reports setup and transfer failures independently of routing decisions. |
 | [Upstream traffic](operations.md#read-upstream-traffic) | The proxy counts stream bytes per saved URI, including gateway traffic and checks using that stream. The browser samples totals about every 15 seconds. | Shows rates over five minutes. No bandwidth test is generated. |
 | [Proxy traffic](operations.md#read-proxy-traffic) | Two process-wide counters measure client reads and writes for published HTTP, Docker HTTP and authenticated HTTPS tunnels. Authenticated GET `/api/proxy/traffic` returns only `rx_bytes` and `tx_bytes`. | Proxy shows both totals, their sum and rates from consecutive readings. It never polls login records for traffic. |
-| [Docker clients](operations.md#read-docker-client-traffic) | Authenticated GET `/api/docker/traffic` reads the configured listener and up to 500 [bridge peers](../crates/proxy/src/docker.rs). The listener ACL precedes socket address collection. | The browser joins observed IPs to the last optional inventory. Traffic polling never queries the Docker daemon. |
+| [Docker clients](operations.md#read-docker-client-traffic) | Authenticated GET `/api/docker/traffic` reads the configured listener and up to 500 [bridge peers](../crates/proxy/src/docker.rs). The listener ACL precedes socket address collection. | The browser prefers the last optional inventory. A [host snapshot](legacy-minipc.md#show-container-names-without-the-docker-socket) can also supply names or a gateway label for observed peers. Traffic polling queries neither Docker nor DNS. |
 | [Device traffic](operations.md#read-wireguard-traffic) | The gateway counts bytes for individual WireGuard peers. | Shows device usage. Its measurement point differs from the upstream stream counters. |
 
 A rename keeps the same link counters. Restarting the process, removing an entry or replacing its link resets the corresponding totals. A hidden panel or a gap in readings can reset the graph while the service continues counting.

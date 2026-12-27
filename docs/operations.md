@@ -60,11 +60,11 @@ The panel uses an HTTP-only cookie and a CSRF token. Sessions expire after 1,800
 A new session can evict an older one at the 256-session limit.
 The panel remains available when forwarding is disabled. The upstream list's **Check** buttons queue health measurements without selecting a route.
 
-Use **Overview** for forwarding controls, the first upstream choice per profile and **Listener settings**. Check the published addresses or local port and automatic failover there.
+Use **Overview** for forwarding controls, the first upstream choice per profile and automatic failover.
 Service status and **Refresh status** remain available across screens.
-The status bar shows **HTTP** or **HTTP + HTTPS** for active listeners. A stopped service shows neither. HTTPS requires an active password or device-certificate listener.
+**Running** describes service health. **Active protocols** lists HTTP and, when a password or certificate listener is running, HTTPS. A stopped service hides this list. Test external reachability separately.
 Open **Routing** for profiles and DNS, **Upstreams** for the catalog, and **VPN** for WireGuard devices.
-Open **Proxy** for [total proxy traffic](#read-proxy-traffic) and [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows login changes.
+Open **Proxy** for [connection addresses](#find-a-proxy-address), [total proxy traffic](#read-proxy-traffic) and [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows login changes.
 Open **Docker** for [bridge access, clients and traffic](#read-docker-client-traffic). Open **Analytics** for client routes, totals or connection quality.
 Use Tab and Enter or Space to switch screens. Changing screens does not apply settings.
 
@@ -128,6 +128,10 @@ New installations start with domain rules off. Published endpoints and Docker cl
 3. Save **Regional** separately with `*.ru`. Assign every remaining upstream to a profile. To transfer an upstream, edit its destination profile, select the upstream and confirm the move. A profile without members retains its rules and fails matching requests.
 4. Click **Domain rules off** to turn the rules on. Confirm the change. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Drafts saved while rules are off keep connections open. After a conflict, cancel the edit and select **Refresh profiles** before retrying.
 5. If forwarding is stopped, choose **Enable forwarding** in **Overview**. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
+
+The following table and DIRECT examples apply to HTTP and WireGuard.
+The [HTTPS proxy](secure-proxy.md) always requires an enabled matching profile. A public IPv4 target on port 443 requires the single rule `*` in an active profile.
+A numeric request contains no domain to match. It uses that profile without DNS. Without an active wildcard, HTTPS refuses the address.
 
 | Destination | Route with these rules enabled |
 | --- | --- |
@@ -263,6 +267,21 @@ The counters use upstream names. Renaming a link can split rows. Reusing a name 
 **No upstream** includes connections that ended before exit selection. **DIRECT** requires an actual direct attempt.
 A connection still open at clear time contributes its result when it ends. Compare similar observation windows before changing priorities.
 
+## Find a proxy address
+
+Open **Proxy** and check **Proxy addresses**. Select the address text to copy it. Use the protocol shown in the URL.
+
+| Client | Address |
+|---|---|
+| External | Use the HTTPS password address or the separate device certificate address. Supply credentials in the client. |
+| Application on the host | Use the loopback HTTP address. |
+| Permitted LAN client | Use the published LAN address and host port. |
+| Attached Docker container | Use the bridge HTTP address and its container port. Check the displayed subnet and enable access on **Docker**. |
+
+An address describes the configuration even when forwarding is stopped. Check **Active protocols** before connecting.
+An absent LAN or Docker configuration has no URL. An older installation can have an HTTPS listener without a [public address](https-proxy-deployment.md#display-the-client-addresses).
+A manually managed installation can supply its verified public address. Never copy a backend address or a password into that field.
+
 ## Read proxy traffic
 
 Open **Proxy** to see bytes received from clients, bytes sent to clients and their sum since the service started.
@@ -275,7 +294,7 @@ Removing an upstream or clearing analytics keeps these totals. Restarting the pr
 
 ## Read Docker client traffic
 
-Open **Docker** to check the [configured bridge](container-install.md#docker-clients-and-inventory), its subnet and the proxy address inside the network.
+Open **Docker** to check the [configured bridge](container-install.md#docker-clients-and-inventory) and its clients. Find the connection address and subnet under **Proxy**.
 Check both **Docker bridge access** and the running status before using that address.
 
 The proxy lists each client IP it has seen on the bridge. **Active connections** includes open sockets waiting for a request.
@@ -285,7 +304,9 @@ A dash means there is no route to report, for example during setup or after a co
 The byte totals and rates cover only traffic through this proxy. Direction and sampling match [Proxy](#read-proxy-traffic).
 The service retains up to 500 IPs in memory, evicting the oldest inactive address first. Restarting clears the list.
 If inventory is available, **Refresh status** updates the container names and lists attached containers with no observed requests.
-Names refer to the current inventory. A reused IP can include traffic from its previous owner.
+On a site with a [host snapshot](legacy-minipc.md#show-container-names-without-the-docker-socket), each traffic sample checks the latest membership.
+**Bridge gateway** identifies the host path. Source NAT can combine multiple clients under this address. **Unknown** means there is no current match.
+Names refer to current membership. A reused IP can include traffic from its previous owner.
 
 ## Read upstream traffic
 

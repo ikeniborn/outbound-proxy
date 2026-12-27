@@ -12,6 +12,24 @@ Keep the panel and ordinary forwarding private. The installer never issues certi
 The password entrance is required in these managed modes. To omit device access, omit both `device_dir` and the corresponding `device_port` or `device_host`.
 The [device-only Compose example](secure-proxy.md#prepare-a-device-certificate-entrance) remains independent.
 
+## Display the client addresses
+
+The installer supplies the published IPv4 address and ports for standalone listeners.
+For Traefik it supplies each configured SNI name on port 443. The private panel lists these under **Proxy**.
+Existing deployments without these fields retain their current listeners. Apply the reviewed installer configuration during the next maintenance window to populate the addresses.
+
+For independently managed Compose sites, set `OP_HTTPS_PASSWORD_ADDRESS` to the verified client address such as `proxy.example.org:443`.
+Set `OP_HTTPS_DEVICE_ADDRESS` only for an installed certificate listener. Use a DNS name or IPv4 address and a port.
+Omit the scheme, paths and credentials. These display values do not change the listener, DNS, certificate or port mapping.
+Verify the advertised endpoint from a permitted external client before distributing it.
+
+## Check wildcard access before upgrading
+
+With routing enabled, an existing active `*` profile now authorizes public IPv4 targets on TCP 443 for password and certificate clients.
+This also applies through Traefik. Address exclusions still apply. A numeric request carries no domain for a more specific rule to match.
+If clients must provide a hostname, review the [shared routing rules](operations.md#configure-routing-profiles) and replace the wildcard with explicit names before upgrading.
+After installation, check the selected profile and exit in Analytics. Verify the client upload and confirm that the destination received the entire file.
+
 ## Prepare private inputs
 
 1. Install the [pinned image](container-install.md#install-a-pinned-revision). Keep inbound access closed during setup.

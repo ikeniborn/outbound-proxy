@@ -284,7 +284,8 @@ sudo docker exec outbound-proxy-proxy-1 outbound-proxy docker on
 Set the attached client's HTTP proxy to http://172.29.241.2:18888. Docker clients use the fixed container port. The optional inventory reports membership of this named network. It requires an explicit deployment flag as well as Docker client access.
 
 Open [Docker in the panel](operations.md#read-docker-client-traffic) to check the actual network, client IPs, routes and proxy traffic.
-These counters work without Docker daemon access. Enable inventory only if you also need container names and idle members.
+Find the address and subnet under [Proxy](operations.md#find-a-proxy-address). These counters work without Docker daemon access.
+The installer inventory includes idle members. Independently managed Linux sites can supply [a host snapshot](legacy-minipc.md#show-container-names-without-the-docker-socket) for observed clients.
 
 ```bash
 sudo sh scripts/docker-proxy.sh reconfigure --clients --inventory

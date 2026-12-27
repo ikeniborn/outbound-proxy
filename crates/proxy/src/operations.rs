@@ -207,7 +207,8 @@ struct Inner {
     root: PathBuf,
     passwords: Option<crate::password::Passwords>,
     vpn_installed: bool,
-    docker_listener: Option<serde_json::Value>,
+    connections: serde_json::Value,
+    inventory_network: String,
     vpn_transition: Arc<tokio::sync::Mutex<()>>,
     routes: Mutex<Option<Routes>>,
     schedule: watch::Sender<Schedule>,
@@ -265,7 +266,8 @@ impl Owner {
             root: root.into(),
             passwords: network.passwords(),
             vpn_installed: network.vpn_installed(),
-            docker_listener: network.docker_listener(),
+            connections: network.connections(),
+            inventory_network: network.inventory_network.clone(),
             policy: Arc::new(network.destination_policy()),
             vpn_transition: Arc::default(),
             routes: Mutex::new(Some(Routes::new(network, transport.clone()))),
@@ -346,9 +348,19 @@ impl Owner {
         &self.0.transport.analytics
     }
 
+    pub(crate) fn connections(&self) -> &serde_json::Value {
+        &self.0.connections
+    }
+
+    pub(crate) async fn docker_report(&self) -> serde_json::Value {
+        let mut traffic = self.docker_traffic();
+        crate::docker::label_clients(&mut traffic, self.0.inventory_network.clone()).await;
+        traffic
+    }
+
     pub(crate) fn docker_traffic(&self) -> serde_json::Value {
         serde_json::json!({
-            "listener": self.0.docker_listener,
+            "listener": self.0.connections["docker"],
             "clients": self.0.transport.docker.rows(),
         })
     }

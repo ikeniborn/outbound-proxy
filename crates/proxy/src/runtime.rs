@@ -38,6 +38,8 @@ struct Endpoint {
 pub struct Network {
     secure: Vec<(u16, Arc<crate::secure::Identity>)>,
     backend: Option<Endpoint>,
+    password_address: String,
+    device_address: String,
     management: Endpoint,
     forward: Endpoint,
     client: Option<Endpoint>,
@@ -56,6 +58,29 @@ fn concrete(addr: &Ipv4Addr) -> bool {
 
 fn address(raw: &str) -> Result<Ipv4Addr, Error> {
     raw.parse().ok().filter(concrete).ok_or(Error::Network)
+}
+
+fn public_address(raw: Option<&String>) -> Result<String, Error> {
+    let Some(value) = raw else {
+        return Ok(String::new());
+    };
+    let (host, port) = value.rsplit_once(':').ok_or(Error::Network)?;
+    let valid_host = match host.parse::<Ipv4Addr>() {
+        Ok(ip) => concrete(&ip),
+        Err(_) => {
+            rustls::pki_types::DnsName::try_from(host).is_ok()
+                && !host.contains('_')
+                && !host.ends_with('.')
+                && host.contains('.')
+        }
+    };
+    if !valid_host
+        || port.parse::<std::num::NonZeroU16>().is_err()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(Error::Network);
+    }
+    Ok(value.clone())
 }
 
 fn subnet(raw: &str) -> Result<Ipv4Net, Error> {
@@ -222,6 +247,8 @@ impl Network {
         Ok(Self {
             vpn,
             secure: Vec::new(),
+            password_address: public_address(env.get("OP_HTTPS_PASSWORD_ADDRESS"))?,
+            device_address: public_address(env.get("OP_HTTPS_DEVICE_ADDRESS"))?,
             backend,
             management,
             forward,
@@ -262,6 +289,16 @@ impl Network {
 
     pub fn docker_supported(&self) -> bool {
         self.client.is_some()
+    }
+
+    pub(crate) fn connections(&self) -> serde_json::Value {
+        // Null means absent. An empty address marks a configured listener on a legacy site.
+        let enabled = |port| self.secure.iter().any(|(p, _)| *p == port);
+        serde_json::json!({
+            "password": enabled(18444).then_some(&self.password_address),
+            "device": enabled(18443).then_some(&self.device_address),
+            "docker": self.docker_listener(),
+        })
     }
 
     pub(crate) fn docker_listener(&self) -> Option<serde_json::Value> {
