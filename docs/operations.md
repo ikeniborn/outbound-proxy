@@ -668,6 +668,8 @@ For example, arrange `office`, `backup` and `travel` in that order. If `travel` 
 
 The status field `failover` records the legacy preference for installer comparisons and rollback. The compatibility commands `failover on` and `failover off` change that stored preference only. The current scheduler ignores it. A downgrade restores the older behavior.
 
+Use the installer shipped with the new image. During an upgrade or recovery, it checks the pinned image label `io.github.ikeniborn.outbound-proxy.standalone-failover=automatic` when the saved preference is off. A changed selection requires enabled standalone forwarding, a new catalog generation, a failed check of the previous upstream and a successful check of the replacement. The installer also verifies the published route. An older installer can reject this switch.
+
 ## Recover the service
 
 If the CLI reports pending catalog recovery, stop concurrent edits and preserve the volume.

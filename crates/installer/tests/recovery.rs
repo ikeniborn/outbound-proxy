@@ -487,7 +487,11 @@ impl Runner for Fixture {
                 if *id == OLD && failure == "uncached" {
                     return Err(FAIL);
                 }
-                json!([{"Id":id}]).to_string()
+                if *id == NEW && failure != "legacy-rotate" {
+                    json!([{"Id":id,"Config":{"Labels":{"io.github.ikeniborn.outbound-proxy.standalone-failover":"automatic"}}}]).to_string()
+                } else {
+                    json!([{"Id":id}]).to_string()
+                }
             }
             ["docker","ps","-q","--no-trunc"] if self.gateway_stopped.get() => CID.into(),
             ["docker", "ps", "-aq", ..] | ["docker","ps","-q","--no-trunc"] => {
@@ -782,7 +786,7 @@ impl Runner for Fixture {
                         if matches!(failure, "commit" | "recovery-commit") && next.image == NEW || failure=="wg-commit" && next.image==OLD {
                             fs::hard_link(self.dir.path().join("deployment.json"), self.dir.path().join("linked-record")).unwrap();
                         }
-                        if matches!(failure, "rotate" | "stale-generation" | "healthy-prior" | "bad-alternate") && next.image == NEW {
+                        if matches!(failure, "rotate" | "legacy-rotate" | "rotate-route" | "stale-generation" | "healthy-prior" | "bad-alternate") && next.image == NEW {
                             self.live.borrow_mut()["selected"] = "two".into();
                         }
                         if !next.clients && self.live.borrow()["docker"] == true {
@@ -857,7 +861,7 @@ impl Runner for Fixture {
                 }
                 assert!(args.contains(&format!("http://127.0.0.1:{}", c.port).as_str()));
                 assert!(args.windows(2).any(|p| p == ["--max-time", "15"]));
-                if !self.route.get() || (failure == "route" && c.image == NEW) {
+                if !self.route.get() || (matches!(failure, "route" | "rotate-route") && c.image == NEW) {
                     "200 502".into()
                 } else {
                     "200 200".into()
@@ -1500,7 +1504,11 @@ fn boot_withdraws_before_docker_and_honors_pending() {
 fn only_a_verified_new_failover_generation_can_change_selection() {
     for (enabled, fault, pass) in [
         (true, "rotate", true),
-        (false, "rotate", false),
+        (false, "rotate", true),
+        (false, "legacy-rotate", false),
+        (false, "healthy-prior", false),
+        (false, "bad-alternate", false),
+        (false, "stale-generation", false),
         (true, "healthy-prior", false),
         (true, "bad-alternate", false),
         (true, "stale-generation", false),
@@ -1518,8 +1526,49 @@ fn only_a_verified_new_failover_generation_can_change_selection() {
             f.record().active.unwrap().image,
             if pass { NEW } else { OLD }
         );
-        if !pass {
+        if pass {
+            assert!(f.record().pending.is_none());
+            assert_eq!(f.running.borrow().as_ref().unwrap().image, NEW);
+            assert_eq!(f.live.borrow()["failover"], enabled);
+        } else {
             assert!(f.table.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn automatic_rotation_survives_recovery_but_never_overrides_profiles_or_disabled_forwarding() {
+    for case in ["recovery", "profile", "disabled"] {
+        let f = Fixture::new();
+        f.save(Some(config(OLD)), None);
+        f.live.borrow_mut()["upstreams"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"two","uri":"https://other:secret@proxy.invalid"}));
+        match case {
+            "profile" => {
+                f.live.borrow_mut()["routing"] = json!({"enabled":true,"profiles":[
+                    {"name":"office","upstreams":["one","two"],"domains":["*"]}
+                ]})
+            }
+            "disabled" => f.live.borrow_mut()["enabled"] = false.into(),
+            _ => {}
+        }
+        f.failure.set(if case == "recovery" {
+            "rotate-route"
+        } else {
+            "rotate"
+        });
+        assert!(f.upgrade().is_err(), "{case}");
+        assert_eq!(f.live.borrow()["selected"], "two");
+        assert_eq!(f.live.borrow()["failover"], false);
+        assert_eq!(f.record().active.unwrap().image, OLD);
+        if case == "recovery" {
+            assert!(f.record().pending.is_none());
+            assert_eq!(f.running.borrow().as_ref().unwrap().image, OLD);
+        } else {
+            assert!(f.record().pending.is_some());
+            assert!(f.running.borrow().is_none());
         }
     }
 }
