@@ -32,7 +32,7 @@ async fn watch_geoip(transport: Transport) {
             .await
             .is_err()
         {
-            eprintln!("GeoLite2 Country reload worker failed.");
+            eprintln!("GeoIP database reload worker failed.");
         }
     }
 }
@@ -44,9 +44,7 @@ async fn serve(network: Network, channel: Option<UnixStream>) -> Result<(), Erro
     let cli = bootstrap::bind_control(Path::new(CONTROL))?;
     let mut transport = Transport::system()?;
     if transport.load_geoip(Path::new(DATABASE)).is_err() {
-        eprintln!(
-            "Cannot load GeoLite2 Country. Requests requiring country rules will be refused."
-        );
+        eprintln!("Cannot load GeoIP database. Requests requiring country rules will be refused.");
     }
     let owner = Owner::new(STATE, network, transport.clone());
     if owner.run(Action::Boot).await.is_err() {
@@ -182,11 +180,19 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let command = args.next();
     if command.as_deref() == Some("check-geoip".as_ref()) {
-        if let Ok(digest) = proxy::check_geoip(Path::new("/run/op-geoip/.candidate.mmdb")) {
+        let source = match (args.next(), args.next()) {
+            (None, None) => None,
+            (Some(s), None) if s == "sapics" => Some("sapics"),
+            (Some(s), None) if s == "maxmind" => Some("maxmind"),
+            _ => return ExitCode::FAILURE,
+        };
+        if let Ok(digest) =
+            proxy::check_geoip_for(Path::new("/run/op-geoip/.candidate.mmdb"), source)
+        {
             println!("{digest}");
             return ExitCode::SUCCESS;
         }
-        eprintln!("GeoLite2 Country validation failed.");
+        eprintln!("GeoIP database validation failed.");
         return ExitCode::FAILURE;
     }
     if command.as_deref() == Some("password-record".as_ref()) {

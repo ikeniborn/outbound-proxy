@@ -1067,7 +1067,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
             settings = {generation:settings.generation+1, routing:edit.routing};
             return Response.json({saved:true});
           }
-          return Response.json({...settings, geoip_epoch:1700000000, geoip_update:update, country_codes:["US","DE","RU"], upstreams:["ft5","ft1","ft6","ft7ru"],
+          return Response.json({...settings, geoip_epoch:1700000000, geoip_source:"sapics", geoip_update:update, country_codes:["US","DE","RU"], upstreams:["ft5","ft1","ft6","ft7ru"],
             errors:[{time:1,source:"VPN",host:"failed.test",profile:null,reason:"connection refused"}]});
         };
         const idle = () => until(()=>!$("#panel").disabled && !$("#routing-dialog").open);
@@ -1083,7 +1083,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         click("#routing-refresh");
         if (!await idle() || !shown("#routing-add")) return false;
         const status = $("#geoip-status");
-        if (!status.textContent.includes("2025") || status.classList.contains("warning")) return false;
+        if (!status.textContent.includes("Sapics server-country") || !status.textContent.includes("2025") || status.classList.contains("warning")) return false;
         update.ok = false;
         click("#routing-refresh");
         if (!await idle() || !status.textContent.includes("failed") || !status.classList.contains("warning")) return false;
@@ -1093,7 +1093,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         domains.value = "*.ru";
         const subnets = $("#routing-subnets");
         const countries = $("#routing-countries");
-        if (!$("#geoip-status").textContent.includes("2023")) return false;
+        if (!$("#geoip-status").textContent.includes("2023") || !$("#country-database").textContent.includes("Sapics server-country")) return false;
         subnets.value = "8.8.8.1/24";
         click("#routing-save");
         if (!shown("#routing-error") || !$("#routing-error").textContent.includes("8.8.8.1/24")) return false;

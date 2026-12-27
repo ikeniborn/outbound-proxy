@@ -5,7 +5,7 @@
 The proxy uses [maxminddb 0.34.1](https://docs.rs/maxminddb/0.34.1/maxminddb/) with default features.
 It reads a bounded local snapshot and verifies the database before use. Memory mapping and unsafe string decoding stay off.
 The lockfile adds only this package. The proxy also uses the existing ipnetwork and thiserror 2 dependencies.
-The [notices](rust-notices.txt) include the ISC license. The database is a separate site input.
+The [notices](rust-notices.txt) include the ISC license. Sapics server-country and MaxMind GeoLite2 Country use the same reader. Both databases remain separate site inputs.
 The tests use a synthetic three-network [MMDB fixture](../../crates/proxy/tests/support/country.b64) with no MaxMind records.
 
 ## Selection on 2026-12-16

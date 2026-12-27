@@ -365,7 +365,7 @@ impl Owner {
         })
     }
 
-    pub(crate) fn geoip_status(&self) -> (Option<u64>, Option<crate::geoip::Update>, bool) {
+    pub(crate) fn geoip_status(&self) -> crate::geoip::Status {
         self.0.transport.geoip.status()
     }
 
@@ -624,7 +624,7 @@ impl Owner {
         expiry: tokio::time::Instant,
         status: impl std::future::Future<Output = Result<bool, Error>>,
     ) -> Result<(), Error> {
-        let geoip_ready = self.geoip_status().0.is_some();
+        let geoip_ready = self.geoip_status().epoch.is_some();
         let transition = self.vpn_transition().await;
         let enabled = if self.vpn_installed() && !edit.routing.vpn_ready() {
             status.await

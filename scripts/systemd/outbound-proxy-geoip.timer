@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for GeoLite2 Country updates daily
+Description=Check for IP country database updates daily
 
 [Timer]
 OnCalendar=daily
