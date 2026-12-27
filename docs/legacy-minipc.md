@@ -123,8 +123,10 @@ services:
 ## Operate the WireGuard deployment
 
 The site uses the existing `minipc-outbound` project. Run ordinary Compose from the site directory as the deployment owner.
-During the approved upgrade, [mount the local GeoLite2 Country directory](operations.md#connect-the-local-database) on the proxy service and [set up the daily host update](operations.md#automate-daily-updates).
-Set the service override to the actual MiniPC proxy container name. Verify the active database date and last check. Stop the timer before a downgrade.
+During the approved upgrade, [mount the local country database directory](operations.md#connect-the-local-database) on the proxy service and [set up the daily host update](operations.md#automate-daily-updates).
+Use a proxy build with Sapics support and its matching host updater. The v0.18.0 reader accepts only MaxMind.
+Set the service override to the actual MiniPC proxy container name and `Environment=GEOIP_SOURCE=sapics`.
+Verify **Sapics server-country**, the active database date and the last check. Follow the [downgrade procedure](operations.md#automate-daily-updates) before reverting.
 After the upgrade, [configure RU and notru](operations.md#route-ipv4-addresses-without-a-hostname) only after confirming the actual profile assignments.
 Keep the wildcard active on notru. Verify regional and other numeric destinations separately from named traffic.
 Before reverting to a reader without subnet and country support, clear those fields with the new panel and verify both readers on a copy.

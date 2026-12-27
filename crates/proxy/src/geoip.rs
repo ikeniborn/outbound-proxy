@@ -58,9 +58,22 @@ fn read(file: File, limit: u64) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+fn source(db: &Reader<Vec<u8>>) -> Option<&'static str> {
+    let meta = db.metadata();
+    // Other Sapics products share this type, including the end-user location database.
+    let description = meta.description.get("en").map(String::as_str);
+    match (meta.database_type.as_str(), meta.ip_version, description) {
+        ("GeoLite2-Country", _, _) => Some("maxmind"),
+        ("Country (compat=GeoLite2-Country)", 4, Some("ip-location-db - server-country")) => {
+            Some("sapics")
+        }
+        _ => None,
+    }
+}
+
 fn verified(bytes: Vec<u8>) -> Result<Reader<Vec<u8>>, Error> {
     let db = Reader::from_source(bytes).map_err(|_| Error::InvalidSettings)?;
-    if db.metadata().database_type != "GeoLite2-Country" {
+    if source(&db).is_none() {
         return Err(Error::InvalidSettings);
     }
     db.verify().map_err(|_| Error::InvalidSettings)?;
@@ -69,20 +82,36 @@ fn verified(bytes: Vec<u8>) -> Result<Reader<Vec<u8>>, Error> {
 
 /// Bind the host's pending rename to the exact bytes verified through the read-only mount.
 pub fn check_geoip(path: &Path) -> Result<String, Error> {
+    check_geoip_for(path, None)
+}
+
+/// Reject a valid file from a different provider before publishing it.
+pub fn check_geoip_for(path: &Path, expected: Option<&str>) -> Result<String, Error> {
     let bytes = read(open(path)?.ok_or(Error::InvalidSettings)?, MAX_BYTES)?;
     let digest = Sha256::digest(&bytes);
-    verified(bytes)?;
+    let db = verified(bytes)?;
+    if expected.is_some() && expected != source(&db) {
+        return Err(Error::InvalidSettings);
+    }
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub(crate) struct Status {
+    pub epoch: Option<u64>,
+    pub source: Option<&'static str>,
+    pub update: Option<Update>,
+    pub failed: bool,
+}
+
 impl GeoIp {
-    pub(crate) fn status(&self) -> (Option<u64>, Option<Update>, bool) {
+    pub(crate) fn status(&self) -> Status {
         let state = self.0.read().unwrap();
-        (
-            state.reader.as_ref().map(|db| db.metadata().build_epoch),
-            state.update,
-            state.failed,
-        )
+        Status {
+            epoch: state.reader.as_ref().map(|db| db.metadata().build_epoch),
+            source: state.reader.as_deref().and_then(source),
+            update: state.update,
+            failed: state.failed,
+        }
     }
 }
 
@@ -173,6 +202,61 @@ mod tests {
     }
 
     #[test]
+    fn sapics_server_country_is_distinct_from_other_compatible_databases() {
+        let mut bytes = STANDARD
+            .decode(include_str!("../tests/support/country.b64").trim())
+            .unwrap();
+        // Keep the synthetic tree. Replace its MMDB metadata with the Sapics IPv4 header.
+        for (old, new) in [
+            (
+                &b"\x50GeoLite2-Country"[..],
+                &b"\x5d\x04Country (compat=GeoLite2-Country)"[..],
+            ),
+            (
+                &b"\x4cRouting test"[..],
+                &b"\x5d\x02ip-location-db - server-country"[..],
+            ),
+        ] {
+            let at = bytes.windows(old.len()).position(|v| v == old).unwrap();
+            bytes.splice(at..at + old.len(), new.iter().copied());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("country.mmdb");
+        std::fs::write(&file, &bytes).unwrap();
+        let mut transport = support::Ca::new().geo_transport();
+        assert_eq!(transport.geoip.status().source, Some("maxmind"));
+        assert!(check_geoip_for(&file, Some("maxmind")).is_err());
+        assert_eq!(
+            check_geoip_for(&file, Some("sapics")).unwrap(),
+            check_geoip(&file).unwrap()
+        );
+        transport.load_geoip(&file).unwrap();
+        assert_eq!(transport.geoip.status().source, Some("sapics"));
+        let rules = rules();
+        let route = |t: &Transport| {
+            t.profile_for_host(&rules, "8.8.8.8")
+                .unwrap()
+                .unwrap()
+                .name
+                .clone()
+        };
+        assert_eq!(route(&transport), "east");
+
+        for (field, replacement) in [
+            (&b"server-country"[..], &b"client-country"[..]),
+            (&b"ip_version\xa1\x04"[..], &b"ip_version\xa1\x06"[..]),
+        ] {
+            let mut other = bytes.clone();
+            let at = other.windows(field.len()).position(|v| v == field).unwrap();
+            other[at..at + field.len()].copy_from_slice(replacement);
+            std::fs::write(&file, other).unwrap();
+            assert!(transport.load_geoip(&file).is_err());
+            assert_eq!(transport.geoip.status().source, Some("sapics"));
+            assert_eq!(route(&transport), "east");
+        }
+    }
+
+    #[test]
     fn geoip_shared_reader_keeps_last_good() {
         let mut transport = support::Ca::new().transport();
         let listener = transport.clone();
@@ -230,8 +314,8 @@ mod tests {
         assert!(check_geoip(&file).is_err());
         std::fs::write(&update, br#"{"checked_at":42,"ok":true}"#).unwrap();
         assert!(transport.load_geoip(&file).is_err());
-        let (epoch, check, failed) = transport.geoip.status();
-        assert!(epoch.is_none() && failed && check.unwrap().ok);
+        let status = transport.geoip.status();
+        assert!(status.epoch.is_none() && status.failed && status.update.unwrap().ok);
 
         let bytes = STANDARD
             .decode(include_str!("../tests/support/country.b64").trim())
@@ -240,26 +324,26 @@ mod tests {
         assert_eq!(check_geoip(&file).unwrap().len(), 64);
         std::fs::write(&update, br#"{"checked_at":43,"ok":false}"#).unwrap();
         transport.load_geoip(&file).unwrap();
-        let (epoch, check, failed) = transport.geoip.status();
-        assert_eq!(epoch, Some(1700000000));
-        let check = check.unwrap();
+        let status = transport.geoip.status();
+        assert_eq!(status.epoch, Some(1700000000));
+        let check = status.update.unwrap();
         assert_eq!(check.checked_at, 43);
-        assert!(!check.ok && !failed);
+        assert!(!check.ok && !status.failed);
 
         std::fs::remove_file(&update).unwrap();
         std::os::unix::fs::symlink(&file, &update).unwrap();
         let mut restarted = support::Ca::new().transport();
         restarted.load_geoip(&file).unwrap();
-        let (epoch, check, failed) = restarted.geoip.status();
-        assert_eq!(epoch, Some(1700000000));
-        assert!(check.is_none() && failed);
+        let status = restarted.geoip.status();
+        assert_eq!(status.epoch, Some(1700000000));
+        assert!(status.update.is_none() && status.failed);
     }
 
     #[test]
     fn geoip_reads_both_fields_and_skips_unknown_addresses() {
         let transport = support::Ca::new().geo_transport();
         let mut rules = rules();
-        assert_eq!(transport.geoip.status().0.unwrap(), 1700000000);
+        assert_eq!(transport.geoip.status().epoch.unwrap(), 1700000000);
         for (host, expected) in [
             ("8.8.8.8", "east"),
             ("8.8.9.8", "west"),
@@ -357,6 +441,6 @@ mod tests {
         bytes[..3].fill(0xff);
         std::fs::write(file.path(), &bytes).unwrap();
         assert!(transport.load_geoip(file.path()).is_err());
-        assert!(transport.geoip.status().0.is_none());
+        assert!(transport.geoip.status().epoch.is_none());
     }
 }
