@@ -503,7 +503,7 @@ async fn serve(
         });
         let Ok(profile) = profile else {
             observation.end(End::Refused);
-            transport.record_failure(source, &host, None, "GeoLite2 Country unavailable");
+            transport.record_failure(source, &host, None, "GeoIP database unavailable");
             return Ok(empty(StatusCode::BAD_GATEWAY));
         };
         let selected = routing

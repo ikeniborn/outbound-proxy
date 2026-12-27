@@ -156,7 +156,12 @@ VPN DNS questions still follow domain rules.
 For a site-managed Compose deployment, use the following procedure. The standard installer does not provision this optional mount.
 Manual networks and domain rules work without a database.
 
-1. Install [GeoIP Update](https://dev.maxmind.com/geoip/updating-databases/) on the Docker host. Use the site account to create a dedicated `/etc/outbound-proxy/GeoIP.conf` with `AccountID`, `LicenseKey` and only `EditionIDs GeoLite2-Country`. Set owner root and mode 0600. Allow the host to follow MaxMind download redirects over HTTPS.
+The v0.18.0 reader supports only MaxMind. For Sapics, use a newer build with Sapics support and the matching host updater.
+The updater uses one source per check. It never switches sources on failure.
+
+1. Prepare the selected source on the Docker host.
+   - **Sapics** is the default for new sites. Install curl and allow HTTPS downloads and redirects from [Sapics IP Location DB releases](https://github.com/sapics/ip-location-db/releases). The updater fetches `server-country-ipv4.mmdb` and its SHA-256 file. No account, key or configuration file is required.
+   - **MaxMind** remains the default if `/etc/outbound-proxy/GeoIP.conf` contains an uncommented `AccountID` or `LicenseKey` directive. Install [GeoIP Update](https://dev.maxmind.com/geoip/updating-databases/). Set both directives and only `EditionIDs GeoLite2-Country` in this root-owned file with mode 0600. Allow MaxMind HTTPS download redirects.
 2. Keep the key outside the mount. Keep the database out of images, source control and catalog backups. Create a persistent directory that only the host can write.
 
 ```bash
@@ -172,7 +177,7 @@ services:
       - /var/lib/outbound-proxy-geoip:/run/op-geoip:ro
 ```
 
-4. Recreate the proxy once with the updated configuration. Keep country rules off until the first database loads. For an existing catalog with country rules, provision a verified `GeoLite2-Country.mmdb` with owner `0:10001` and mode `0640` before startup.
+4. Both sources use the existing filename `GeoLite2-Country.mmdb` inside the directory. The reader identifies the source from database metadata. Recreate the proxy once with the updated configuration. Keep country rules off until the first database loads. For an existing catalog with country rules, provision a verified `GeoLite2-Country.mmdb` with owner `0:10001` and mode `0640` before startup.
 
 #### Automate daily updates
 
@@ -184,8 +189,8 @@ sudo install -m 0644 scripts/systemd/outbound-proxy-geoip.{service,timer} /etc/s
 sudo systemctl daemon-reload
 ```
 
-2. Check the proxy container name. If it differs from `outbound-proxy-proxy-1`, set `Environment=PROXY_CONTAINER=<actual-name>` in a `[Service]` drop-in for `outbound-proxy-geoip.service`. Reload systemd after the edit.
-3. Run the initial update. In **Routing profiles**, use **Refresh profiles** after 30 seconds. Check the active database date and last check result before enabling country rules.
+2. Check the proxy container name. If it differs from `outbound-proxy-proxy-1`, set `Environment=PROXY_CONTAINER=<actual-name>` in a `[Service]` drop-in for `outbound-proxy-geoip.service`. To select a source explicitly, set `Environment=GEOIP_SOURCE=sapics` or `Environment=GEOIP_SOURCE=maxmind` in the same drop-in. A commented template alone selects Sapics. Reload systemd after the edit.
+3. Run the initial update. In **Routing profiles**, use **Refresh profiles** after 30 seconds. Check the active source, database date and last check result before enabling country rules.
 
 ```bash
 sudo systemctl start outbound-proxy-geoip.service
@@ -198,19 +203,21 @@ sudo systemctl enable --now outbound-proxy-geoip.timer
 sudo systemctl list-timers outbound-proxy-geoip.timer
 ```
 
-The host stages the download privately. The running proxy verifies the candidate as UID 10001 through the read-only mount. The host compares the digest and atomically publishes changed bytes only. A failed download or validation leaves the live file intact. The status file contains only the check time and result.
+The host stages the download privately. For Sapics it compares the file with the publisher’s SHA-256. This checks integrity but provides no independent signature. The running proxy verifies the selected source and candidate as UID 10001 through the read-only mount. The host compares the digest and atomically publishes changed bytes only. A failed download or validation leaves the live file intact. The status file contains only the check time and result.
 
 The service checks the local directory every 30 seconds. It verifies the file type, edition, structure and size (64 MiB maximum) before adopting a replacement. Existing connections keep their routes. The database date is the edition build date in UTC. The last check time uses browser local time and can advance even when the edition stays unchanged.
-If a check fails or the time stops advancing, inspect the timer and service journal on the host. Check the mount, container name and account configuration. Retry the service after correction. Follow the site agreement for updates and removal of old copies.
+If a check fails or the time stops advancing, inspect the timer and service journal on the host. Check the mount, container name, source and network access. For MaxMind, check the account configuration. Retry the service after correction. Follow the site agreement for updates and removal of old copies.
 
-Before downgrading to a proxy without the validator, disable the timer and wait for any active update to finish. This leaves the current database in place.
+Before downgrading to an older reader, disable the timer and wait for any active update to finish. This leaves the current database in place.
 
 ```bash
 sudo systemctl disable --now outbound-proxy-geoip.timer
 sudo systemctl status outbound-proxy-geoip.service
 ```
 
-No lookup sends an IP address to an external service. The database supplies estimates. An IP address can have different [location and registration countries](https://dev.maxmind.com/geoip/docs/databases/city-and-country/country-binary/).
+Before returning to v0.18.0, restore its updater and a verified MaxMind database. If MaxMind is unavailable, remove country assignments with the newer panel first. Move the Sapics file outside the mount and leave the timer disabled. Verify the older reader before restoring traffic.
+
+Lookups stay local. [Sapics server-country](https://github.com/sapics/ip-location-db#user-country-vs-server-country) estimates the destination server's country. It has no separate network registration field. MaxMind can report different [location and registration countries](https://dev.maxmind.com/geoip/docs/databases/city-and-country/country-binary/).
 
 #### Assign countries and networks
 
@@ -222,9 +229,9 @@ No lookup sends an IP address to an external service. The database supplies esti
 
 | First applicable rule for an allowed numeric IPv4 | Example |
 | --- | --- |
-| Manual subnet | A matching /32 overrides both country fields. |
+| Manual subnet | A matching /32 overrides country rules. |
 | IP location (`country.iso_code`) | A GB address registered in FR uses the GB profile when both are assigned. |
-| Network registration (`registered_country.iso_code`) | With only FR assigned, that address uses the FR profile. |
+| Network registration (MaxMind `registered_country.iso_code`) | With only FR assigned, that address uses the FR profile. |
 | Wildcard `*` | Unassigned or unknown countries use **notru** when it owns the wildcard. |
 
 A paused match reserves its addresses and stops the search. HTTP, Docker and WireGuard use DIRECT for that range. HTTPS refuses it.
@@ -237,7 +244,7 @@ A valid lookup with no country record can use the wildcard. Explicit subnets and
 If an external change deletes or damages the file, the running service retains its last verified snapshot and reports a warning.
 Restore a valid file before restarting. A cold start requires a valid file on disk. Check the displayed date before admitting traffic.
 
-Existing catalogs keep their behavior until edited. Before downgrading, remove manual networks and countries with the current panel.
+Switching sources can change numeric routes. Check representative IPs before restoring traffic. Before downgrading to a version older than v0.18.0, remove manual networks and countries with the current panel.
 Keep a usable domain profile if VPN must stay on. Verify the saved catalog with both readers.
 Turning off rules retains the fields. Older readers reject them.
 

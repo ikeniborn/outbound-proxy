@@ -1029,15 +1029,19 @@ const routingPanel = (() => {
     countries.value = [...values].join(", ");
     picker.value = "";
   };
-  const databaseDate = epoch => t("GeoLite2 Country · Database date {0}",
-    new Date(epoch * 1000).toLocaleDateString(document.documentElement.lang, {timeZone: "UTC"}));
-  function showDatabase({routing, geoip_epoch: epoch, geoip_update: update, geoip_reload_failed: failed}) {
+  function databaseDate({geoip_epoch, geoip_source}) {
+    const source = geoip_source === "sapics" ? "Sapics server-country" : "MaxMind GeoLite2 Country";
+    return t("{0} · Database date {1}", source,
+      new Date(geoip_epoch * 1000).toLocaleDateString(document.documentElement.lang, {timeZone: "UTC"}));
+  }
+  function showDatabase(data) {
+    const {routing, geoip_epoch: epoch, geoip_update: update, geoip_reload_failed: failed} = data;
     const status = el("geoip-status");
     const required = routing.enabled && routing.profiles.some(p => p.countries?.length);
     const parts = [];
-    if (epoch) parts.push(databaseDate(epoch));
-    else if (required) parts.push(t("GeoLite2 Country is unavailable. Requests requiring country rules are blocked."));
-    else if (failed || update) parts.push(t("GeoLite2 Country unavailable"));
+    if (epoch) parts.push(databaseDate(data));
+    else if (required) parts.push(t("The country database is unavailable. Requests requiring country rules are blocked."));
+    else if (failed || update) parts.push(t("GeoIP database unavailable"));
     if (failed && epoch) parts.push(t("Could not refresh local data. Using the last verified database."));
     if (update) {
       const time = new Date(update.checked_at * 1000).toLocaleString(document.documentElement.lang);
@@ -1580,8 +1584,8 @@ const routingPanel = (() => {
     const options = codes.map(code => new Option(regions.of(code) + " · " + code, code));
     options.sort((a, b) => a.text.localeCompare(b.text, language));
     picker.replaceChildren(new Option(t("Add a country…"), ""), ...options);
-    el("country-database").textContent = source.geoip_epoch ? databaseDate(source.geoip_epoch)
-      : t("Load GeoLite2 Country before enabling country rules.");
+    el("country-database").textContent = source.geoip_epoch ? databaseDate(source)
+      : t("Load a country database before enabling country rules.");
     message(error, "");
     message(notice, "");
     el("routing-impact").textContent = routing.enabled

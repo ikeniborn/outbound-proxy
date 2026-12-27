@@ -1180,6 +1180,7 @@ async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() 
         json!({"routing":value["routing"], "generation":value["generation"]}).to_string()
     };
     assert_eq!(edit["geoip_epoch"], Value::Null);
+    assert_eq!(edit.get("geoip_source"), Some(&Value::Null));
     assert_eq!(edit.get("geoip_update"), Some(&Value::Null));
     assert_eq!(edit["geoip_reload_failed"], false);
     assert_eq!(edit["country_codes"].as_array().unwrap().len(), 249);
