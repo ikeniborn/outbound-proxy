@@ -151,7 +151,28 @@ impl HttpsConfig {
         env
     }
 
+    fn public_addresses(&self) -> Vec<(&'static str, String)> {
+        let address = |target, port| match self.edge() {
+            Some(edge) => edge.hostname(target).ok().map(|name| format!("{name}:443")),
+            None => self
+                .ports()
+                .into_iter()
+                .find(|p| p.1 == port)
+                .map(|(ip, _, published)| format!("{ip}:{published}")),
+        };
+        [
+            ("OP_HTTPS_PASSWORD_ADDRESS", address(PASSWORD, 18444)),
+            ("OP_HTTPS_DEVICE_ADDRESS", address(DEVICE, 18443)),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect()
+    }
+
     pub(crate) fn overlay(&self, service: &mut Value, networks: &mut Value) {
+        for (key, address) in self.public_addresses() {
+            service["environment"][key] = json!(address);
+        }
         for (key, value) in self.environment() {
             service["environment"][key] = json!(value);
         }
@@ -296,6 +317,21 @@ pub(crate) fn check_env(
     config: &Config,
     env: &std::collections::HashMap<&str, &str>,
 ) -> Result<()> {
+    // Older installations omit both display addresses. Validate the pair when present.
+    let keys = ["OP_HTTPS_PASSWORD_ADDRESS", "OP_HTTPS_DEVICE_ADDRESS"];
+    if keys.iter().any(|key| env.contains_key(key)) {
+        let addresses = config
+            .https
+            .as_ref()
+            .map(HttpsConfig::public_addresses)
+            .unwrap_or_default();
+        for key in keys {
+            if env.get(key).copied() != addresses.iter().find(|p| p.0 == key).map(|p| p.1.as_str())
+            {
+                return Err(MISMATCH);
+            }
+        }
+    }
     let expected = config
         .https
         .as_ref()
@@ -560,6 +596,23 @@ fn protected_input(dir: &str, name: &str, uid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_address_check_accepts_legacy_and_rejects_drift() {
+        let config: Config = serde_json::from_value(json!({
+            "image":format!("sha256:{}", "a".repeat(64)),
+            "port":18888, "inventory":false, "clients":false,
+            "https":{"password_dir":"/srv/password",
+                "ingress":{"mode":"standalone","bind":"192.0.2.10","password_port":443}}
+        }))
+        .unwrap();
+        let mut env = std::collections::HashMap::from([("OP_PASSWORD_DIR", PASSWORD)]);
+        assert!(check_env(&config, &env).is_ok());
+        env.insert("OP_HTTPS_PASSWORD_ADDRESS", "other.test:443");
+        assert!(check_env(&config, &env).is_err());
+        env.insert("OP_HTTPS_PASSWORD_ADDRESS", "192.0.2.10:443");
+        assert!(check_env(&config, &env).is_ok());
+    }
 
     #[test]
     fn rollback_history_respects_the_https_fields_on_the_target_image() {

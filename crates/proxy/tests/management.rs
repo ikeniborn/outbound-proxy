@@ -77,6 +77,23 @@ fn environment() -> HashMap<String, String> {
 }
 
 #[test]
+fn public_addresses_exclude_credentials_and_paths() {
+    let mut env = environment();
+    for invalid in [
+        "user:secret@proxy.test:443",
+        "https://proxy.test:443",
+        "proxy.test:0",
+        "proxy.test:443/path",
+        "proxy.test:443?key",
+        "0.0.0.0:443",
+        "proxy.test:443\r\n",
+    ] {
+        env.insert("OP_HTTPS_PASSWORD_ADDRESS".into(), invalid.into());
+        assert!(network::configured(&env).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn inventory_requires_both_options_and_validates_the_fixed_name() {
     let mut env = environment();
     assert!(!network::configured(&env).unwrap().inventory);
@@ -150,6 +167,12 @@ impl Fixture {
             env.insert("OP_CLIENT_IP".into(), "127.0.0.17".into());
             env.insert("OP_CLIENT_SUBNET".into(), "127.0.0.16/28".into());
             env.insert("OP_INVENTORY_NETWORK".into(), "op-iv-clients".into());
+        }
+        if accounts.is_some() {
+            env.insert(
+                "OP_HTTPS_PASSWORD_ADDRESS".into(),
+                "proxy.example.test:443".into(),
+            );
         }
         let mut network = network::configured(&env)
             .unwrap()
@@ -1235,6 +1258,12 @@ async fn proxy_traffic_is_private_and_the_header_tracks_live_listeners() {
     let url = "/api/proxy/traffic";
     server.get(url, "", 403).await;
     server.get("/api/docker/traffic", "", 403).await;
+    let connections = "/api/proxy/connections";
+    server.get(connections, "", 403).await;
+    assert_eq!(
+        server.get(connections, &auth, 200).await.json(),
+        json!({"password":"proxy.example.test:443","device":null,"docker":null})
+    );
     assert_eq!(
         server.get("/api/docker/traffic", &auth, 200).await.json(),
         json!({"listener":null,"clients":[]})

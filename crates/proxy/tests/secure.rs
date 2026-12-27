@@ -235,6 +235,13 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
         assert_eq!(both.as_array().unwrap().len(), 2);
         assert_ne!(both[0]["client"], rows[0]["client"]);
         assert_eq!(both[1], rows[0]);
+        // A public IPv4 uses the wildcard without a DNS query or an alternate direct dial.
+        let (reply, ()) = tokio::join!(request(&allowed, "8.8.8.8"), async {
+            let mut up = upstream(&ca, &server, "8.8.8.8").await;
+            up.write_all(b"literal").await.unwrap();
+            up.shutdown().await.unwrap();
+        });
+        assert!(reply.unwrap().ends_with("literal"));
     })
     .await;
     owner.shutdown().await;
@@ -259,10 +266,11 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
             .await
             .unwrap_or_default()
             .is_empty());
-        let reply = request(&client(&ca, Some(replacement)), "site.test")
-            .await
-            .unwrap();
-        assert!(reply.starts_with("HTTP/1.1 403"));
+        let allowed = client(&ca, Some(replacement));
+        for host in ["site.test", "8.8.8.8", "149.154.167.51"] {
+            let reply = request(&allowed, host).await.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 403"));
+        }
     })
     .await;
     owner.shutdown().await;
@@ -294,6 +302,14 @@ fn basic(login: &str, password: &str) -> String {
 }
 
 async fn send_password(ca: &Ca, headers: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
+    send_target(ca, "site.test", headers).await
+}
+
+async fn send_target(
+    ca: &Ca,
+    target: &str,
+    headers: &str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
     let mut tls = client(ca, None)
         .connect(
             "127.0.0.5".parse::<std::net::IpAddr>().unwrap().into(),
@@ -302,8 +318,7 @@ async fn send_password(ca: &Ca, headers: &str) -> tokio_rustls::client::TlsStrea
         .await
         .unwrap();
     tls.write_all(
-        format!("CONNECT site.test:443 HTTP/1.1\r\nHost: site.test:443\r\n{headers}\r\n")
-            .as_bytes(),
+        format!("CONNECT {target}:443 HTTP/1.1\r\nHost: {target}:443\r\n{headers}\r\n").as_bytes(),
     )
     .await
     .unwrap();
@@ -447,7 +462,8 @@ async fn password_challenge_and_targeted_revocation() {
             dns: Default::default(),
         }],
         routing: serde_json::from_value(json!({"enabled":true,"profiles":[
-            {"name":"default","domains":["site.test"],"upstreams":["numeric"]}
+            {"name":"off","domains":["off.test"],"disabled":true,"upstreams":[]},
+            {"name":"catch-all","domains":["*"],"upstreams":["numeric"]}
         ]}))
         .unwrap(),
         ..State::default()
@@ -517,7 +533,47 @@ async fn password_challenge_and_targeted_revocation() {
         .await
         .0
         .starts_with("HTTP/1.1 503"));
-    let (mut second, mut second_up) = within(open(other)).await;
+    let target = "149.154.167.51";
+    for (host, status) in [(target, 407), ("149.154.176.1", 407), ("127.0.0.1", 403)] {
+        let mut denied = send_target(&ca, host, "").await;
+        assert!(head(&mut denied)
+            .await
+            .starts_with(&format!("HTTP/1.1 {status}")));
+    }
+    let (mut second, mut second_up) = within(async {
+        tokio::join!(
+            async {
+                let mut client = send_target(&ca, target, &other).await;
+                assert!(head(&mut client).await.starts_with("HTTP/1.1 200"));
+                client
+            },
+            upstream(&ca, &server, target)
+        )
+    })
+    .await;
+    // Force backpressure before the upstream consumes the 8 MiB upload.
+    within(async {
+        tokio::join!(
+            async {
+                for n in 0..128u8 {
+                    second.write_all(&vec![n; 65536]).await.unwrap();
+                }
+                second.flush().await.unwrap();
+                assert_eq!(second.read_u8().await.unwrap(), b'K');
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let mut chunk = vec![0; 65536];
+                for n in 0..128u8 {
+                    second_up.read_exact(&mut chunk).await.unwrap();
+                    assert!(chunk.iter().all(|&b| b == n));
+                }
+                second_up.write_all(b"K").await.unwrap();
+                second_up.flush().await.unwrap();
+            }
+        );
+    })
+    .await;
     let rows = panel_request(&owner, &ca, "analytics/clients", None).await;
     assert_eq!(rows.as_array().unwrap().len(), 2);
     for row in rows.as_array().unwrap() {
@@ -527,6 +583,11 @@ async fn password_challenge_and_targeted_revocation() {
         assert_eq!(row["failures"], 0);
     }
     assert_ne!(rows[0]["client"], rows[1]["client"]);
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["host"] == target && r["profile"] == "catch-all"));
     let rotated = record("alice", "new");
     replace(&[&rotated, &bob]);
     within(async {

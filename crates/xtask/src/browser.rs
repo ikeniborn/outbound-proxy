@@ -360,12 +360,22 @@ impl Browser {
         self.navigate()?;
         self.listener_settings()?;
         self.until("local panel","!document.querySelector('#panel').hidden && document.querySelector('#enabled').textContent==='Disabled' && document.querySelector('#empty').hidden===false")?;
-        self.until(
-            "published forwarding endpoint",
-            "document.querySelector('#port-form').hidden &&
-             !document.querySelector('#host-listeners').hidden &&
-             document.querySelector('#endpoints').innerText==='127.0.0.1:18888'",
-        )?;
+        if self.execute("return !!document.querySelector('#connections')", json!([]))? == true {
+            self.screen("access")?;
+            self.until(
+                "local proxy address",
+                "document.querySelector('#port-form').hidden &&
+                 document.querySelector('#local-endpoint').innerText==='http://127.0.0.1:18888'",
+            )?;
+            self.screen("overview")?;
+        } else {
+            self.until(
+                "published forwarding endpoint",
+                "document.querySelector('#port-form').hidden &&
+                 !document.querySelector('#host-listeners').hidden &&
+                 document.querySelector('#endpoints').innerText==='127.0.0.1:18888'",
+            )?;
+        }
         let errors = json!([
             self.api("/api/state", None, false, 403)?,
             self.api("/api/action", Some(r#"{"action":"disable"}"#), false, 403)?,

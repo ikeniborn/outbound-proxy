@@ -30,7 +30,10 @@ function showScreen(next) {
   restartHealthPoll();
   if (next === "access" || next === "settings") refreshProxyTraffic();
   if (next === "vpn") window.wireguard.refresh();
-  if (next === "access") passwordAccess.load().catch(error => notice(error.message, true));
+  if (next === "access") {
+    loadConnections();
+    passwordAccess.load().catch(error => notice(error.message, true));
+  }
   if (next === "analytics") domainAnalytics.load();
 }
 
@@ -209,6 +212,7 @@ async function request(path, data) {
     csrf = "";
     clearUpstreamRates();
     drawBridge(null);
+    clearConnections();
     clearProxyTraffic();
     el("proxy-listeners").textContent = "";
     el("proxy-listeners").hidden = true;
@@ -415,17 +419,45 @@ function drawBridge(bridge) {
   if (!bridge) return;
   const messages = {
     missing: t("Network has not been created."),
-    unavailable: t("Container names are unavailable. Showing clients seen by the proxy."),
+    unavailable: t("Showing addresses seen by the proxy. Names require a current bridge list."),
     conflict: t("The existing network configuration conflicts with the dedicated bridge.")
   };
   el("bridge-status").textContent = messages[bridge.status] || "";
   el("bridge-status").hidden = !el("bridge-status").textContent;
 }
 
+let connectionRead = 0;
+
+function clearConnections() {
+  ++connectionRead;
+  for (const field of el("connections").querySelectorAll("dd, #docker-subnet, #https-status")) field.textContent = "";
+  el("device-address").hidden = el("docker-details").hidden = el("docker-off").hidden = true;
+}
+
+async function loadConnections() {
+  const current = ++connectionRead;
+  let data;
+  try {
+    data = await request("/api/proxy/connections");
+  } catch {
+    if (current !== connectionRead) return;
+  }
+  if (current !== connectionRead) return;
+  const absent = data ? t("Not configured") : t("Address unavailable");
+  for (const kind of ["password", "device"]) {
+    const address = data?.[kind];
+    el(kind + "-endpoint").textContent = address ? "https://" + address :
+      address === "" ? t("Public address not supplied") : absent;
+  }
+  el("device-address").hidden = data?.device == null;
+  const listener = data?.docker;
+  el("docker-endpoint").textContent = listener ? "http://" + listener.ip + ":" + listener.port : absent;
+  el("docker-details").hidden = !listener;
+  el("docker-subnet").textContent = listener?.subnet || "";
+  el("docker-off").hidden = !listener || dockerEnabled;
+}
+
 function drawDockerTraffic(data) {
-  const listener = data?.listener;
-  el("docker-endpoint").textContent = listener ? "http://" + listener.ip + ":" + listener.port : "—";
-  el("docker-subnet").textContent = listener?.subnet || inventory?.subnet || "—";
   const peers = new Map(data?.clients.map(client => [client.ip, client]));
   if (data) {
     for (const ip of proxySamples.keys()) if (!peers.has(ip)) proxySamples.delete(ip);
@@ -470,7 +502,10 @@ function drawDockerTraffic(data) {
     add(el("members").insertRow(), ip, name);
     peers.delete(ip);
   }
-  for (const ip of peers.keys()) add(el("docker-rows").insertRow(), ip, "—");
+  for (const [ip, peer] of peers) {
+    const gateway = peer.gateway || inventory?.gateway === ip;
+    add(el("docker-rows").insertRow(), ip, gateway ? t("Bridge gateway") : peer.name || t("Unknown"));
+  }
 }
 
 function draw(state, updatedUpstream) {
@@ -478,15 +513,21 @@ function draw(state, updatedUpstream) {
   el("panel").hidden = false;
   el("running").textContent = state.running === null ? t("Unknown") : state.running ? t("Running") : t("Stopped");
   el("service-dot").classList.toggle("online", state.running);
-  el("proxy-listeners").textContent = state.running ? state.proxyListeners || "" : "";
+  const https = state.proxyListeners === "HTTP + HTTPS";
+  el("proxy-listeners").textContent = state.running && state.proxyListeners
+    ? t(https ? "Active protocols · HTTP and HTTPS" : "Active protocols · HTTP") : "";
   el("proxy-listeners").hidden = !el("proxy-listeners").textContent;
   el("enabled").textContent = state.enabled ? t("Enabled") : t("Disabled");
   el("boot").textContent = state.boot_enabled === null ? t("Unknown") : state.boot_enabled ? t("Enabled") : t("Disabled");
   el("pending").hidden = !state.recovery_pending;
   el("disable").disabled = state.running === false && !state.enabled && state.boot_enabled === false;
   el("port-form").hidden = Boolean(state.deployment);
-  el("host-listeners").hidden = !state.deployment;
-  if (state.deployment) el("endpoints").textContent = state.deployment.endpoints.join(" · ");
+  el("address-note").hidden = !state.deployment;
+  const [local, lan] = state.deployment?.endpoints || [];
+  el("local-endpoint").textContent = local ? "http://" + local :
+    state.port ? "http://127.0.0.1:" + state.port : t("Not configured");
+  el("lan-endpoint").textContent = lan ? "http://" + lan : t("Not configured");
+  el("https-status").textContent = https && state.running ? "" : t("HTTPS is inactive.");
   el("port").value = state.port;
   el("failover").checked = state.failover;
   el("docker").checked = state.docker;
@@ -503,6 +544,7 @@ function draw(state, updatedUpstream) {
   const replaced = updatedUpstream === state.selected || dockerEnabled !== state.docker
     || previous?.host !== current?.host || previous?.port !== current?.port;
   dockerEnabled = state.docker;
+  if (activeScreen === "access") loadConnections();
   for (const key of upstreamTraffic.keys()) {
     if (key === updatedUpstream || !state.upstreams.some(entry => entry.name === key)) upstreamTraffic.delete(key);
   }
