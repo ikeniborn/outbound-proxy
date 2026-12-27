@@ -3,9 +3,14 @@ use crate::analytics::{Attempt, ProxyTraffic};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    fs::OpenOptions,
+    io::Read,
     net::Ipv4Addr,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 const LIMIT: usize = 500;
@@ -102,9 +107,129 @@ impl Clients {
     }
 }
 
+// This optional host projection is display-only. Never resolve client IPs via DNS.
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    network: String,
+    subnet: String,
+    gateway: Ipv4Addr,
+    members: HashMap<Ipv4Addr, String>,
+}
+
+fn snapshot(path: &Path, network: &str, listener: &Value) -> Option<Snapshot> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(30) {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(inventory::RESPONSE_LIMIT as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > inventory::RESPONSE_LIMIT {
+        return None;
+    }
+    let mut data: Snapshot = crate::strict_json(&raw)?;
+    let own = listener["ip"].as_str()?.parse::<Ipv4Addr>().ok()?;
+    let subnet = data.subnet.parse::<ipnet::Ipv4Net>().ok()?;
+    data.members.remove(&own)?;
+    if data.network != network
+        || data.subnet != listener["subnet"].as_str()?
+        || !subnet.contains(&data.gateway)
+        || data.gateway == own
+        || data.members.iter().any(|(ip, name)| {
+            !subnet.contains(ip) || *ip == data.gateway || inventory::network_name(name).is_none()
+        })
+    {
+        return None;
+    }
+    Some(data)
+}
+
+pub(crate) async fn label_clients(traffic: &mut Value, network: String) {
+    let listener = traffic["listener"].clone();
+    if listener.is_null() || traffic["clients"].as_array().is_none_or(Vec::is_empty) {
+        return;
+    }
+    let Ok(Some(data)) = tokio::task::spawn_blocking(move || {
+        snapshot(
+            Path::new("/run/op-inventory/clients.json"),
+            &network,
+            &listener,
+        )
+    })
+    .await
+    else {
+        return;
+    };
+    for peer in traffic["clients"].as_array_mut().unwrap() {
+        let Some(ip) = peer["ip"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
+        if ip == data.gateway {
+            peer["gateway"] = json!(true);
+        } else if let Some(name) = data.members.get(&ip) {
+            peer["name"] = json!(name);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_snapshot_requires_a_fresh_matching_bridge_and_unambiguous_ips() {
+        use std::{
+            fs,
+            time::{Duration, SystemTime},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.json");
+        let listener = json!({"subnet":"172.29.241.0/28","ip":"172.29.241.2"});
+        let data = json!({"network":"site","subnet":"172.29.241.0/28","gateway":"172.29.241.1",
+            "members":{"172.29.241.2":"proxy","172.29.241.8":"peer-a"}});
+        let read = || snapshot(&path, "site", &listener);
+        assert!(read().is_none());
+        fs::write(&path, data.to_string()).unwrap();
+        let names = read().unwrap();
+        assert_eq!(names.members.len(), 1);
+        assert_eq!(names.members[&Ipv4Addr::new(172, 29, 241, 8)], "peer-a");
+        assert!(snapshot(&path, "different", &listener).is_none());
+        for (key, value) in [
+            ("subnet", json!("172.29.241.0/24")),
+            ("gateway", json!("192.168.10.1")),
+            ("members", json!({"172.29.241.8":"peer-a"})),
+            (
+                "members",
+                json!({"172.29.241.2":"proxy","172.29.241.1":"peer-a"}),
+            ),
+            (
+                "members",
+                json!({"172.29.241.2":"proxy","10.0.0.9":"peer-a"}),
+            ),
+            (
+                "members",
+                json!({"172.29.241.2":"proxy","172.29.241.8":"<not-a-name>"}),
+            ),
+        ] {
+            let mut bad = data.clone();
+            bad[key] = value;
+            fs::write(&path, bad.to_string()).unwrap();
+            assert!(read().is_none(), "{key}");
+        }
+        fs::write(&path, data.to_string()).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(31))
+            .unwrap();
+        assert!(read().is_none());
+    }
 
     #[test]
     fn docker_clients_share_counters_and_keep_live_peers_at_capacity() {

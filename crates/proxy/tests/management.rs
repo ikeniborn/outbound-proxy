@@ -77,6 +77,23 @@ fn environment() -> HashMap<String, String> {
 }
 
 #[test]
+fn public_addresses_exclude_credentials_and_paths() {
+    let mut env = environment();
+    for invalid in [
+        "user:secret@proxy.test:443",
+        "https://proxy.test:443",
+        "proxy.test:0",
+        "proxy.test:443/path",
+        "proxy.test:443?key",
+        "0.0.0.0:443",
+        "proxy.test:443\r\n",
+    ] {
+        env.insert("OP_HTTPS_PASSWORD_ADDRESS".into(), invalid.into());
+        assert!(network::configured(&env).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn inventory_requires_both_options_and_validates_the_fixed_name() {
     let mut env = environment();
     assert!(!network::configured(&env).unwrap().inventory);
@@ -150,6 +167,12 @@ impl Fixture {
             env.insert("OP_CLIENT_IP".into(), "127.0.0.17".into());
             env.insert("OP_CLIENT_SUBNET".into(), "127.0.0.16/28".into());
             env.insert("OP_INVENTORY_NETWORK".into(), "op-iv-clients".into());
+        }
+        if accounts.is_some() {
+            env.insert(
+                "OP_HTTPS_PASSWORD_ADDRESS".into(),
+                "proxy.example.test:443".into(),
+            );
         }
         let mut network = network::configured(&env)
             .unwrap()
@@ -599,7 +622,7 @@ impl Fixture {
         if status == 400 && message.starts_with("POST /api/routing ") {
             assert_eq!(
                 serde_json::from_str::<Value>(body).unwrap(),
-                json!({"error":"Check profile names, overlapping domains and upstream membership."})
+                json!({"error":"Check profile names, domains, countries, public subnets and upstream membership. Manual subnets must not overlap."})
             );
         } else if [400, 403, 404].contains(&status) {
             assert_eq!(
@@ -1148,7 +1171,7 @@ async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() 
     assert_eq!(edit["routing"]["profiles"], json!([]));
     edit["routing"] = json!({
         "enabled":true,
-        "profiles":[{"name":"home","upstreams":[],"domains":["private.example"]},
+        "profiles":[{"name":"home","upstreams":[],"domains":["private.example"],"subnets":["8.8.8.0/24"],"countries":["RU","DE"]},
                     {"name":"office","upstreams":[],"domains":["work.example"]}]
     });
     assert_eq!(edit["errors"], json!([]));
@@ -1156,8 +1179,21 @@ async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() 
     let payload = |value: &Value| {
         json!({"routing":value["routing"], "generation":value["generation"]}).to_string()
     };
+    assert_eq!(edit["geoip_epoch"], Value::Null);
+    assert_eq!(edit.get("geoip_update"), Some(&Value::Null));
+    assert_eq!(edit["geoip_reload_failed"], false);
+    assert_eq!(edit["country_codes"].as_array().unwrap().len(), 249);
+    server.post(path, &payload(&edit), "", 403).await;
+    let mut invalid = edit.clone();
+    invalid["routing"]["profiles"][1]["countries"] = json!(["RU"]);
+    server.post(path, &payload(&invalid), &auth, 400).await;
+    server.post(path, &payload(&edit), &auth, 503).await;
+    // Preparing a catalog with routing off requires no database.
+    edit["routing"]["enabled"] = json!(false);
     let body = payload(&edit);
-    server.post(path, &body, "", 403).await;
+    let mut invalid = edit.clone();
+    invalid["routing"]["profiles"][1]["subnets"] = json!(["8.8.8.128/25"]);
+    server.post(path, &payload(&invalid), &auth, 400).await;
     server.post(path, &body, &auth, 200).await;
     server.post(path, &body, &auth, 409).await;
     let current = server.get(path, &auth, 200).await.json();
@@ -1235,6 +1271,12 @@ async fn proxy_traffic_is_private_and_the_header_tracks_live_listeners() {
     let url = "/api/proxy/traffic";
     server.get(url, "", 403).await;
     server.get("/api/docker/traffic", "", 403).await;
+    let connections = "/api/proxy/connections";
+    server.get(connections, "", 403).await;
+    assert_eq!(
+        server.get(connections, &auth, 200).await.json(),
+        json!({"password":"proxy.example.test:443","device":null,"docker":null})
+    );
     assert_eq!(
         server.get("/api/docker/traffic", &auth, 200).await.json(),
         json!({"listener":null,"clients":[]})

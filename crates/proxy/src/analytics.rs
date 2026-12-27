@@ -347,6 +347,8 @@ mod tests {
             check_domain: "example.com".into(),
             dns: None,
             name: "work".into(),
+            countries: vec![],
+            subnets: vec![],
             domains: vec![],
             upstreams: vec![],
         };

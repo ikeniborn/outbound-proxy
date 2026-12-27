@@ -498,7 +498,14 @@ async fn serve(
             .map(|connection| (connection, connection.request(connect)));
         let host = request.uri().host().unwrap_or_default().to_owned();
         let enabled = routing.filter(|r| r.routes.rules.enabled);
-        let profile = enabled.and_then(|r| r.routes.rules.matching(&host));
+        let profile = enabled.map_or(Ok(None), |r| {
+            transport.profile_for_host(&r.routes.rules, &host)
+        });
+        let Ok(profile) = profile else {
+            observation.end(End::Refused);
+            transport.record_failure(source, &host, None, "GeoLite2 Country unavailable");
+            return Ok(empty(StatusCode::BAD_GATEWAY));
+        };
         let selected = routing
             .filter(|_| enabled.is_none())
             .map(|_| transport.channels.current_name(entry));

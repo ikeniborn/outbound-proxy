@@ -18,6 +18,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 inventory = { version = "=0.1.0", path = "../inventory" }
 ipnet.workspace = true
 libc.workspace = true
+maxminddb = "0.34.1"
 percent-encoding = "2"
 rpassword = "7"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

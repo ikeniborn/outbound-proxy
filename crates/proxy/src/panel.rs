@@ -81,6 +81,7 @@ enum Request {
     Access(Option<crate::password::Edit>, Instant),
     Analytics { clear: bool, expiry: Instant },
     Clients(Instant),
+    Connections(Instant),
     Traffic { docker: bool, expiry: Instant },
     Quality { details: bool, expiry: Instant },
     RevealUri(MemberRequest, Instant),
@@ -229,6 +230,7 @@ impl Panel {
                 "text/javascript; charset=utf-8",
                 include_str!("../../../scripts/outbound_proxy/web/qrcodegen.js").into(),
             )),
+            "/api/proxy/connections" => Ok(Request::Connections(self.authenticate(headers)?)),
             "/api/analytics/clients" => Ok(Request::Clients(self.authenticate(headers)?)),
             "/api/proxy/traffic" | "/api/docker/traffic" => Ok(Request::Traffic {
                 docker: path == "/api/docker/traffic",
@@ -445,12 +447,22 @@ impl Panel {
                 Ok(()) => Reply::json(202, json!({"checking":true})),
                 Err(error) => Reply::error(409, &error.to_string()),
             },
+            Request::Connections(expiry) => {
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
+                }
+                Reply::json(200, self.service.owner.connections())
+            }
             Request::Traffic { docker, expiry } => {
                 if Instant::now() >= expiry {
                     return Reply::error(403, "Request rejected.");
                 }
                 if docker {
-                    Reply::json(200, self.service.owner.docker_traffic())
+                    let report = self.service.owner.docker_report().await;
+                    if Instant::now() >= expiry {
+                        return Reply::error(403, "Request rejected.");
+                    }
+                    Reply::json(200, report)
                 } else {
                     Reply::json(200, &self.service.owner.analytics().proxy_traffic)
                 }
@@ -570,6 +582,11 @@ impl Panel {
                     data["upstreams"] =
                         json!(view.upstreams.iter().map(|u| &u.name).collect::<Vec<_>>());
                     data["errors"] = json!(self.service.owner.routing_errors());
+                    let (epoch, update, failed) = self.service.owner.geoip_status();
+                    data["geoip_epoch"] = json!(epoch);
+                    data["geoip_update"] = json!(update);
+                    data["geoip_reload_failed"] = json!(failed);
+                    data["country_codes"] = json!(gateway_api::country_codes().collect::<Vec<_>>());
                     Reply::json(200, data)
                 }
                 _ => Reply::error(503, "Routing settings unavailable. Check recovery status."),
@@ -584,12 +601,15 @@ impl Panel {
                     Err(crate::Error::GatewayUnavailable) => {
                         Reply::error(503, &crate::Error::GatewayUnavailable.to_string())
                     }
+                    Err(crate::Error::GeoipUnavailable) => {
+                        Reply::error(503, &crate::Error::GeoipUnavailable.to_string())
+                    }
                     Err(crate::Error::InvalidDns) => {
                         Reply::error(400, &crate::Error::InvalidDns.to_string())
                     }
                     Err(crate::Error::InvalidSettings) => Reply::error(
                         400,
-                        "Check profile names, overlapping domains and upstream membership.",
+                        "Check profile names, domains, countries, public subnets and upstream membership. Manual subnets must not overlap.",
                     ),
                     Err(crate::Error::InvalidGeneration) => {
                         Reply::error(409, "Settings changed. Reopen routing profiles.")

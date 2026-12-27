@@ -17,7 +17,11 @@ use rustls::{
     server::WebPkiClientVerifier,
     RootCertStore, ServerConfig,
 };
-use std::{net::Ipv4Addr, path::Path, sync::Arc};
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    path::Path,
+    sync::Arc,
+};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::Instant};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
@@ -133,7 +137,7 @@ impl Identity {
     }
 }
 
-fn parse(head: &[u8]) -> Result<(String, Option<&[u8]>), Error> {
+fn parse<'a>(head: &'a [u8], policy: &Policy) -> Result<(String, Option<&'a [u8]>), Error> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
     if request.parse(head).map_err(|_| Error::InvalidUri)? != httparse::Status::Complete(head.len())
@@ -151,12 +155,17 @@ fn parse(head: &[u8]) -> Result<(String, Option<&[u8]>), Error> {
         .headers
         .iter()
         .filter(|h| h.name.eq_ignore_ascii_case("host"));
-    // CONNECT requires a multi-label hostname, without service labels or a trailing dot.
-    if DnsName::try_from(name.as_str()).is_err()
-        || name.contains('_')
-        || !name
-            .rsplit_once('.')
-            .is_some_and(|(_, last)| last.bytes().any(|b| b.is_ascii_lowercase()))
+    let allowed = match name.parse::<Ipv4Addr>() {
+        Ok(ip) => policy.allows_tcp(SocketAddrV4::new(ip, 443)),
+        Err(_) => {
+            DnsName::try_from(name.as_str()).is_ok()
+                && !name.contains('_')
+                && name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, last)| last.bytes().any(|b| b.is_ascii_lowercase()))
+        }
+    };
+    if !allowed
         || !hosts
             .next()
             .is_some_and(|h| h.value.eq_ignore_ascii_case(authority.as_bytes()))
@@ -193,7 +202,12 @@ impl Gateway {
         client: Client,
         observation: &Observation,
     ) -> Result<TunnelIo, Error> {
-        let profile = self.routes.rules.matching(host).ok_or(Error::Refused)?;
+        // Literal targets keep their validated address throughout the tunnel.
+        let pinned = host.parse::<Ipv4Addr>().ok();
+        let profile = self
+            .transport
+            .profile_for_host(&self.routes.rules, host)?
+            .ok_or(Error::Refused)?;
         let candidates = self
             .transport
             .profile_candidates(&self.routes.entries, &profile.upstreams);
@@ -212,10 +226,14 @@ impl Gateway {
             }
             observation.select(Some(&member.name));
             let result = bounded(budget, async {
-                let address = self
-                    .transport
-                    .resolve_https(&member, host, &self.policy, budget)
-                    .await?;
+                let address = match pinned {
+                    Some(ip) => SocketAddrV4::new(ip, 443),
+                    None => {
+                        self.transport
+                            .resolve_https(&member, host, &self.policy, budget)
+                            .await?
+                    }
+                };
                 open_checked(&self.transport, &member, address).await
             })
             .await;
@@ -269,7 +287,7 @@ impl Gateway {
             Ok((client, head, device))
         })
         .await?;
-        let (name, value) = match parse(&head) {
+        let (name, value) = match parse(&head, &self.policy) {
             Ok(request) => request,
             Err(error) => {
                 if matches!(self.identity.access, Access::Devices(_)) {
@@ -377,10 +395,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_connect_to_a_dns_name_on_443() {
+    fn public_ipv4_requires_port_443_and_site_permission() {
+        let policy = Policy {
+            dns: Ipv4Addr::UNSPECIFIED,
+            excluded: vec!["91.108.4.0/24".parse().unwrap()],
+        };
+        let request = |target: &str| format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        for target in ["8.8.8.8:443", "149.154.176.0:443", "149.154.159.255:443"] {
+            assert!(parse(request(target).as_bytes(), &policy).is_ok());
+        }
+        for target in [
+            "91.108.4.1:443",
+            "0.0.0.0:443",
+            "10.0.0.1:443",
+            "169.254.169.254:443",
+            "172.20.1.1:443",
+            "192.168.10.1:443",
+            "100.64.0.1:443",
+            "224.0.0.1:443",
+            "255.255.255.255:443",
+            "149.154.167.51:80",
+            "149.154.167.51:0443",
+            "[2001:b28:f23d::1]:443",
+            "127.0.0.1:443",
+            "8.8.8.8:53",
+        ] {
+            assert!(
+                parse(request(target).as_bytes(), &policy).is_err(),
+                "{target}"
+            );
+        }
+        let mismatched = b"CONNECT 149.154.167.51:443 HTTP/1.1\r\nHost: telegram.org:443\r\n\r\n";
+        assert!(parse(mismatched, &policy).is_err());
+    }
+
+    #[test]
+    fn require_a_valid_connect_authority_on_port_443() {
+        let policy = Policy {
+            dns: Ipv4Addr::UNSPECIFIED,
+            excluded: Vec::new(),
+        };
         let request = |target: &str| format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
         assert_eq!(
-            parse(request("WWW.Example.org:443").as_bytes()).unwrap().0,
+            parse(request("WWW.Example.org:443").as_bytes(), &policy)
+                .unwrap()
+                .0,
             "www.example.org"
         );
         let long_label = format!("{}.test:443", "x".repeat(64));
@@ -401,7 +460,7 @@ mod tests {
             "a..test:443",
             "a.test:0443",
         ] {
-            assert!(parse(request(bad).as_bytes()).is_err(), "{bad}");
+            assert!(parse(request(bad).as_bytes(), &policy).is_err(), "{bad}");
         }
         for bad in [
             "GET https://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
@@ -409,7 +468,7 @@ mod tests {
             "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nContent-Length: 1\r\n\r\n",
             "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nTransfer-Encoding: chunked\r\n\r\n",
         ] {
-            assert!(parse(bad.as_bytes()).is_err());
+            assert!(parse(bad.as_bytes(), &policy).is_err());
         }
     }
 }

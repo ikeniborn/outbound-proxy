@@ -77,19 +77,9 @@
           <button type="button" id="enable" class="primary">Enable forwarding</button>
           <button type="button" id="disable">Disable forwarding</button>
         </div>
-      </section>
-      <section class="card">
-        <h2>Listener settings</h2>
-        <div class="settings">
-          <div id="host-listeners" hidden><strong>Published forwarding endpoints</strong><p id="endpoints"></p><small>Change these endpoints with the deployment script.</small></div>
-          <form id="port-form" method="post">
-            <label for="port">Loopback port</label>
-            <div class="port-input"><input type="number" id="port" min="1024" max="65535" required><button type="submit">Save port</button></div>
-          </form>
-          <div class="prefs">
-            <label><input type="checkbox" id="failover"> Automatic failover</label>
-            <small id="failover-note" hidden>Automatic failover applies only with domain rules off. Profiles switch independently.</small>
-          </div>
+        <div class="prefs">
+          <label><input type="checkbox" id="failover"> Automatic failover</label>
+          <small id="failover-note" hidden>Automatic failover applies only with routing rules off. Profiles switch independently.</small>
         </div>
       </section>
       </div>
@@ -104,9 +94,10 @@
         <p id="routing-notice" class="warning" role="alert" hidden></p>
         <div id="routing-content" hidden>
           <div class="routing-mode">
-            <button type="button" id="routing-enabled" role="switch" aria-label="Domain rules" aria-checked="false"></button>
+            <button type="button" id="routing-enabled" role="switch" aria-label="Routing rules" aria-checked="false"></button>
             <small id="routing-summary"></small>
           </div>
+          <p id="geoip-status" hidden></p>
           <div id="routing-list"></div>
           <template id="routing-profile">
             <article>
@@ -186,7 +177,26 @@
           <small id="analytics-help">Updates every 15 seconds while visible. VPN names can be hidden. DNS and health checks are excluded.</small>
         </div>
       </section>
-      <section class="card" id="access" data-screen="access" hidden aria-labelledby="proxy-heading">
+      <div data-screen="access" hidden>
+      <section class="card" id="connections" aria-labelledby="connections-heading">
+        <h2 id="connections-heading">Proxy addresses</h2>
+        <dl class="summary">
+          <div><dt>External HTTPS · Password</dt><dd id="password-endpoint"></dd><small id="https-status"></small></div>
+          <div id="device-address" hidden><dt>External HTTPS · Device certificate</dt><dd id="device-endpoint"></dd></div>
+          <div><dt>On the proxy host</dt><dd id="local-endpoint"></dd></div>
+          <div><dt>Local network</dt><dd id="lan-endpoint"></dd></div>
+          <div><dt>Docker containers</dt><dd id="docker-endpoint"></dd>
+            <small id="docker-details" hidden><span>Subnet</span> <span id="docker-subnet"></span></small>
+            <small id="docker-off" hidden>Docker bridge access is off.</small>
+          </div>
+        </dl>
+        <small id="address-note">Change these endpoints with the deployment script.</small>
+          <form id="port-form" method="post">
+            <label for="port">Loopback port</label>
+            <div class="port-input"><input type="number" id="port" min="1024" max="65535" required><button type="submit">Save port</button></div>
+          </form>
+      </section>
+      <section class="card" id="access" aria-labelledby="proxy-heading">
         <div class="section-head">
           <h2 id="proxy-heading">Proxy traffic</h2>
           <small>Since service start · Updates every 5 seconds</small>
@@ -210,6 +220,7 @@
           <small>Connections include pending tunnels. Refresh status to update the counts.</small>
         </div>
       </section>
+      </div>
       <div data-screen="vpn" hidden>
         <p class="card" id="wg-absent" hidden>WireGuard is not installed on this server.</p>
       <section class="card" id="wireguard" aria-labelledby="wg-title" hidden>
@@ -223,7 +234,7 @@
             <div><dt>Public endpoint</dt><dd id="wg-endpoint"></dd></div>
             <div><dt>Proxy forwarding</dt><dd id="wg-forwarding"></dd></div>
           </dl>
-          <p id="wg-profile-required" class="warning" hidden>Enable domain rules and configure a profile with a domain and an upstream first.
+          <p id="wg-profile-required" class="warning" hidden>Enable routing and assign an upstream and a domain, subnet or country to the same profile.
             <button type="button" id="go-routing">Routing profiles</button>
           </p>
           <div id="wg-dns">
@@ -262,8 +273,6 @@
         <div id="bridge" hidden>
           <dl id="docker-network" class="summary">
             <div><dt>Docker bridge</dt><dd id="bridge-name"></dd></div>
-            <div><dt>Subnet</dt><dd id="docker-subnet">—</dd></div>
-            <div><dt>HTTP proxy</dt><dd id="docker-endpoint">—</dd></div>
           </dl>
           <p id="bridge-status"></p>
           <dl id="bridge-details" class="summary" hidden>
@@ -341,6 +350,15 @@
       <textarea id="routing-domains" rows="4" spellcheck="false" autocapitalize="off" placeholder="*.com, *.ai" aria-describedby="routing-help"></textarea>
       <small id="routing-help">Separate domains with commas or new lines. Both <code>example.org</code> and <code>*.example.org</code> include the domain and its subdomains.
         Use <code>*</code> for all remaining traffic, including IPs. Up to 128 ASCII or Punycode domains. No overlaps.</small>
+      <label for="routing-subnets">IPv4 subnets</label>
+      <textarea id="routing-subnets" rows="2" spellcheck="false" autocapitalize="off" placeholder="8.8.8.0/24, 9.9.9.9/32" aria-describedby="subnet-help"></textarea>
+      <small id="subnet-help">Only used without a hostname. Enter up to 128 public networks in CIDR format, separated by commas or new lines. Use /32 for one IP.</small>
+      <label for="routing-countries">Countries</label>
+      <textarea id="routing-countries" rows="2" spellcheck="false" placeholder="RU, DE, FR" aria-describedby="country-help country-database"></textarea>
+      <select id="country-picker" aria-label="Add a country…"></select>
+      <small id="country-help">Enter two-letter country codes or select countries from the list. Only used for IPv4 addresses without a hostname.</small>
+      <small>Manual subnets take priority. Checks use IP location, then network registration, then *.</small>
+      <small id="country-database"></small>
       <label for="routing-check-domain">Test domain</label>
       <input id="routing-check-domain" required maxlength="254" autocapitalize="off" spellcheck="false" aria-describedby="routing-check-help">
       <small id="routing-check-help">Each upstream checks this site using the profile DNS. HTTPS requires a valid certificate and a 2xx or 3xx response. Redirects are not followed.</small>

@@ -42,7 +42,7 @@ $Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:REPLACE_WITH_INDEX_DIGEST'
 
 For offline use, [load the verified platform image](image-channels.md#review-an-offline-image) first. Pass its full local ID as `--image sha256:<64 hex digits>` or `-Image sha256:<64 hex digits>` on Windows. The installer verifies that exact ID locally and skips registry pulls. A local image ID identifies one platform. A registry index digest identifies the release across platforms.
 
-Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add and check an HTTPS or [VLESS](operations.md#use-vless-over-tcp) upstream. Select it in **Overview** or [enable routing profiles](operations.md#configure-routing-profiles). Enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover is opt-in and applies with domain rules off.
+Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add and check an HTTPS or [VLESS](operations.md#use-vless-over-tcp) upstream. Select it in **Overview** or [enable routing profiles](operations.md#configure-routing-profiles). Enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover is opt-in and applies with routing rules off.
 
 ## Install the optional HTTPS proxy
 
@@ -70,7 +70,7 @@ sudo sh scripts/docker-proxy.sh status
 ```
 
 The two services use the same immutable image. The gateway runs on its own bridge without a host tunnel device, the catalog or Docker socket.
-A new gateway starts **Off**. Enable [domain rules](operations.md#configure-routing-profiles) with a profile containing a domain and an upstream. Follow [device enrollment](operations.md#connect-one-wireguard-device) to activate it.
+A new gateway starts **Off**. Enable [routing rules](operations.md#configure-routing-profiles) with a profile containing an upstream and a domain, subnet or country. Follow [device enrollment](operations.md#connect-one-wireguard-device) to activate it.
 If the host is behind NAT, forward the same UDP port to the local address. Keep TCP 18888 and 18890 private.
 A local test cannot establish external reachability. Verify the unchanged profile from outside the LAN.
 
@@ -116,10 +116,12 @@ Admission tests use an empty HTTP listener before attaching the private catalog.
 They check the host publication and management isolation from ordinary containers.
 Before committing, the installer checks the image, management response, CLI, isolation, live catalog and enabled route.
 Check the panel, client port and forwarding after each change.
-With profiles enabled, the installer requires a working member of an enabled profile with domains and a successful published HTTPS request.
+With profiles enabled, the installer requires a working member of an enabled profile with domains, subnets or countries and a successful published HTTPS request.
 Test each required route separately. With rules off, check the selected upstream after a verified automatic failover.
 
 ## Recover or roll back offline
+
+Before a downgrade to a reader without [subnet and country support](operations.md#route-ipv4-addresses-without-a-hostname), clear the subnet and country fields. Verify catalog compatibility before switching images.
 
 Before returning to v0.8.0, [reset custom profile test domains](operations.md#check-profile-upstream-availability) with the newer version. Verify both catalog readers on a copy.
 
@@ -284,7 +286,8 @@ sudo docker exec outbound-proxy-proxy-1 outbound-proxy docker on
 Set the attached client's HTTP proxy to http://172.29.241.2:18888. Docker clients use the fixed container port. The optional inventory reports membership of this named network. It requires an explicit deployment flag as well as Docker client access.
 
 Open [Docker in the panel](operations.md#read-docker-client-traffic) to check the actual network, client IPs, routes and proxy traffic.
-These counters work without Docker daemon access. Enable inventory only if you also need container names and idle members.
+Find the address and subnet under [Proxy](operations.md#find-a-proxy-address). These counters work without Docker daemon access.
+The installer inventory includes idle members. Independently managed Linux sites can supply [a host snapshot](legacy-minipc.md#show-container-names-without-the-docker-socket) for observed clients.
 
 ```bash
 sudo sh scripts/docker-proxy.sh reconfigure --clients --inventory
