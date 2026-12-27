@@ -143,7 +143,8 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
     )
     .unwrap();
     network.enable_secure(root).unwrap();
-    let owner = Owner::new(root.join("catalog"), network.clone(), ca.geo_transport());
+    let mut transport = ca.geo_transport();
+    let owner = Owner::new(root.join("catalog"), network.clone(), transport.clone());
     let store = Store::open(root.join("catalog")).unwrap();
     let mut state = State {
         enabled: true,
@@ -243,6 +244,19 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
         // A public IPv4 uses the wildcard without a DNS query or an alternate direct dial.
         let (reply, ()) = tokio::join!(request(&allowed, "8.8.8.8"), async {
             let mut up = upstream(&ca, &server, "8.8.8.8").await;
+            // Move the address from the wildcard to the empty profile during a live tunnel.
+            let db = root.join("GeoLite2-Country.mmdb");
+            let mut bytes = STANDARD
+                .decode(include_str!("support/country.b64").trim())
+                .unwrap();
+            let i = bytes.windows(2).position(|code| code == b"DE").unwrap();
+            bytes[i..i + 2].copy_from_slice(b"FR");
+            fs::write(&db, bytes).unwrap();
+            transport.load_geoip(&db).unwrap();
+            assert!(request(&allowed, "8.8.8.8")
+                .await
+                .unwrap()
+                .starts_with("HTTP/1.1 502"));
             up.write_all(b"literal").await.unwrap();
             up.shutdown().await.unwrap();
         });

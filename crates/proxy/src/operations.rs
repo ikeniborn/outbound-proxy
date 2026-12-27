@@ -365,12 +365,8 @@ impl Owner {
         })
     }
 
-    pub(crate) fn geoip_epoch(&self) -> Option<u64> {
-        self.0
-            .transport
-            .geoip
-            .as_ref()
-            .map(|db| db.metadata().build_epoch)
+    pub(crate) fn geoip_status(&self) -> (Option<u64>, Option<crate::geoip::Update>, bool) {
+        self.0.transport.geoip.status()
     }
 
     pub(crate) fn routing_errors(&self) -> std::collections::VecDeque<serde_json::Value> {
@@ -628,7 +624,7 @@ impl Owner {
         expiry: tokio::time::Instant,
         status: impl std::future::Future<Output = Result<bool, Error>>,
     ) -> Result<(), Error> {
-        let geoip_ready = self.geoip_epoch().is_some();
+        let geoip_ready = self.geoip_status().0.is_some();
         let transition = self.vpn_transition().await;
         let enabled = if self.vpn_installed() && !edit.routing.vpn_ready() {
             status.await

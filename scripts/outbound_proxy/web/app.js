@@ -1031,6 +1031,21 @@ const routingPanel = (() => {
   };
   const databaseDate = epoch => t("GeoLite2 Country · Database date {0}",
     new Date(epoch * 1000).toLocaleDateString(document.documentElement.lang, {timeZone: "UTC"}));
+  function showDatabase({routing, geoip_epoch: epoch, geoip_update: update, geoip_reload_failed: failed}) {
+    const status = el("geoip-status");
+    const required = routing.enabled && routing.profiles.some(p => p.countries?.length);
+    const parts = [];
+    if (epoch) parts.push(databaseDate(epoch));
+    else if (required) parts.push(t("GeoLite2 Country is unavailable. Requests requiring country rules are blocked."));
+    else if (failed || update) parts.push(t("GeoLite2 Country unavailable"));
+    if (failed && epoch) parts.push(t("Could not refresh local data. Using the last verified database."));
+    if (update) {
+      const time = new Date(update.checked_at * 1000).toLocaleString(document.documentElement.lang);
+      parts.push(update.ok ? t("Last update check succeeded at {0}", time) : t("Last update check failed at {0}", time));
+    } else if (epoch) parts.push(t("No automatic check recorded"));
+    status.classList.toggle("warning", Boolean(failed || update?.ok === false || (required && !epoch)));
+    message(status, parts.join(" · "));
+  }
   const hasRules = p => p.domains.length || p.subnets?.length || p.countries?.length;
   const testDomain = el("routing-check-domain");
   const defaultDomain = "example.com";
@@ -1455,11 +1470,7 @@ const routingPanel = (() => {
         ? t("Profiles route VPN connections, VPN DNS, published endpoints and Docker. {0}", remaining)
         : t("Published endpoints and Docker use the selected upstream. Enable rules to use VPN.");
       message(el("routing-unassigned"), free.length ? t("Assign before enabling rules: {0}", free.join(", ")) : "");
-      const geoip = el("geoip-status");
-      const needsDatabase = routing.enabled && routing.profiles.some(p => p.countries?.length);
-      geoip.classList.toggle("warning", needsDatabase && !snapshot.geoip_epoch);
-      message(geoip, snapshot.geoip_epoch ? databaseDate(snapshot.geoip_epoch)
-        : needsDatabase ? t("GeoLite2 Country is unavailable. Requests requiring country rules are blocked.") : "");
+      showDatabase(snapshot);
       list.replaceChildren(...routing.profiles.map(row));
       showChoices();
       el("routing-priority").hidden = !routing.profiles.length;

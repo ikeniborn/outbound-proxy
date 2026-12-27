@@ -25,6 +25,7 @@ mod upstream_dns;
 pub mod vpn;
 mod wireguard;
 
+pub use geoip::check_geoip;
 pub use password::password_record;
 use serde::{de::DeserializeOwned, Serialize};
 

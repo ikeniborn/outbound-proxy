@@ -22,16 +22,28 @@ use tokio::{
     task::JoinSet,
 };
 
+const DATABASE: &str = "/run/op-geoip/GeoLite2-Country.mmdb";
+
+async fn watch_geoip(transport: Transport) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut writer = transport.clone();
+        if tokio::task::spawn_blocking(move || writer.load_geoip(Path::new(DATABASE)))
+            .await
+            .is_err()
+        {
+            eprintln!("GeoLite2 Country reload worker failed.");
+        }
+    }
+}
+
 async fn serve(network: Network, channel: Option<UnixStream>) -> Result<(), Error> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let management = network.bind_management()?;
     let cli = bootstrap::bind_control(Path::new(CONTROL))?;
     let mut transport = Transport::system()?;
-    if transport
-        .load_geoip(Path::new("/run/op-geoip/GeoLite2-Country.mmdb"))
-        .is_err()
-    {
+    if transport.load_geoip(Path::new(DATABASE)).is_err() {
         eprintln!(
             "Cannot load GeoLite2 Country. Requests requiring country rules will be refused."
         );
@@ -44,6 +56,7 @@ async fn serve(network: Network, channel: Option<UnixStream>) -> Result<(), Erro
         .map(tokio::net::UnixStream::from_std)
         .transpose()?
         .map(Inventory::new);
+    let geoip = tokio::spawn(watch_geoip(transport.clone()));
     let monitor = Monitor::new(owner.entries(), transport);
     let worker = tokio::spawn(monitor.clone().run());
     let service = Service::new(owner.clone(), inventory);
@@ -74,9 +87,11 @@ async fn serve(network: Network, channel: Option<UnixStream>) -> Result<(), Erro
     drop(cli);
     let _ = fs::remove_file(CONTROL);
     worker.abort();
+    geoip.abort();
     supervisor.abort();
     sessions.shutdown().await;
     let _ = worker.await;
+    let _ = geoip.await;
     let _ = supervisor.await;
     owner.shutdown().await;
     result
@@ -166,6 +181,14 @@ fn write_record(login: String) -> Result<(), Error> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some("check-geoip".as_ref()) {
+        if let Ok(digest) = proxy::check_geoip(Path::new("/run/op-geoip/.candidate.mmdb")) {
+            println!("{digest}");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("GeoLite2 Country validation failed.");
+        return ExitCode::FAILURE;
+    }
     if command.as_deref() == Some("password-record".as_ref()) {
         if let (Some(login), None) = (args.next().and_then(|s| s.into_string().ok()), args.next()) {
             if write_record(login).is_ok() {

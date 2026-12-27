@@ -156,9 +156,14 @@ VPN DNS questions still follow domain rules.
 For a site-managed Compose deployment, use the following procedure. The standard installer does not provision this optional mount.
 Manual networks and domain rules work without a database.
 
-1. Obtain the binary **GeoLite2 Country** database from [MaxMind](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/) under the site account. Follow the [update instructions](https://dev.maxmind.com/geoip/updating-databases/) for GeoIP Update on the host. Select the `GeoLite2-Country` edition. Keep the account configuration and license key outside the mounted directory.
-2. Place the regular file `GeoLite2-Country.mmdb` in a dedicated directory readable by the proxy user. Keep database writes restricted to the host updater. Keep the database out of images, source control and catalog backups.
-3. Add this read-only directory mount to the proxy service during an approved maintenance window. Retain the existing mounts.
+1. Install [GeoIP Update](https://dev.maxmind.com/geoip/updating-databases/) on the Docker host. Use the site account to create a dedicated `/etc/outbound-proxy/GeoIP.conf` with `AccountID`, `LicenseKey` and only `EditionIDs GeoLite2-Country`. Set owner root and mode 0600. Allow the host to follow MaxMind download redirects over HTTPS.
+2. Keep the key outside the mount. Keep the database out of images, source control and catalog backups. Create a persistent directory that only the host can write.
+
+```bash
+sudo install -d -o 0 -g 10001 -m 0750 /var/lib/outbound-proxy-geoip
+```
+
+3. During an approved maintenance window, mount this directory read-only on the proxy service. Retain the existing mounts. Bind the directory so atomic file replacements remain visible.
 
 ```yaml
 services:
@@ -167,10 +172,44 @@ services:
       - /var/lib/outbound-proxy-geoip:/run/op-geoip:ro
 ```
 
-4. Recreate the proxy with the updated configuration. In **Routing profiles**, verify the database date against the downloaded edition before enabling country rules.
-5. For updates, replace the file atomically on the host. Restart the proxy in a maintenance window and verify the new date and both routes. A restart closes active sessions. Follow the site's MaxMind agreement for updates and removal of old copies.
+4. Recreate the proxy once with the updated configuration. Keep country rules off until the first database loads. For an existing catalog with country rules, provision a verified `GeoLite2-Country.mmdb` with owner `0:10001` and mode `0640` before startup.
 
-The service reads the local file once at startup and checks its type, structure and size (64 MiB maximum).
+#### Automate daily updates
+
+1. On a Linux host with Docker, systemd, GNU coreutils, cmp and flock, install the updater and units from the same revision as the proxy. Use the repository root.
+
+```bash
+sudo install -m 0755 scripts/update-geoip.sh /usr/local/sbin/outbound-proxy-update-geoip
+sudo install -m 0644 scripts/systemd/outbound-proxy-geoip.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+2. Check the proxy container name. If it differs from `outbound-proxy-proxy-1`, set `Environment=PROXY_CONTAINER=<actual-name>` in a `[Service]` drop-in for `outbound-proxy-geoip.service`. Reload systemd after the edit.
+3. Run the initial update. In **Routing profiles**, use **Refresh profiles** after 30 seconds. Check the active database date and last check result before enabling country rules.
+
+```bash
+sudo systemctl start outbound-proxy-geoip.service
+```
+
+4. Enable the daily check. The timer runs within an hour after local midnight and catches up after downtime.
+
+```bash
+sudo systemctl enable --now outbound-proxy-geoip.timer
+sudo systemctl list-timers outbound-proxy-geoip.timer
+```
+
+The host stages the download privately. The running proxy verifies the candidate as UID 10001 through the read-only mount. The host compares the digest and atomically publishes changed bytes only. A failed download or validation leaves the live file intact. The status file contains only the check time and result.
+
+The service checks the local directory every 30 seconds. It verifies the file type, edition, structure and size (64 MiB maximum) before adopting a replacement. Existing connections keep their routes. The database date is the edition build date in UTC. The last check time uses browser local time and can advance even when the edition stays unchanged.
+If a check fails or the time stops advancing, inspect the timer and service journal on the host. Check the mount, container name and account configuration. Retry the service after correction. Follow the site agreement for updates and removal of old copies.
+
+Before downgrading to a proxy without the validator, disable the timer and wait for any active update to finish. This leaves the current database in place.
+
+```bash
+sudo systemctl disable --now outbound-proxy-geoip.timer
+sudo systemctl status outbound-proxy-geoip.service
+```
+
 No lookup sends an IP address to an external service. The database supplies estimates. An IP address can have different [location and registration countries](https://dev.maxmind.com/geoip/docs/databases/city-and-country/country-binary/).
 
 #### Assign countries and networks
@@ -192,10 +231,11 @@ A paused match reserves its addresses and stops the search. HTTP, Docker and Wir
 The same behavior applies when no rule matches. An explicitly matched profile without a usable member fails without switching profiles.
 All destination restrictions still apply.
 
-If the database is missing or invalid, the panel blocks initial activation of country rules.
+Without a verified snapshot, the panel blocks initial activation of country rules.
 If previously enabled country rules need a lookup and the database cannot answer due to an error, the service refuses that connection.
 A valid lookup with no country record can use the wildcard. Explicit subnets and named requests remain independent.
-Restore the database and restart the service. Check the displayed date before admitting traffic.
+If an external change deletes or damages the file, the running service retains its last verified snapshot and reports a warning.
+Restore a valid file before restarting. A cold start requires a valid file on disk. Check the displayed date before admitting traffic.
 
 Existing catalogs keep their behavior until edited. Before downgrading, remove manual networks and countries with the current panel.
 Keep a usable domain profile if VPN must stay on. Verify the saved catalog with both readers.

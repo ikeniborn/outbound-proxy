@@ -43,7 +43,7 @@ pub(crate) const HEAD_LIMIT: usize = 32768;
 #[derive(Clone)]
 pub struct Transport {
     tls_connector: TlsConnector,
-    pub(crate) geoip: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    pub(crate) geoip: Arc<crate::geoip::GeoIp>,
     pub(crate) channels: Arc<Channels>,
     pub(crate) analytics: Arc<crate::analytics::Analytics>,
     pub(crate) docker: Arc<crate::docker::Clients>,
@@ -249,7 +249,7 @@ impl Transport {
         .with_no_client_auth();
         Ok(Self {
             tls_connector: TlsConnector::from(Arc::new(config)),
-            geoip: None,
+            geoip: Arc::default(),
             channels: Arc::default(),
             analytics: Arc::default(),
             docker: Arc::default(),

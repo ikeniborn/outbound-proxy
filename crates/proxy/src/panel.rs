@@ -582,7 +582,10 @@ impl Panel {
                     data["upstreams"] =
                         json!(view.upstreams.iter().map(|u| &u.name).collect::<Vec<_>>());
                     data["errors"] = json!(self.service.owner.routing_errors());
-                    data["geoip_epoch"] = json!(self.service.owner.geoip_epoch());
+                    let (epoch, update, failed) = self.service.owner.geoip_status();
+                    data["geoip_epoch"] = json!(epoch);
+                    data["geoip_update"] = json!(update);
+                    data["geoip_reload_failed"] = json!(failed);
                     data["country_codes"] = json!(gateway_api::country_codes().collect::<Vec<_>>());
                     Reply::json(200, data)
                 }
