@@ -7,6 +7,7 @@ mod docker;
 pub mod doh;
 pub mod failover;
 pub mod forward;
+mod geoip;
 pub mod health;
 mod hostname;
 mod internet;
@@ -24,6 +25,7 @@ mod upstream_dns;
 pub mod vpn;
 mod wireguard;
 
+pub use geoip::check_geoip;
 pub use password::password_record;
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -32,6 +34,7 @@ use serde::{de::DeserializeOwned, Serialize};
 pub enum Error {
     InvalidSettings,
     InvalidDns,
+    GeoipUnavailable,
     Network,
     UnknownUpstream,
     SelectedUpstream,
@@ -70,6 +73,7 @@ impl std::fmt::Display for Error {
             Self::InvalidSettings => "Invalid proxy settings",
             Self::InvalidDns => "Check the TLS name, public addresses and unique domains. Use ASCII or Punycode, without wildcards.",
             Self::Network => "Invalid or unavailable proxy network",
+            Self::GeoipUnavailable => "Load GeoLite2 Country before enabling country rules.",
             Self::UnknownUpstream => "Unknown upstream name",
             Self::SelectedUpstream => "Select a replacement before removing the selected upstream",
             Self::DeploymentPort => "Change the published port with the deployment script",

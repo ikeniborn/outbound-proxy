@@ -26,8 +26,8 @@ Verify the advertised endpoint from a permitted external client before distribut
 ## Check wildcard access before upgrading
 
 With routing enabled, an existing active `*` profile now authorizes public IPv4 targets on TCP 443 for password and certificate clients.
-This also applies through Traefik. Address exclusions still apply. A numeric request carries no domain for a more specific rule to match.
-If clients must provide a hostname, review the [shared routing rules](operations.md#configure-routing-profiles) and replace the wildcard with explicit names before upgrading.
+An active [subnet or country rule](operations.md#route-ipv4-addresses-without-a-hostname) can authorize a matching address without a wildcard. This also applies through Traefik. Address exclusions still apply. A numeric request carries no domain for a more specific rule to match.
+If clients must provide a hostname, review the [shared routing rules](operations.md#configure-routing-profiles) and clear subnet and country rules and replace the wildcard with explicit names before upgrading.
 After installation, check the selected profile and exit in Analytics. Verify the client upload and confirm that the destination received the entire file.
 
 ## Prepare private inputs

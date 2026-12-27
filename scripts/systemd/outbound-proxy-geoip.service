@@ -1,0 +1,16 @@
+[Unit]
+Description=Update the local GeoLite2 Country database for outbound-proxy
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=PROXY_CONTAINER=outbound-proxy-proxy-1
+ExecStart=/usr/local/sbin/outbound-proxy-update-geoip ${PROXY_CONTAINER}
+TimeoutStartSec=15min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/outbound-proxy-geoip

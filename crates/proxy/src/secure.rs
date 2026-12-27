@@ -202,10 +202,12 @@ impl Gateway {
         client: Client,
         observation: &Observation,
     ) -> Result<TunnelIo, Error> {
-        // A literal carries no hostname. Only the enabled wildcard can authorize it.
+        // Literal targets keep their validated address throughout the tunnel.
         let pinned = host.parse::<Ipv4Addr>().ok();
-        let route = if pinned.is_some() { "" } else { host };
-        let profile = self.routes.rules.matching(route).ok_or(Error::Refused)?;
+        let profile = self
+            .transport
+            .profile_for_host(&self.routes.rules, host)?
+            .ok_or(Error::Refused)?;
         let candidates = self
             .transport
             .profile_candidates(&self.routes.entries, &profile.upstreams);

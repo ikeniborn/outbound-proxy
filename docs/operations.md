@@ -43,7 +43,7 @@ A rejected selection leaves the previous route intact. A successful switch can c
 | Operation | Effect |
 | --- | --- |
 | `list`, `status`, `ui` | Read the redacted view or print the local panel URL. |
-| `add NAME`, `update NAME` | With [domain rules](#configure-routing-profiles) on, supply `--profile PROFILE` when adding. Enter the URI interactively. Leave an update blank to keep the saved URI. |
+| `add NAME`, `update NAME` | With [routing rules](#configure-routing-profiles) on, supply `--profile PROFILE` when adding. Enter the URI interactively. Leave an update blank to keep the saved URI. |
 | `update NAME --new-name NEW_NAME` | Rename the entry. Submit a blank line at the URI prompt to keep credentials. |
 | `priority NAME POSITION` | Move an entry to a one-based position in the saved order. |
 | `check NAME`, `use NAME`, `remove NAME` | Validate an upstream, set the standalone selection or remove an entry. Only standalone mode protects the selected entry. |
@@ -68,11 +68,11 @@ Open **Proxy** for [connection addresses](#find-a-proxy-address), [total proxy t
 Open **Docker** for [bridge access, clients and traffic](#read-docker-client-traffic). Open **Analytics** for client routes, totals or connection quality.
 Use Tab and Enter or Space to switch screens. Changing screens does not apply settings.
 
-In **Upstreams**, each row offers **Check** and **Edit**. The domain rules determine how to start forwarding and remove entries.
+In **Upstreams**, each row offers **Check** and **Edit**. The routing rules determine how to start forwarding and remove entries.
 
-| Domain rules | Start forwarding | Remove an upstream |
+| Routing rules | Start forwarding | Remove an upstream |
 | --- | --- | --- |
-| On | Configure a profile with a domain or `*` and a member. Click **Enable forwarding**. The service tests active members until one passes. | Click **Remove** on any row. You can remove the saved standalone choice without a manual switch. |
+| On | Configure a profile with a member and at least one domain, subnet, country or `*`. Click **Enable forwarding**. The service tests active members until one passes. | Click **Remove** on any row. You can remove the saved standalone choice without a manual switch. |
 | Off | In **Overview**, choose an upstream, click **Select**, then click **Enable forwarding**. | To remove the selected entry, first select a replacement. Other rows offer **Remove** immediately. |
 
 Review the remaining members before confirming removal. Active sessions can close. The service removes the member's DNS override and preserves the other members' settings.
@@ -121,17 +121,16 @@ Keep a private pre-change catalog backup. Older builds reject catalogs containin
 
 ## Configure routing profiles
 
-New installations start with domain rules off. Published endpoints and Docker clients use the selected upstream until you enable rules. All inputs then use the same profiles. WireGuard requires enabled rules and at least one enabled profile with both a domain or `*` and an upstream. A temporary outage does not remove a configured member.
+New installations start with routing rules off. Published endpoints and Docker clients use the selected upstream until you enable rules. All inputs then use the same profiles. WireGuard requires enabled rules and at least one enabled profile with an upstream and a domain, subnet, country or `*`. A temporary outage does not remove a configured member.
 
 1. In **Routing profiles**, select **Add profile**. Give the profile a unique name of up to 64 UTF-8 bytes.
 2. Separate domains with commas or new lines. For example, enter `example.org` in **Work**. Select one or more upstreams. Set [Profile DNS](#configure-vpn-dns) in the same editor. Choose **Save profile**.
 3. Save **Regional** separately with `*.ru`. Assign every remaining upstream to a profile. To transfer an upstream, edit its destination profile, select the upstream and confirm the move. A profile without members retains its rules and fails matching requests.
-4. Click **Domain rules off** to turn the rules on. Confirm the change. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Drafts saved while rules are off keep connections open. After a conflict, cancel the edit and select **Refresh profiles** before retrying.
+4. Click **Routing rules off** to turn the rules on. Confirm the change. Enabling, disabling or changing active rules closes forwarding sessions. Reconnect applications. Drafts saved while rules are off keep connections open. After a conflict, cancel the edit and select **Refresh profiles** before retrying.
 5. If forwarding is stopped, choose **Enable forwarding** in **Overview**. Test a matching site and a site outside the profiles from each input. Verify the source addresses at destinations you control.
 
-The following table and DIRECT examples apply to HTTP and WireGuard.
-The [HTTPS proxy](secure-proxy.md) always requires an enabled matching profile. A public IPv4 target on port 443 requires the single rule `*` in an active profile.
-A numeric request contains no domain to match. It uses that profile without DNS. Without an active wildcard, HTTPS refuses the address.
+The table shows HTTP, Docker and WireGuard with the two domain profiles above and no subnets, countries or wildcard.
+The [HTTPS proxy](secure-proxy.md) always requires an enabled matching profile. A permitted IPv4 target on port 443 can match a [subnet, country or the wildcard](#route-ipv4-addresses-without-a-hostname). The proxy forwards that address without DNS.
 
 | Destination | Route with these rules enabled |
 | --- | --- |
@@ -139,11 +138,110 @@ A numeric request contains no domain to match. It uses that profile without DNS.
 | `home.ru` | An available member of Regional |
 | `badexample.org`, an IP address or an unreadable VPN name | DIRECT from the service |
 
-Use the switch on a profile card to pause its rules. Its domains, DNS choices and upstream assignments remain reserved. With domain rules on, a visible suffix of a disabled profile goes DIRECT from the server, even if an enabled profile has `*`. A disabled `*` leaves unmatched traffic DIRECT. If the last usable profile would disappear, confirm stopping WireGuard or cancel the change. Switching a profile while routing is active closes current forwarding sessions.
+Use the switch on a profile card to pause its rules. Its domains, subnets, countries, DNS choices and upstream assignments remain reserved. With routing rules on, a visible suffix of a disabled profile goes DIRECT from the server, even if an enabled profile has `*`. A disabled `*` leaves unmatched traffic DIRECT. If the last usable profile would disappear, confirm stopping WireGuard or cancel the change. Switching a profile while routing is active closes current forwarding sessions.
 
 To proxy all remaining traffic, add `*` on its own line to one profile. Use `*` as the only rule to send all permitted forwarding traffic through that profile. Do not enter `*.*`.
 
-For example, add a third profile named **Default** with `*`. Work and Regional keep their domains. Default handles other names, IP addresses and unknown VPN names. Without `*`, these use DIRECT. An unavailable Work profile still fails its requests. The service never retries those requests through Default.
+For example, add a third profile named **Default** with `*`. Work and Regional keep their domains. Default handles unmatched names and addresses. Without `*`, these use DIRECT. An unavailable Work profile still fails its requests. The service never retries those requests through Default.
+
+### Route IPv4 addresses without a hostname
+
+The shared rules apply to published HTTP, Docker, authenticated HTTPS and WireGuard TCP.
+A visible name always uses domain rules. A DNS answer never redirects that connection to an IP profile.
+For WireGuard, a missing name or numeric Host selects the destination IP authorized by the gateway.
+VPN DNS questions still follow domain rules.
+
+#### Connect the local database
+
+For a site-managed Compose deployment, use the following procedure. The standard installer does not provision this optional mount.
+Manual networks and domain rules work without a database.
+
+1. Install [GeoIP Update](https://dev.maxmind.com/geoip/updating-databases/) on the Docker host. Use the site account to create a dedicated `/etc/outbound-proxy/GeoIP.conf` with `AccountID`, `LicenseKey` and only `EditionIDs GeoLite2-Country`. Set owner root and mode 0600. Allow the host to follow MaxMind download redirects over HTTPS.
+2. Keep the key outside the mount. Keep the database out of images, source control and catalog backups. Create a persistent directory that only the host can write.
+
+```bash
+sudo install -d -o 0 -g 10001 -m 0750 /var/lib/outbound-proxy-geoip
+```
+
+3. During an approved maintenance window, mount this directory read-only on the proxy service. Retain the existing mounts. Bind the directory so atomic file replacements remain visible.
+
+```yaml
+services:
+  proxy:
+    volumes:
+      - /var/lib/outbound-proxy-geoip:/run/op-geoip:ro
+```
+
+4. Recreate the proxy once with the updated configuration. Keep country rules off until the first database loads. For an existing catalog with country rules, provision a verified `GeoLite2-Country.mmdb` with owner `0:10001` and mode `0640` before startup.
+
+#### Automate daily updates
+
+1. On a Linux host with Docker, systemd, GNU coreutils, cmp and flock, install the updater and units from the same revision as the proxy. Use the repository root.
+
+```bash
+sudo install -m 0755 scripts/update-geoip.sh /usr/local/sbin/outbound-proxy-update-geoip
+sudo install -m 0644 scripts/systemd/outbound-proxy-geoip.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+2. Check the proxy container name. If it differs from `outbound-proxy-proxy-1`, set `Environment=PROXY_CONTAINER=<actual-name>` in a `[Service]` drop-in for `outbound-proxy-geoip.service`. Reload systemd after the edit.
+3. Run the initial update. In **Routing profiles**, use **Refresh profiles** after 30 seconds. Check the active database date and last check result before enabling country rules.
+
+```bash
+sudo systemctl start outbound-proxy-geoip.service
+```
+
+4. Enable the daily check. The timer runs within an hour after local midnight and catches up after downtime.
+
+```bash
+sudo systemctl enable --now outbound-proxy-geoip.timer
+sudo systemctl list-timers outbound-proxy-geoip.timer
+```
+
+The host stages the download privately. The running proxy verifies the candidate as UID 10001 through the read-only mount. The host compares the digest and atomically publishes changed bytes only. A failed download or validation leaves the live file intact. The status file contains only the check time and result.
+
+The service checks the local directory every 30 seconds. It verifies the file type, edition, structure and size (64 MiB maximum) before adopting a replacement. Existing connections keep their routes. The database date is the edition build date in UTC. The last check time uses browser local time and can advance even when the edition stays unchanged.
+If a check fails or the time stops advancing, inspect the timer and service journal on the host. Check the mount, container name and account configuration. Retry the service after correction. Follow the site agreement for updates and removal of old copies.
+
+Before downgrading to a proxy without the validator, disable the timer and wait for any active update to finish. This leaves the current database in place.
+
+```bash
+sudo systemctl disable --now outbound-proxy-geoip.timer
+sudo systemctl status outbound-proxy-geoip.service
+```
+
+No lookup sends an IP address to an external service. The database supplies estimates. An IP address can have different [location and registration countries](https://dev.maxmind.com/geoip/docs/databases/city-and-country/country-binary/).
+
+#### Assign countries and networks
+
+1. Open **Routing profiles** and edit a profile. Preserve existing domain entries and upstream assignments.
+2. In **Countries**, select one or more countries or enter two-letter ISO codes. Assign each code to one profile, including paused profiles.
+3. For example, assign `RU` to **Regional**, `DE, AT` to a separate profile with a different proxy and `*` to **notru**. Use only the countries required at the site. Give each enabled profile a usable member.
+4. For exceptions, enter up to 128 public networks per profile under **IPv4 subnets**. Separate entries with commas or new lines. Use a network address such as `8.8.8.0/24`. Use `8.8.8.8/32` for one address. Keep manual networks disjoint across all profiles.
+5. Save, enable rules and reconnect. Verify the matched profiles in **Analytics** and the container route under **Docker**.
+
+| First applicable rule for an allowed numeric IPv4 | Example |
+| --- | --- |
+| Manual subnet | A matching /32 overrides both country fields. |
+| IP location (`country.iso_code`) | A GB address registered in FR uses the GB profile when both are assigned. |
+| Network registration (`registered_country.iso_code`) | With only FR assigned, that address uses the FR profile. |
+| Wildcard `*` | Unassigned or unknown countries use **notru** when it owns the wildcard. |
+
+A paused match reserves its addresses and stops the search. HTTP, Docker and WireGuard use DIRECT for that range. HTTPS refuses it.
+The same behavior applies when no rule matches. An explicitly matched profile without a usable member fails without switching profiles.
+All destination restrictions still apply.
+
+Without a verified snapshot, the panel blocks initial activation of country rules.
+If previously enabled country rules need a lookup and the database cannot answer due to an error, the service refuses that connection.
+A valid lookup with no country record can use the wildcard. Explicit subnets and named requests remain independent.
+If an external change deletes or damages the file, the running service retains its last verified snapshot and reports a warning.
+Restore a valid file before restarting. A cold start requires a valid file on disk. Check the displayed date before admitting traffic.
+
+Existing catalogs keep their behavior until edited. Before downgrading, remove manual networks and countries with the current panel.
+Keep a usable domain profile if VPN must stay on. Verify the saved catalog with both readers.
+Turning off rules retains the fields. Older readers reject them.
+
+### Edit domain and upstream assignments
 
 You can paste `*.com, *.ai` into one field. Use `*.telegram.org` with a dot after the star.
 The editor also displays previously saved bare suffixes with a leading `*.`. The single rule `*` stays distinct.
@@ -164,7 +262,7 @@ A recovered first choice regains priority for new connections. The service does 
 With one member, there is no backup. A failure cannot select another profile. The global **Automatic failover** setting applies only when rules are off.
 
 With rules and forwarding on, check **First choice for new connections** under **Forwarding** or on the profile itself.
-**Overview** shows **Selected upstream** only when domain rules are off.
+**Overview** shows **Selected upstream** only when routing rules are off.
 If another tab enables rules, the next profile health update hides the previous selection. Click **Refresh status** to load the new choices.
 The panel refreshes the choice with availability data. It uses the service's current ordering, including failures since the last scheduled check.
 **Unavailable** in Overview and Routing means every member of that profile has a known failure.
@@ -175,17 +273,17 @@ VPN DNS uses this order for every matching question. Use **Check upstreams** for
 
 To investigate a failed route or add a failed DIRECT domain to a profile, open [**Analytics → Errors**](#read-domain-analytics).
 
-**DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use the `*` profile when present. Otherwise they go DIRECT. Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
+**DIRECT exposes the service address to the destination.** The VPN path reads the first visible TLS server name or HTTP Host per TCP connection. Encrypted client hello can expose only an outer name. Missing, late or unreadable names use [IP rules](#route-ipv4-addresses-without-a-hostname). Applications can supply a different name or reuse a connection. These rules select routes and cannot enforce site access restrictions.
 
 DIRECT uses permitted public IPv4 TCP from the service. The device still sends traffic through WireGuard. Configure any tunnel bypass on the device. An unmatched VPN DNS query goes directly to Cloudflare over HTTPS unless a profile includes `*`. The HTTP proxy resolves DIRECT names from the service network.
 
-**Before upgrading**, back up the private catalog. Versions through v0.7.0 reject saved profile DNS fields. Disabling domain rules preserves these fields. Versions through v0.10.0 reject the new disabled flag and individual DNS selections. Before a downgrade, check catalog compatibility and preserve current credentials and device data. Restore a compatible snapshot only after reconciling later changes.
+**Before upgrading**, back up the private catalog. Versions through v0.7.0 reject saved profile DNS fields. Disabling routing rules preserves these fields. Versions through v0.10.0 reject the new disabled flag and individual DNS selections. Before a downgrade, check catalog compatibility and preserve current credentials and device data. Restore a compatible snapshot only after reconciling later changes.
 
 If an older installation has WireGuard on without a usable profile, startup creates **Default** with `*` and every upstream in catalog order. It keeps existing usable profiles unchanged. Before replacing inactive profiles it saves their rules in the private catalog as `routing-before-generation-<id>.json`. Keep that file private. If the catalog is empty, device traffic stays blocked. Add an upstream, save a profile and enable the rules.
 
 For compatibility with older versions, the catalog keeps a standalone name while forwarding is on. After removal, the service prefers another member of the same active profile, then another active profile, then any remaining entry. Catalog priority breaks ties. This name does not override domain matches or establish availability.
 
-To turn off rules, click **Domain rules on**. Check the upstream named in the confirmation before switching published endpoints and Docker clients to it. Removing a profile that turns rules off shows the same warning. If no name is saved, choose an upstream in **Overview** before starting forwarding.
+To turn off rules, click **Routing rules on**. Check the upstream named in the confirmation before switching published endpoints and Docker clients to it. Removing a profile that turns rules off shows the same warning. If no name is saved, choose an upstream in **Overview** before starting forwarding.
 
 If WireGuard is on, disabling rules or removing the last usable profile requires confirmation. Cancel to leave both settings unchanged. Confirm to disconnect every device before saving. If the catalog changes during confirmation, refresh the status and review the upstream or profile before retrying. CLI users must stop WireGuard from the panel first. If the save then fails, check both settings before retrying. WireGuard stays off until you enable it again. Before downgrading to a build without routing support, remove all profiles after disabling the rules. Select **Refresh profiles** to confirm the list is empty.
 
@@ -225,7 +323,7 @@ The client and route lists can evict different rows. Use **Domain attempts** for
 Each row groups a destination name, input, profile and actual exit. **By client** also groups by client ID.
 If setup fails through one upstream and succeeds through a backup, the first row records an error and the backup records a success.
 **DIRECT** identifies an attempt from the service. **No upstream** identifies a failed match to an empty profile.
-**Global selection** identifies traffic with domain rules off. Names reflect each attempt, so renames can produce separate rows.
+**Global selection** identifies traffic with routing rules off. Names reflect each attempt, so renames can produce separate rows.
 
 Counts cover completed setup attempts for VPN TCP and CONNECT, and responses or forwarding errors for ordinary HTTP.
 A refused tunnel, a setup failure or HTTP 403, 407 or 5xx counts as an error. Success does not guarantee a completed download.
@@ -322,7 +420,7 @@ The graphs generate no speed-test traffic. Totals reset after restart, removal o
 ## Connect one WireGuard device
 
 1. On the host, open [the local panel](http://127.0.0.1:18890/). Reload an older tab after an upgrade.
-2. [Configure a routing profile](#configure-routing-profiles) with at least one domain and one upstream. Enable domain rules. Select **Enable forwarding** if needed. Under **WireGuard**, verify the public endpoint and turn the gateway on.
+2. [Configure a routing profile](#configure-routing-profiles) with an upstream and a domain, subnet or country. Enable routing rules. Select **Enable forwarding** if needed. Under **WireGuard**, verify the public endpoint and turn the gateway on.
 3. Choose **Add device**. Enter a unique name of 1–64 characters and confirm. Use a separate device record for each client.
 4. In the WireGuard app, scan the QR code or import `outbound.conf` from **Download .conf**. Both contain the same private key.
 5. To display the QR code again, save the file in private storage. Close the dialog and remove unneeded copies securely. Connect with application proxy settings off.
@@ -413,13 +511,13 @@ The upstream must permit CONNECT to the provider address and port. The service v
 
 Existing members without an individual selection keep the saved profile policy, including legacy Smart or Split settings. New profiles start with the inherited resolver, typically Cloudflare. The editor offers no new Split option. An explicit selection replaces the inherited policy for all names on that member. An individual choice follows a rename or a transfer in the editor. Removing the member removes its choice.
 
-| Domain rules | Query | Resolver path |
+| Routing rules | Query | Resolver path |
 |---|---|---|
 | `ru` contains `*.ru`, `notru` contains `*` | `home.ru` | Use the selected member of `ru` and its DNS. |
 | Same profiles | `example.com` | Use the selected member of `notru` and its DNS. |
 | `ru` switched off, `notru` contains `*` | `home.ru` | Use Cloudflare DoH directly from the service. |
 | No matching suffix and no enabled `*` | Any unmatched name | Use Cloudflare DoH directly from the service. |
-| Domain rules off | Any name | WireGuard cannot start. |
+| Routing rules off | Any name | WireGuard cannot start. |
 
 VPN DNS and the later TCP connection make separate decisions. Availability changes can select different members. A hidden or different TLS name can select a different profile.
 
@@ -457,7 +555,7 @@ A site outage or a block on automated requests can mark every member unavailable
 Use this separate Cloudflare check to verify the exit IP of the first choice shown on a routing profile. The configured test domain does not change this diagnostic. It works independently of WireGuard.
 The server tests the profile directly, even when the diagnostic name would normally match another profile.
 
-1. Open **Routing profiles**. Enable forwarding and domain rules. The saved profile needs a domain or `*` and an upstream.
+1. Open **Routing profiles**. Enable forwarding and routing rules. The saved profile needs an upstream and a domain, subnet, country or `*`.
 2. Select **Check internet** on that profile. Allow up to 15 seconds. The panel runs one check at a time.
 3. Read **Last check** on that card. A pass shows the tested upstream, DNS and HTTPS results, public exit IPv4 address, elapsed time and local completion time.
 
@@ -478,7 +576,7 @@ An apex without an answer may fail even when a subdomain works. A DNS failure sk
 | **HTTPS request failed** | Check TLS and the HTTP response from Cloudflare Trace. A failure at this endpoint does not establish a general outage. |
 | **Could not verify the exit IP** | The response did not contain exactly one public IPv4 address. The panel discards the previous address. |
 | **Server check timed out** or **Another check is running** | Wait for the active check to end. Try again manually. |
-| Settings changed or profile unavailable | Refresh the profiles. Verify forwarding, domain rules, domains and membership before retrying. |
+| Settings changed or profile unavailable | Refresh the profiles. Verify forwarding, routing rules, domains and membership before retrying. |
 
 Starting a check clears the old IP on that card. A reported change of first choice clears the affected result.
 Results stay in the current page. Refreshing profiles, leaving the page or losing the session clears them.
@@ -517,7 +615,7 @@ The virtual resolver at `10.83.0.1` accepts DNS over UDP or TCP port 53.
 The built-in resolver verifies TLS for `cloudflare-dns.com` at `1.1.1.1:443`. The chosen route determines whether the service uses CONNECT or DIRECT.
 [VPN DNS settings](#configure-vpn-dns) can select a different encrypted resolver. Deployment exclusions apply to both groups.
 
-New TCP connections follow the [shared domain rules](#configure-routing-profiles) when enabled. Route changes can close existing streams. Keep the same WireGuard configuration.
+New TCP connections follow the [shared routing rules](#configure-routing-profiles) when enabled. Route changes can close existing streams. Keep the same WireGuard configuration.
 If forwarding or its verified route is unavailable, tunneled requests fail without a direct fallback.
 The gateway cannot enforce policy on a disconnected client or traffic the client OS excludes from the tunnel.
 
@@ -550,13 +648,13 @@ Monitoring informs profile member selection. The saved global selection stays un
 ## Automatic failover
 
 Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
-New entries go last. Reordering preserves the saved selection. With domain rules enabled, it can close active connections.
+New entries go last. Reordering preserves the saved selection. With routing rules enabled, it can close active connections.
 Automatic failover controls the global selection with rules off. Enabling rules suspends the scheduler and retains the preference. Domain profiles independently choose among their own members for TCP and DNS.
 Enable **Automatic failover** only if a route change is acceptable.
 On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.
 With WireGuard installed, the search skips entries whose saved VPN DNS settings differ from the active entry, even when the gateway is off.
-The first compatible verified alternate becomes active. If none qualify, the saved selection remains. A recovered higher-priority entry never preempts a healthy route. With domain rules off, use **Overview** to switch back manually.
+The first compatible verified alternate becomes active. If none qualify, the saved selection remains. A recovered higher-priority entry never preempts a healthy route. With routing rules off, use **Overview** to switch back manually.
 Disabling forwarding suspends automatic checks. Hourly measurements and manual checks remain independent.
 
 For example, arrange `office`, `backup` and `travel` in that order. If `travel` is selected and fails twice, the search starts at `office`. A healthy `backup` wins if `office` fails or has incompatible VPN DNS settings. See the [selection diagram](architecture.md#selection-and-failover).

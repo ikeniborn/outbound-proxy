@@ -266,7 +266,7 @@ pub(crate) async fn request(
             if !view.profile_ready() {
                 return (
                     409,
-                    json!({"error":"Enable domain rules and configure a profile with a domain and an upstream first."}),
+                    json!({"error":"Enable routing and assign an upstream and a domain, subnet or country to the same profile."}),
                 );
             }
         }

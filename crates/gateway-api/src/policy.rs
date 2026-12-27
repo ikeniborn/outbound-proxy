@@ -57,6 +57,12 @@ impl Policy {
         !SPECIAL.iter().any(|net| net.contains(&ip))
     }
 
+    pub(crate) fn public_subnet(net: Ipv4Net) -> bool {
+        !SPECIAL
+            .iter()
+            .any(|reserved| reserved.contains(&net) || net.contains(reserved))
+    }
+
     /// Allow a numeric CONNECT target. Virtual DNS is handled separately by the gateway.
     pub fn allows_tcp(&self, dst: SocketAddrV4) -> bool {
         !matches!(dst.port(), 0 | 53)

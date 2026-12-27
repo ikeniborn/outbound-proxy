@@ -13,13 +13,13 @@ flowchart TD
     client["Container"] -->|"Client bridge"| proxy
     device["Remote device"] -->|"WireGuard UDP"| wg["Linux gateway"]
     wg -->|"TCP or DNS over Unix socket"| proxy
-    proxy["Rust proxy"] --> profile{"Domain rules?"}
+    proxy["Rust proxy"] --> profile{"Routing rules?"}
     profile -->|"Off or internal probe"| selected["Selected upstream"]
     selected --> route{"Upstream type?"}
-    profile -->|"Matching domain or *"| pool{"Profile member available?"}
+    profile -->|"Matching domain, subnet, country or *"| pool{"Profile member available?"}
     pool -->|"Yes"| route
     pool -->|"No"| failure["Fail and record error"]
-    profile -->|"Disabled suffix or no applicable rule"| origin["DIRECT to public destination"]
+    profile -->|"Disabled match or no applicable rule"| origin["DIRECT to public destination"]
     route -->|"VLESS"| helper["Private Xray process"]
     route -->|"HTTPS"| https["HTTPS proxy"]
     helper -->|"TCP with TLS or REALITY"| vless["VLESS server"]
@@ -57,19 +57,23 @@ The device socket verifies the original client over TLS passthrough. The two tru
 The [edge configuration](../crates/installer/src/https/traefik.rs) reserves two exact SNI names and advertises HTTP/1.1 on the password route.
 The proxy gains no Docker access from these settings. The optional inventory helper keeps its existing privilege boundary.
 
-Each listener serves one CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. For a hostname each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. A literal public IPv4 address requires an enabled `*` profile and passes the same destination policy without a DNS lookup. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel displays the `Secure` input as HTTPS in the route reports.
+Each listener serves one CONNECT on port 443 per TLS connection. It takes only matching profile members with numeric IPv4 endpoints. For a hostname each attempt uses the member’s encrypted resolver through that member and pins an allowed IPv4 answer for the data tunnel. A literal public IPv4 address requires an enabled subnet, country or wildcard profile and passes the same destination policy without a DNS lookup. No route means refusal. Neither listener selects DIRECT or the global upstream. DNS and route changes withdraw the secure sessions. The panel displays the `Secure` input as HTTPS in the route reports.
 
 ## Optional routing profiles
 
-The private catalog holds [domain profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. A disabled suffix resolves to DIRECT before wildcard fallback. A disabled wildcard contributes no route. The startup migration never replaces explicitly disabled profiles with a legacy wildcard. The installer includes routing settings in restore checks. CLI status omits them.
+The private catalog holds [routing profiles and members](operations.md#configure-routing-profiles). The panel reads the configuration and recent failures at `/api/routing`. Each profile has a separate editor. Its save sends the complete catalog of profiles, including any confirmed membership transfer. A write requires an authenticated session and the current generation. Enabling, disabling or editing active rules during forwarding uses the forwarding journal and retires sessions. Disabled profiles stay in the catalog. A disabled suffix resolves to DIRECT before wildcard fallback. A disabled wildcard contributes no route. The startup migration never replaces explicitly disabled profiles with a legacy wildcard. The installer includes routing settings in restore checks. CLI status omits them.
 
-With rules disabled, published endpoints and Docker clients use the selected upstream. WireGuard activation requires enabled rules and an enabled profile with both a domain and a member. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
+With rules disabled, published endpoints and Docker clients use the selected upstream. WireGuard activation requires enabled rules and an enabled profile with a member and a domain, subnet, country or wildcard. When enabled, each upstream belongs to one profile. A whole-label suffix belongs to at most one rule. The [validator](../crates/gateway-api/src/routing.rs) rejects duplicates and ancestors independently of input order. Both the catalog and backup verifier check the same invariants.
+
+A profile can add `subnets` (up to 128 public IPv4 CIDRs) and `countries` (unique ISO 3166-1 alpha-2 codes). Empty fields are omitted for older catalogs. The validator rejects host bits, special ranges and overlapping manual networks. Numeric targets try manual networks, then the [local GeoLite2 Country database](operations.md#route-ipv4-addresses-without-a-hostname), then `*`. A location profile has priority over a registration profile regardless of profile order. Paused matches reserve their targets. A name uses only domain rules, even if its resolved IP would select a different profile.
+
+The [proxy reader](../crates/proxy/src/geoip.rs) shares one verified, immutable memory snapshot across listeners. A [host timer](operations.md#automate-daily-updates) runs GeoIP Update daily. The host validates staged bytes through the running proxy and publishes by atomic rename. The service checks for changes every 30 seconds. It verifies the replacement outside the reader lock and keeps the previous snapshot on failure. New requests use the latest verified snapshot. The authenticated routing response includes the active build epoch, accepted country codes, last host check and local reload status. Without a verified snapshot, required country lookups fail closed. A successful lookup without a matching country uses the normal fallback. The installer validates the catalog independently of the site database.
 
 The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 or 429 ends the CONNECT attempt and appears in the routing log. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
 
-Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. If no domain matches, the service uses the single optional `*` profile. Without that rule, DIRECT resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
+Published endpoints and the Docker bridge retain their source checks. The HTTP proxy matches the request authority. An unmatched name or IP uses the single optional `*` profile. Without that rule, DIRECT resolves the name and pins a permitted public IPv4 address. HTTP uses the origin path and query. CONNECT uses a raw socket. Neither sends proxy credentials or increments upstream counters.
 
-The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. Unrecognized traffic uses the `*` profile when present and DIRECT otherwise. The VPN resolver matches the question independently. It preserves wire label boundaries and uses the same profile priority as TCP. A later connection can use a different member if availability changes.
+The gateway and proxy authorize the numeric VPN destination. With rules enabled the proxy acknowledges the authorized stream and inspects up to 32 KiB for up to one second. The [parser](../crates/proxy/src/hostname.rs) reads a visible TLS server name or HTTP Host. The relay preserves consumed bytes and connects to the original address. An absent name or numeric Host uses the authorized destination for subnet and country matching. The VPN resolver matches the question independently. It preserves wire label boundaries and uses the same profile priority as TCP. A later connection can use a different member if availability changes.
 
 The proxy matches validated DNS questions against complete labels, independent of the question type. An enabled match restricts retries to that profile. Each attempted member uses its own provider from `member_dns` or inherits the saved profile policy. A miss without `*` uses direct, verified Cloudflare DoH from the service. The deployment policy still excludes forbidden destinations. The service never sends a failed profile query through DIRECT.
 
@@ -82,7 +86,7 @@ The browser sends the profile name and catalog generation. The service selects t
 It releases both locks before testing DNS and Cloudflare HTTPS. Route retirement cancels the probe.
 The service rechecks the generation and member before reporting the result. The legacy WireGuard API shares the concurrency limit and deadline.
 
-The internal loopback listener retains the standalone route for legacy probes. With rules enabled, a published HTTPS probe can use DIRECT. The installer also checks members of enabled profiles with domains in catalog order until one passes. It rejects a deployment if all candidates fail or the published probe fails. It rechecks the committed generation.
+The internal loopback listener retains the standalone route for legacy probes. With rules enabled, a published HTTPS probe can use DIRECT. The installer also checks members of enabled profiles with domain, subnet or country rules in catalog order until one passes. It rejects a deployment if all candidates fail or the published probe fails. It rechecks the committed generation.
 
 ## Listeners and management
 
@@ -137,7 +141,7 @@ flowchart TD
     fresh -->|Yes| commit["Activate the verified route"]
 ```
 
-The [scheduler](../crates/proxy/src/failover.rs) is opt-in. It suspends global failover while domain rules are on and preserves the preference. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
+The [scheduler](../crates/proxy/src/failover.rs) is opt-in. It suspends global failover while routing rules are on and preserves the preference. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
 
 The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. Each active profile independently orders its members for TCP and VPN DNS. For controls and examples, see [automatic failover](operations.md#automatic-failover).
 

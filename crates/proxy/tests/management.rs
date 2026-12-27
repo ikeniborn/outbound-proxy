@@ -622,7 +622,7 @@ impl Fixture {
         if status == 400 && message.starts_with("POST /api/routing ") {
             assert_eq!(
                 serde_json::from_str::<Value>(body).unwrap(),
-                json!({"error":"Check profile names, overlapping domains and upstream membership."})
+                json!({"error":"Check profile names, domains, countries, public subnets and upstream membership. Manual subnets must not overlap."})
             );
         } else if [400, 403, 404].contains(&status) {
             assert_eq!(
@@ -1171,7 +1171,7 @@ async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() 
     assert_eq!(edit["routing"]["profiles"], json!([]));
     edit["routing"] = json!({
         "enabled":true,
-        "profiles":[{"name":"home","upstreams":[],"domains":["private.example"]},
+        "profiles":[{"name":"home","upstreams":[],"domains":["private.example"],"subnets":["8.8.8.0/24"],"countries":["RU","DE"]},
                     {"name":"office","upstreams":[],"domains":["work.example"]}]
     });
     assert_eq!(edit["errors"], json!([]));
@@ -1179,8 +1179,21 @@ async fn routing_edits_require_auth_and_a_current_generation_and_stay_private() 
     let payload = |value: &Value| {
         json!({"routing":value["routing"], "generation":value["generation"]}).to_string()
     };
+    assert_eq!(edit["geoip_epoch"], Value::Null);
+    assert_eq!(edit.get("geoip_update"), Some(&Value::Null));
+    assert_eq!(edit["geoip_reload_failed"], false);
+    assert_eq!(edit["country_codes"].as_array().unwrap().len(), 249);
+    server.post(path, &payload(&edit), "", 403).await;
+    let mut invalid = edit.clone();
+    invalid["routing"]["profiles"][1]["countries"] = json!(["RU"]);
+    server.post(path, &payload(&invalid), &auth, 400).await;
+    server.post(path, &payload(&edit), &auth, 503).await;
+    // Preparing a catalog with routing off requires no database.
+    edit["routing"]["enabled"] = json!(false);
     let body = payload(&edit);
-    server.post(path, &body, "", 403).await;
+    let mut invalid = edit.clone();
+    invalid["routing"]["profiles"][1]["subnets"] = json!(["8.8.8.128/25"]);
+    server.post(path, &payload(&invalid), &auth, 400).await;
     server.post(path, &body, &auth, 200).await;
     server.post(path, &body, &auth, 409).await;
     let current = server.get(path, &auth, 200).await.json();

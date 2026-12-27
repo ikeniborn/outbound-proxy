@@ -57,6 +57,21 @@ impl Ca {
         TlsAcceptor::from(Arc::new(config))
     }
 
+    #[allow(dead_code)] // Only tests with country rules need the database.
+    pub fn geo_transport(&self) -> Transport {
+        // Synthetic MMDB. Only 77.88.55/24 (RU, US), 8.8.8/24 (DE, absent)
+        // and 8.8.9/24 (absent, FR) have location and registration fields.
+        let db = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            db.path(),
+            STANDARD.decode(include_str!("country.b64").trim()).unwrap(),
+        )
+        .unwrap();
+        let mut transport = self.transport();
+        transport.load_geoip(db.path()).unwrap();
+        transport
+    }
+
     pub fn transport(&self) -> Transport {
         Transport::from_pem(self.pem.as_bytes()).unwrap()
     }

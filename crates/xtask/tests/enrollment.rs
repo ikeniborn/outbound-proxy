@@ -1052,6 +1052,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         r###"
         const original = window.fetch;
         let settings = {generation:1, routing:{enabled:false,profiles:[]}};
+        let update = {checked_at:1740000000,ok:true};
         let action;
         window.fetch = async (path, opts) => {
           if (path === "/api/action") {
@@ -1066,7 +1067,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
             settings = {generation:settings.generation+1, routing:edit.routing};
             return Response.json({saved:true});
           }
-          return Response.json({...settings, upstreams:["ft5","ft1","ft6","ft7ru"],
+          return Response.json({...settings, geoip_epoch:1700000000, geoip_update:update, country_codes:["US","DE","RU"], upstreams:["ft5","ft1","ft6","ft7ru"],
             errors:[{time:1,source:"VPN",host:"failed.test",profile:null,reason:"connection refused"}]});
         };
         const idle = () => until(()=>!$("#panel").disabled && !$("#routing-dialog").open);
@@ -1081,15 +1082,43 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         };
         click("#routing-refresh");
         if (!await idle() || !shown("#routing-add")) return false;
+        const status = $("#geoip-status");
+        if (!status.textContent.includes("2025") || status.classList.contains("warning")) return false;
+        update.ok = false;
+        click("#routing-refresh");
+        if (!await idle() || !status.textContent.includes("failed") || !status.classList.contains("warning")) return false;
+        update.ok = true;
         click("#routing-add");
         $("#routing-name").value = "ru";
         domains.value = "*.ru";
+        const subnets = $("#routing-subnets");
+        const countries = $("#routing-countries");
+        if (!$("#geoip-status").textContent.includes("2023")) return false;
+        subnets.value = "8.8.8.1/24";
+        click("#routing-save");
+        if (!shown("#routing-error") || !$("#routing-error").textContent.includes("8.8.8.1/24")) return false;
+        subnets.value = "8.8.8.0/24, 9.9.9.9/32";
+        countries.value = "zz";
+        if (!rejected("*.ru", "ZZ")) return false;
+        countries.value = "ru";
+        $("#country-picker").value = "DE";
+        $("#country-picker").dispatchEvent(new Event("change"));
         picks()[3].click();
         if (!await save() || settings.routing.enabled || settings.routing.profiles.length !== 1) return false;
+        if (status.classList.contains("warning")) return false;
+        if (settings.routing.profiles[0].countries.join() !== "RU,DE" || settings.routing.profiles[0].subnets.join() !== "8.8.8.0/24,9.9.9.9/32"
+            || !$("#routing-list").innerText.includes("RU") || !$("#routing-list").innerText.includes("9.9.9.9/32")) return false;
         const first = JSON.stringify(settings.routing.profiles[0]);
         if (!$("#routing-list").innerText.includes("No backup") || !$("#routing-enabled").disabled) return false;
         click("#routing-add");
         $("#routing-name").value = "notru";
+        if (subnets.value || countries.value) return false;
+        countries.value = "RU";
+        if (!rejected("*", "RU")) return false;
+        countries.value = "";
+        subnets.value = "8.8.8.128/25";
+        if (!rejected("*", "8.8.8.128/25")) return false;
+        subnets.value = "";
         if (!rejected("Home.RU.", "home.ru") || !rejected("*.*", "* alone") || !rejected("http://x", "http://x")
             || !rejected("*telegram.org", "*.telegram.org") || !rejected("*.ai,ai","Duplicate domain")) return false;
         domains.value = "*.com, *.ai\nkz\n*.telegram.org";
@@ -1117,6 +1146,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
             || !settings.routing.profiles[1].domains.includes("failed.test")) return false;
         click("#nav-routing");
         edit(0);
+        if (countries.value !== "RU, DE" || subnets.value !== "8.8.8.0/24\n9.9.9.9/32") return false;
         if (domains.value !== "*.ru" || !rejected("*", "Duplicate domain *")) return false;
         click("#routing-cancel");
         window.confirm = () => true;

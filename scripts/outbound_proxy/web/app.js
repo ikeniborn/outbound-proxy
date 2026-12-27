@@ -1019,6 +1019,34 @@ const routingPanel = (() => {
   const enabled = el("routing-enabled");
   const name = el("routing-name");
   const domains = el("routing-domains");
+  const subnets = el("routing-subnets");
+  const countries = el("routing-countries");
+  const picker = el("country-picker");
+  const countryValues = () => countries.value.toUpperCase().split(/[,\s]+/).filter(Boolean);
+  picker.onchange = () => {
+    const values = new Set(countryValues());
+    if (picker.value) values.add(picker.value);
+    countries.value = [...values].join(", ");
+    picker.value = "";
+  };
+  const databaseDate = epoch => t("GeoLite2 Country · Database date {0}",
+    new Date(epoch * 1000).toLocaleDateString(document.documentElement.lang, {timeZone: "UTC"}));
+  function showDatabase({routing, geoip_epoch: epoch, geoip_update: update, geoip_reload_failed: failed}) {
+    const status = el("geoip-status");
+    const required = routing.enabled && routing.profiles.some(p => p.countries?.length);
+    const parts = [];
+    if (epoch) parts.push(databaseDate(epoch));
+    else if (required) parts.push(t("GeoLite2 Country is unavailable. Requests requiring country rules are blocked."));
+    else if (failed || update) parts.push(t("GeoLite2 Country unavailable"));
+    if (failed && epoch) parts.push(t("Could not refresh local data. Using the last verified database."));
+    if (update) {
+      const time = new Date(update.checked_at * 1000).toLocaleString(document.documentElement.lang);
+      parts.push(update.ok ? t("Last update check succeeded at {0}", time) : t("Last update check failed at {0}", time));
+    } else if (epoch) parts.push(t("No automatic check recorded"));
+    status.classList.toggle("warning", Boolean(failed || update?.ok === false || (required && !epoch)));
+    message(status, parts.join(" · "));
+  }
+  const hasRules = p => p.domains.length || p.subnets?.length || p.countries?.length;
   const testDomain = el("routing-check-domain");
   const defaultDomain = "example.com";
   let snapshot;
@@ -1269,7 +1297,10 @@ const routingPanel = (() => {
   function row(profile, index) {
     const item = el("routing-profile").content.firstElementChild.cloneNode(true);
     item.querySelector("h3").textContent = profile.name;
-    item.querySelector(".domains").textContent = profile.domains.map(display).join(", ") || t("No domains");
+    const rules = profile.domains.map(display);
+    if (profile.countries?.length) rules.push(t("Countries") + " · " + profile.countries.join(", "));
+    rules.push(...(profile.subnets || []));
+    item.querySelector(".domains").textContent = rules.join(", ") || t("No rules");
     const dns = profile.dns ?? snapshot.dns_default;
     if (dns && snapshot.dns_default) {
       const summary = item.querySelector(".profile-dns");
@@ -1290,7 +1321,7 @@ const routingPanel = (() => {
         sample.dataset.name = member;
         results.append(sample);
       }
-    } else health.title = t("Enable domain rules to check this profile.");
+    } else health.title = t("Enable routing rules to check this profile.");
     health.onclick = () => perform(async () => {
       message(notice, "");
       try {
@@ -1316,7 +1347,7 @@ const routingPanel = (() => {
     toggle.onclick = () => {
       const {generation, routing} = snapshot;
       const prompt = profile.disabled ? t("Enable profile {0}?", profile.name)
-        : t("Disable profile {0}? Its domains will go DIRECT even if another profile has *.", profile.name);
+        : t("Disable profile {0}? Its domains, subnets and countries will go DIRECT for HTTP and VPN. HTTPS will refuse them.", profile.name);
       if (routing.enabled && !window.confirm(prompt + " " + t("Active sessions will close."))) return;
       const changed = {...profile};
       if (profile.disabled) delete changed.disabled;
@@ -1332,12 +1363,12 @@ const routingPanel = (() => {
       const {enabled, profiles} = snapshot.routing;
       const remaining = profiles.filter(p => p !== profile);
       const turnOff = enabled && members.length > 0;
-      if (turnOff && remaining.some(p => p.domains.length && p.upstreams.length)) {
-        message(notice, t("Move these upstreams to another profile first, or turn off domain rules."));
+      if (turnOff && remaining.some(p => hasRules(p) && p.upstreams.length)) {
+        message(notice, t("Move these upstreams to another profile first, or turn off routing rules."));
         return;
       }
       const effect = turnOff ? rulesOffPrompt()
-        : enabled ? t("Its domains may go DIRECT. Active sessions will close.") : "";
+        : enabled ? t("Its domains, subnets and countries may go DIRECT. Active sessions will close.") : "";
       if (window.confirm(t("Remove profile {0}?", profile.name) + " " + effect)) {
         commit(snapshot.generation, {enabled: enabled && !turnOff, profiles: remaining});
       }
@@ -1352,7 +1383,7 @@ const routingPanel = (() => {
     const routing = snapshot?.routing;
     const rulesOff = routing?.enabled === false && !profileHealthSeen;
     const profileReady = routing?.enabled && routing.profiles.some(p =>
-      !p.disabled && p.domains.length && p.upstreams.length);
+      !p.disabled && hasRules(p) && p.upstreams.length);
     el("overview-selection").hidden = !rulesOff;
     el("upstream-picker").hidden = !rulesOff || upstreamChoice.options.length < 2;
     el("failover").disabled = !rulesOff;
@@ -1395,10 +1426,10 @@ const routingPanel = (() => {
       showAvailability(item, profile, rules.enabled && !profile.disabled);
       const field = item.querySelector(".preferred");
       const check = item.querySelector(".profile-check");
-      const ready = active && !profile.disabled && profile.domains.length && profile.upstreams.length;
+      const ready = active && !profile.disabled && hasRules(profile) && profile.upstreams.length;
       check.disabled = !ready || Boolean(checkingProfile);
       check.title = t(ready ? "Tests DNS and Cloudflare HTTPS through this profile’s first choice."
-        : "Enable forwarding and domain rules, then assign a domain and an upstream.");
+        : "Enable forwarding and routing, then assign an upstream and a domain, subnet or country.");
       const choice = choices?.find(item => item.name === profile.name);
       const result = item.querySelector(".profile-result");
       if (result.dataset.upstream && (!ready || (choice && choice.upstream !== result.dataset.upstream))) {
@@ -1431,7 +1462,7 @@ const routingPanel = (() => {
       const {routing, upstreams} = snapshot;
       const free = upstreams.filter(u => !owner(routing, u));
       enabled.disabled = !routing.enabled && (!routing.profiles.length || free.length > 0);
-      enabled.textContent = routing.enabled ? t("Domain rules on") : t("Domain rules off");
+      enabled.textContent = routing.enabled ? t("Routing rules on") : t("Routing rules off");
       enabled.setAttribute("aria-checked", String(routing.enabled));
       const fallback = routing.profiles.find(p => !p.disabled && p.domains.includes("*"));
       const remaining = fallback ? t("Other destinations use {0}.", fallback.name) : t("Other destinations go DIRECT from this server.");
@@ -1439,6 +1470,7 @@ const routingPanel = (() => {
         ? t("Profiles route VPN connections, VPN DNS, published endpoints and Docker. {0}", remaining)
         : t("Published endpoints and Docker use the selected upstream. Enable rules to use VPN.");
       message(el("routing-unassigned"), free.length ? t("Assign before enabling rules: {0}", free.join(", ")) : "");
+      showDatabase(snapshot);
       list.replaceChildren(...routing.profiles.map(row));
       showChoices();
       el("routing-priority").hidden = !routing.profiles.length;
@@ -1473,13 +1505,32 @@ const routingPanel = (() => {
       && domain.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
   }
 
-  function validate(profiles) {
+  function validate(profiles, codes) {
     const seen = new Map();
     const names = new Set();
+    const networks = [];
+    const owners = new Map();
     for (const profile of profiles) {
       if (!profile.name || new TextEncoder().encode(profile.name).length > 64) return t("Enter a name of 1–64 bytes.");
       if (names.has(profile.name)) return t("Duplicate profile name {0}.", profile.name);
       names.add(profile.name);
+      for (const code of profile.countries || []) {
+        if (!codes.includes(code)) return t("Unknown country code {0}.", code);
+        if (owners.has(code)) return t("Country {0} already belongs to {1}.", code, owners.get(code));
+        owners.set(code, profile.name);
+      }
+      if (profile.subnets?.length > 128) return t("Use up to 128 subnets per profile.");
+      for (const cidr of profile.subnets || []) {
+        const [ip, prefix] = cidr.split("/");
+        const bytes = ip.split(".");
+        const start = bytes.reduce((n, octet) => n * 256 + Number(octet), 0);
+        const size = 2 ** (32 - Number(prefix));
+        if (!/^[\d.]+\/([1-9]|[12]\d|3[0-2])$/.test(cidr) || bytes.length !== 4
+            || bytes.some(o => String(Number(o)) !== o || Number(o) > 255) || start % size) {
+          return t("Invalid subnet {0}. Use a network address such as 8.8.8.0/24.", cidr);
+        }
+        networks.push({start, end: start + size, cidr});
+      }
       if (profile.domains.length > 128) return t("Use up to 128 domains per profile.");
       if (profile.domains.join("").length > 8192) return t("Use up to 8,192 domain bytes per profile.");
       for (const rule of profile.domains) {
@@ -1493,6 +1544,12 @@ const routingPanel = (() => {
         }
         if (seen.has(domain)) return t("Duplicate domain {0} in {1} and {2}.", domain, seen.get(domain), profile.name);
         seen.set(domain, profile.name);
+      }
+    }
+    networks.sort((a, b) => a.start - b.start);
+    for (let i = 1; i < networks.length; i++) {
+      if (networks[i].start < networks[i - 1].end) {
+        return t("Subnets {0} and {1} overlap.", networks[i - 1].cidr, networks[i].cidr);
       }
     }
     for (const domain of seen.keys()) {
@@ -1515,6 +1572,16 @@ const routingPanel = (() => {
     const previousDns = dns_default && (profile?.dns ?? dns_default);
     const saved = new Map(profile?.domains.map(rule => [display(rule), rule]));
     domains.value = [...saved.keys(), host].filter(Boolean).join("\n");
+    subnets.value = (profile?.subnets || []).join("\n");
+    countries.value = (profile?.countries || []).join(", ");
+    const codes = source.country_codes || [];
+    const language = document.documentElement.lang;
+    const regions = new Intl.DisplayNames(language, {type: "region"});
+    const options = codes.map(code => new Option(regions.of(code) + " · " + code, code));
+    options.sort((a, b) => a.text.localeCompare(b.text, language));
+    picker.replaceChildren(new Option(t("Add a country…"), ""), ...options);
+    el("country-database").textContent = source.geoip_epoch ? databaseDate(source.geoip_epoch)
+      : t("Load GeoLite2 Country before enabling country rules.");
     message(error, "");
     message(notice, "");
     el("routing-impact").textContent = routing.enabled
@@ -1544,6 +1611,12 @@ const routingPanel = (() => {
       const rules = domains.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean).map(rule => saved.get(rule) || rule);
       const unchanged = profile && members.length === profile.upstreams.length && members.every(u => profile.upstreams.includes(u));
       let changed = {...profile, name: name.value.trim(), domains: rules, upstreams: unchanged ? profile.upstreams : members};
+      const ranges = subnets.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
+      if (ranges.length) changed.subnets = ranges;
+      else delete changed.subnets;
+      const selectedCountries = countryValues();
+      if (selectedCountries.length) changed.countries = selectedCountries;
+      else delete changed.countries;
       const target = testDomain.value.trim().toLowerCase().replace(/\.$/, "");
       if (!target.includes(".") || !validDomain(target) || /[^\x00-\x7F]/.test(testDomain.value)) {
         message(error, t("Enter a test domain such as example.com without a wildcard, URL or port."));
@@ -1563,7 +1636,7 @@ const routingPanel = (() => {
         return withProviders({...p, upstreams: remaining}, Object.entries(p.member_dns || {}).filter(([u]) => !moves.includes(u)));
       });
       if (!profile) profiles.push(changed);
-      const problem = validate(profiles);
+      const problem = validate(profiles, codes);
       if (problem) return message(error, problem);
       if (moves.length && !window.confirm(t("Move {0} to {1}? Profiles left without upstreams will fail matching requests.",
         moves.join(", "), changed.name))) return;
