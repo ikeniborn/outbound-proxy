@@ -180,6 +180,7 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
     drop(store);
     assert!(owner.run(Action::Boot).await.unwrap().running);
     let routing = panel_request(&owner, &ca, "routing", None).await;
+    assert!(routing["geoip_bytes"].as_u64().unwrap() > 0);
     assert_eq!(routing["geoip_epoch"], 1700000000);
     assert_eq!(routing["geoip_source"], "maxmind");
     let allowed = client(&ca, Some(device));

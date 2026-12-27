@@ -141,7 +141,7 @@ flowchart TD
     fresh -->|Yes| commit["Activate the verified route"]
 ```
 
-The [scheduler](../crates/proxy/src/failover.rs) is opt-in. It suspends global failover while routing rules are on and preserves the preference. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
+The [scheduler](../crates/proxy/src/failover.rs) checks every running standalone route. Both scheduled and manual checks skip profile mode. The compatibility field `failover` remains in the catalog and status for older readers. Startup requires no catalog rewrite. The default interval is 60 seconds. It checks the active local listener, then tries alternatives from position 1 after two failures. It skips the current entry. With WireGuard installed, it also skips entries whose saved DNS policy differs, even when the gateway is off.
 
 The first passing eligible candidate wins. If no candidate passes, the current selection remains. Recovery of a preferred route leaves a healthy reserve selected. Each active profile independently orders its members for TCP and VPN DNS. For controls and examples, see [automatic failover](operations.md#automatic-failover).
 

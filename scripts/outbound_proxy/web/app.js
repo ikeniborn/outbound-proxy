@@ -214,8 +214,6 @@ async function request(path, data) {
     drawBridge(null);
     clearConnections();
     clearProxyTraffic();
-    el("proxy-listeners").textContent = "";
-    el("proxy-listeners").hidden = true;
     routingPanel.clearChecks();
     window.wireguard?.reset();
     passwordAccess.leave();
@@ -430,8 +428,8 @@ let connectionRead = 0;
 
 function clearConnections() {
   ++connectionRead;
-  for (const field of el("connections").querySelectorAll("dd, #docker-subnet, #https-status")) field.textContent = "";
-  el("device-address").hidden = el("docker-details").hidden = el("docker-off").hidden = true;
+  for (const field of el("connections").querySelectorAll("dd, #https-status")) field.textContent = "";
+  el("device-address").hidden = el("docker-off").hidden = true;
 }
 
 async function loadConnections() {
@@ -452,12 +450,13 @@ async function loadConnections() {
   el("device-address").hidden = data?.device == null;
   const listener = data?.docker;
   el("docker-endpoint").textContent = listener ? "http://" + listener.ip + ":" + listener.port : absent;
-  el("docker-details").hidden = !listener;
-  el("docker-subnet").textContent = listener?.subnet || "";
   el("docker-off").hidden = !listener || dockerEnabled;
 }
 
 function drawDockerTraffic(data) {
+  const subnet = data?.listener?.subnet || inventory?.subnet;
+  el("docker-details").hidden = !subnet;
+  el("docker-subnet").textContent = subnet || "";
   const peers = new Map(data?.clients.map(client => [client.ip, client]));
   if (data) {
     for (const ip of proxySamples.keys()) if (!peers.has(ip)) proxySamples.delete(ip);
@@ -514,9 +513,6 @@ function draw(state, updatedUpstream) {
   el("running").textContent = state.running === null ? t("Unknown") : state.running ? t("Running") : t("Stopped");
   el("service-dot").classList.toggle("online", state.running);
   const https = state.proxyListeners === "HTTP + HTTPS";
-  el("proxy-listeners").textContent = state.running && state.proxyListeners
-    ? t(https ? "Active protocols · HTTP and HTTPS" : "Active protocols · HTTP") : "";
-  el("proxy-listeners").hidden = !el("proxy-listeners").textContent;
   el("enabled").textContent = state.enabled ? t("Enabled") : t("Disabled");
   el("boot").textContent = state.boot_enabled === null ? t("Unknown") : state.boot_enabled ? t("Enabled") : t("Disabled");
   el("pending").hidden = !state.recovery_pending;
@@ -529,7 +525,6 @@ function draw(state, updatedUpstream) {
   el("lan-endpoint").textContent = lan ? "http://" + lan : t("Not configured");
   el("https-status").textContent = https && state.running ? "" : t("HTTPS is inactive.");
   el("port").value = state.port;
-  el("failover").checked = state.failover;
   el("docker").checked = state.docker;
   el("docker").disabled = !state.docker_supported;
   el("docker-unavailable").hidden = state.docker_supported;
@@ -798,9 +793,7 @@ el("refresh").addEventListener("click", () => perform(refresh));
 for (const action of ["enable", "disable"]) {
   el(action).addEventListener("click", () => mutate({action}));
 }
-for (const action of ["failover", "docker"]) {
-  el(action).addEventListener("change", event => mutate({action, value: event.target.checked}));
-}
+el("docker").addEventListener("change", event => mutate({action: "docker", value: event.target.checked}));
 el("port-form").addEventListener("submit", event => {
   event.preventDefault();
   mutate({action: "port", value: el("port").valueAsNumber});
@@ -1029,26 +1022,30 @@ const routingPanel = (() => {
     countries.value = [...values].join(", ");
     picker.value = "";
   };
-  function databaseDate({geoip_epoch, geoip_source}) {
-    const source = geoip_source === "sapics" ? "Sapics server-country" : "MaxMind GeoLite2 Country";
-    return t("{0} · Database date {1}", source,
-      new Date(geoip_epoch * 1000).toLocaleDateString(document.documentElement.lang, {timeZone: "UTC"}));
+  function databaseName(data) {
+    return data.geoip_source === "sapics" ? "Sapics server-country" : "MaxMind GeoLite2 Country";
+  }
+  function databaseDate(data) {
+    return new Date(data.geoip_epoch * 1000).toLocaleDateString(document.documentElement.lang, {timeZone: "UTC"});
   }
   function showDatabase(data) {
     const {routing, geoip_epoch: epoch, geoip_update: update, geoip_reload_failed: failed} = data;
     const status = el("geoip-status");
     const required = routing.enabled && routing.profiles.some(p => p.countries?.length);
-    const parts = [];
-    if (epoch) parts.push(databaseDate(data));
-    else if (required) parts.push(t("The country database is unavailable. Requests requiring country rules are blocked."));
-    else if (failed || update) parts.push(t("GeoIP database unavailable"));
-    if (failed && epoch) parts.push(t("Could not refresh local data. Using the last verified database."));
-    if (update) {
-      const time = new Date(update.checked_at * 1000).toLocaleString(document.documentElement.lang);
-      parts.push(update.ok ? t("Last update check succeeded at {0}", time) : t("Last update check failed at {0}", time));
-    } else if (epoch) parts.push(t("No automatic check recorded"));
+    status.hidden = !(epoch || required || failed || update);
     status.classList.toggle("warning", Boolean(failed || update?.ok === false || (required && !epoch)));
-    message(status, parts.join(" · "));
+    const lang = document.documentElement.lang;
+    const days = Math.floor((Date.now() / 1000 - epoch) / 86400);
+    el("geoip-source").textContent = epoch ? databaseName(data) : t("GeoIP database unavailable");
+    el("geoip-date").textContent = epoch ? databaseDate(data) : "—";
+    el("geoip-age").textContent = epoch && days >= 0
+      ? new Intl.NumberFormat(lang, {style: "unit", unit: "day", unitDisplay: "long"}).format(days) : "—";
+    el("geoip-size").textContent = data.geoip_bytes ? bytes(data.geoip_bytes) : "—";
+    el("geoip-checked").textContent = update ? new Date(update.checked_at * 1000).toLocaleString(lang) : "—";
+    el("geoip-result").textContent = update ? t(update.ok ? "Success" : "Check failed") : t("No automatic check recorded");
+    message(el("geoip-notice"), !epoch && required
+      ? t("The country database is unavailable. Requests requiring country rules are blocked.")
+      : failed && epoch ? t("Could not refresh local data. Using the last verified database.") : "");
   }
   const hasRules = p => p.domains.length || p.subnets?.length || p.countries?.length;
   const testDomain = el("routing-check-domain");
@@ -1390,7 +1387,6 @@ const routingPanel = (() => {
       !p.disabled && hasRules(p) && p.upstreams.length);
     el("overview-selection").hidden = !rulesOff;
     el("upstream-picker").hidden = !rulesOff || upstreamChoice.options.length < 2;
-    el("failover").disabled = !rulesOff;
     el("enable").disabled = forwardingStarted || !(rulesOff ? selectedUpstream : profileReady);
     for (const {entry, remove} of healthRows) {
       remove.hidden = remove.disabled = !(routing?.enabled || (rulesOff && entry.name !== selectedUpstream));
@@ -1408,7 +1404,6 @@ const routingPanel = (() => {
       message(notice, t("Settings changed. Refresh status and try again."));
     }
     showSelectionControls();
-    el("failover-note").hidden = !rules?.enabled;
     const active = rules?.enabled && el("service-dot").classList.contains("online");
     el("profile-status").hidden = !active;
     const summary = el("profile-choices");
@@ -1584,7 +1579,7 @@ const routingPanel = (() => {
     const options = codes.map(code => new Option(regions.of(code) + " · " + code, code));
     options.sort((a, b) => a.text.localeCompare(b.text, language));
     picker.replaceChildren(new Option(t("Add a country…"), ""), ...options);
-    el("country-database").textContent = source.geoip_epoch ? databaseDate(source)
+    el("country-database").textContent = source.geoip_epoch ? t("{0} · Database date {1}", databaseName(source), databaseDate(source))
       : t("Load a country database before enabling country rules.");
     message(error, "");
     message(notice, "");

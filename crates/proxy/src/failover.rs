@@ -12,8 +12,8 @@ use tokio::{
     time::{sleep_until, Instant},
 };
 
-pub fn due(enabled: bool, opted_in: bool, elapsed: u64, interval: u64) -> bool {
-    enabled && opted_in && elapsed >= interval
+pub fn due(enabled: bool, standalone: bool, elapsed: u64, interval: u64) -> bool {
+    enabled && standalone && elapsed >= interval
 }
 
 pub(crate) async fn select(
@@ -74,7 +74,7 @@ impl Schedule {
     pub fn from_state(state: &State, running: bool) -> Self {
         if state.enabled && !running {
             Self::Restart
-        } else if state.enabled && state.failover && !state.routing.enabled {
+        } else if state.enabled && !state.routing.enabled {
             Self::Active(state.interval)
         } else {
             Self::Off

@@ -25,6 +25,7 @@ pub(crate) struct Update {
 #[derive(Clone, Default)]
 struct Snapshot {
     reader: Option<Arc<Reader<Vec<u8>>>>,
+    bytes: Option<usize>,
     stamp: Option<(u64, u64, i64, i64)>,
     update: Option<Update>,
     failed: bool,
@@ -97,6 +98,7 @@ pub fn check_geoip_for(path: &Path, expected: Option<&str>) -> Result<String, Er
 }
 
 pub(crate) struct Status {
+    pub bytes: Option<usize>,
     pub epoch: Option<u64>,
     pub source: Option<&'static str>,
     pub update: Option<Update>,
@@ -107,6 +109,7 @@ impl GeoIp {
     pub(crate) fn status(&self) -> Status {
         let state = self.0.read().unwrap();
         Status {
+            bytes: state.bytes,
             epoch: state.reader.as_ref().map(|db| db.metadata().build_epoch),
             source: state.reader.as_deref().and_then(source),
             update: state.update,
@@ -124,7 +127,10 @@ impl Snapshot {
         let meta = file.metadata()?;
         let stamp = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
         if self.stamp != Some(stamp) {
-            self.reader = Some(Arc::new(verified(read(file, MAX_BYTES)?)?));
+            let bytes = read(file, MAX_BYTES)?;
+            let size = bytes.len();
+            self.reader = Some(Arc::new(verified(bytes)?));
+            self.bytes = Some(size);
             self.stamp = Some(stamp);
         }
         self.failed = false;
@@ -293,6 +299,7 @@ mod tests {
         std::fs::write(&file, b"not an mmdb at all").unwrap();
         assert!(transport.load_geoip(&file).is_err());
         assert_eq!(route(), "west");
+        assert_eq!(transport.geoip.status().bytes, Some(original.len()));
 
         std::fs::remove_file(&file).unwrap();
         transport.load_geoip(&file).unwrap();

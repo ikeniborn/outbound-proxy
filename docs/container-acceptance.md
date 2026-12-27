@@ -304,7 +304,7 @@ target/debug/xtask smoke dist/layout
 ```
 
 Require exit 0 and `dist/evidence/smoke.json`. Check the local ID, management publication, initial disabled state, hidden login,
-CSRF rejection, authenticated failover action, changed CLI status, removal and retained catalog. No historical image is needed.
+CSRF rejection, authenticated legacy preference change through the API, changed CLI status, removal and retained catalog. No historical image is needed.
 
 ### Historical comparison and rehearsal
 

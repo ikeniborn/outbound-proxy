@@ -49,7 +49,7 @@ A rejected selection leaves the previous route intact. A successful switch can c
 | `check NAME`, `use NAME`, `remove NAME` | Validate an upstream, set the standalone selection or remove an entry. Only standalone mode protects the selected entry. |
 | `enable`, `disable` | Start or stop forwarding and save the boot preference. With rules on, activation requires a successful probe of an active profile member. |
 | `docker on`, `docker off` | Set the runtime preference for an authorized [client bridge](container-install.md#docker-clients-and-inventory). |
-| `failover on`, `failover off`, `tick` | Set the standalone failover preference or run its check. The check is suspended while rules are on. |
+| `tick` | Check the selected upstream now. Global checks are suspended while rules are on. |
 | `recover` | Reconcile interrupted catalog activation. Use the host installer for a pending deployment. |
 | `port` | Refused by the container. Change the mapping through the [host installer](container-install.md#change-the-host-port-or-image). |
 
@@ -60,9 +60,9 @@ The panel uses an HTTP-only cookie and a CSRF token. Sessions expire after 1,800
 A new session can evict an older one at the 256-session limit.
 The panel remains available when forwarding is disabled. The upstream list's **Check** buttons queue health measurements without selecting a route.
 
-Use **Overview** for forwarding controls, the first upstream choice per profile and automatic failover.
+Use **Overview** for forwarding controls and the first upstream choice per profile.
 Service status and **Refresh status** remain available across screens.
-**Running** describes service health. **Active protocols** lists HTTP and, when a password or certificate listener is running, HTTPS. A stopped service hides this list. Test external reachability separately.
+**Running** describes service health. Open **Proxy** to check configured addresses and the HTTPS inactivity warning. Test external reachability separately.
 Open **Routing** for profiles and DNS, **Upstreams** for the catalog, and **VPN** for WireGuard devices.
 Open **Proxy** for [connection addresses](#find-a-proxy-address), [total proxy traffic](#read-proxy-traffic) and [HTTPS proxy logins](secure-proxy.md#manage-passwords-in-the-panel). Only a server with a separate managed account directory allows login changes.
 Open **Docker** for [bridge access, clients and traffic](#read-docker-client-traffic). Open **Analytics** for client routes, totals or connection quality.
@@ -205,7 +205,7 @@ sudo systemctl list-timers outbound-proxy-geoip.timer
 
 The host stages the download privately. For Sapics it compares the file with the publisher’s SHA-256. This checks integrity but provides no independent signature. The running proxy verifies the selected source and candidate as UID 10001 through the read-only mount. The host compares the digest and atomically publishes changed bytes only. A failed download or validation leaves the live file intact. The status file contains only the check time and result.
 
-The service checks the local directory every 30 seconds. It verifies the file type, edition, structure and size (64 MiB maximum) before adopting a replacement. Existing connections keep their routes. The database date is the edition build date in UTC. The last check time uses browser local time and can advance even when the edition stays unchanged.
+The service checks the local directory every 30 seconds. It verifies the file type, edition, structure and size (64 MiB maximum) before adopting a replacement. Existing connections keep their routes. In **Routing**, the database card shows the active source, build date in UTC, age in full days and verified size. The browser computes age from its own clock. A failed local reload retains the last verified edition and size. The last check time uses browser local time and can advance even when the edition stays unchanged.
 If a check fails or the time stops advancing, inspect the timer and service journal on the host. Check the mount, container name, source and network access. For MaxMind, check the account configuration. Retry the service after correction. Follow the site agreement for updates and removal of old copies.
 
 Before downgrading to an older reader, disable the timer and wait for any active update to finish. This leaves the current database in place.
@@ -266,7 +266,7 @@ A rename preserves membership. Removing the last member leaves the rule in place
 The arrows on each profile show catalog priority. Use **Priority** in **Upstreams** to change it.
 With three members, the service tries those without known failures first, in catalog order. It tries the others last.
 A recovered first choice regains priority for new connections. The service does not migrate open streams.
-With one member, there is no backup. A failure cannot select another profile. The global **Automatic failover** setting applies only when rules are off.
+With one member, there is no backup. A failure cannot select another profile. Global [automatic failover](#automatic-failover) runs only with rules off.
 
 With rules and forwarding on, check **First choice for new connections** under **Forwarding** or on the profile itself.
 **Overview** shows **Selected upstream** only when routing rules are off.
@@ -381,9 +381,9 @@ Open **Proxy** and check **Proxy addresses**. Select the address text to copy it
 | External | Use the HTTPS password address or the separate device certificate address. Supply credentials in the client. |
 | Application on the host | Use the loopback HTTP address. |
 | Permitted LAN client | Use the published LAN address and host port. |
-| Attached Docker container | Use the bridge HTTP address and its container port. Check the displayed subnet and enable access on **Docker**. |
+| Attached Docker container | Use the bridge HTTP address and its container port. Open **Docker** to check the subnet and enable access. |
 
-An address describes the configuration even when forwarding is stopped. Check **Active protocols** before connecting.
+An address describes the configuration even when forwarding is stopped. Check **Running** before connecting.
 An absent LAN or Docker configuration has no URL. An older installation can have an HTTPS listener without a [public address](https-proxy-deployment.md#display-the-client-addresses).
 A manually managed installation can supply its verified public address. Never copy a backend address or a password into that field.
 
@@ -399,7 +399,7 @@ Removing an upstream or clearing analytics keeps these totals. Restarting the pr
 
 ## Read Docker client traffic
 
-Open **Docker** to check the [configured bridge](container-install.md#docker-clients-and-inventory) and its clients. Find the connection address and subnet under **Proxy**.
+Open **Docker** to check the [configured bridge](container-install.md#docker-clients-and-inventory) and its clients. The **Subnet** field uses the listener network or the available bridge inventory. Find the HTTP address under **Proxy**.
 Check both **Docker bridge access** and the running status before using that address.
 
 The proxy lists each client IP it has seen on the bridge. **Active connections** includes open sockets waiting for a request.
@@ -656,9 +656,9 @@ Monitoring informs profile member selection. The saved global selection stays un
 
 Use the **Priority** arrows to move existing entries. Position 1 has the highest priority.
 New entries go last. Reordering preserves the saved selection. With routing rules enabled, it can close active connections.
-Automatic failover controls the global selection with rules off. Enabling rules suspends the scheduler and retains the preference. Domain profiles independently choose among their own members for TCP and DNS.
-Enable **Automatic failover** only if a route change is acceptable.
-On a running opted-in route, the scheduler probes the active path at the saved interval, initially 60 seconds.
+With routing rules off, forwarding always checks the selected upstream, even on installations that previously disabled failover.
+Before upgrading, check the priority order and remove any unwanted backups. Enabling rules suspends global checks. Profiles independently choose among their own members for TCP and DNS.
+The scheduler probes the active path at the saved interval, initially 60 seconds.
 After a failure it waits three seconds and probes again. Two failures trigger a search in catalog order.
 With WireGuard installed, the search skips entries whose saved VPN DNS settings differ from the active entry, even when the gateway is off.
 The first compatible verified alternate becomes active. If none qualify, the saved selection remains. A recovered higher-priority entry never preempts a healthy route. With routing rules off, use **Overview** to switch back manually.
@@ -666,10 +666,7 @@ Disabling forwarding suspends automatic checks. Hourly measurements and manual c
 
 For example, arrange `office`, `backup` and `travel` in that order. If `travel` is selected and fails twice, the search starts at `office`. A healthy `backup` wins if `office` fails or has incompatible VPN DNS settings. See the [selection diagram](architecture.md#selection-and-failover).
 
-```bash
-sudo docker exec outbound-proxy-proxy-1 outbound-proxy failover on
-sudo docker exec outbound-proxy-proxy-1 outbound-proxy failover off
-```
+The status field `failover` records the legacy preference for installer comparisons and rollback. The compatibility commands `failover on` and `failover off` change that stored preference only. The current scheduler ignores it. A downgrade restores the older behavior.
 
 ## Recover the service
 

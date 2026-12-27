@@ -42,7 +42,7 @@ $Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:REPLACE_WITH_INDEX_DIGEST'
 
 For offline use, [load the verified platform image](image-channels.md#review-an-offline-image) first. Pass its full local ID as `--image sha256:<64 hex digits>` or `-Image sha256:<64 hex digits>` on Windows. The installer verifies that exact ID locally and skips registry pulls. A local image ID identifies one platform. A registry index digest identifies the release across platforms.
 
-Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add and check an HTTPS or [VLESS](operations.md#use-vless-over-tcp) upstream. Select it in **Overview** or [enable routing profiles](operations.md#configure-routing-profiles). Enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. Automatic failover is opt-in and applies with routing rules off.
+Open [the local panel](http://127.0.0.1:18890/). The panel starts a local session without pairing. Add and check an HTTPS or [VLESS](operations.md#use-vless-over-tcp) upstream. Select it in **Overview** or [enable routing profiles](operations.md#configure-routing-profiles). Enable forwarding. Point the client at the displayed host port. Disabling forwarding leaves management available. With routing rules off, [automatic failover](operations.md#automatic-failover) runs even if it was previously disabled.
 
 ## Install the optional HTTPS proxy
 
@@ -286,7 +286,7 @@ sudo docker exec outbound-proxy-proxy-1 outbound-proxy docker on
 Set the attached client's HTTP proxy to http://172.29.241.2:18888. Docker clients use the fixed container port. The optional inventory reports membership of this named network. It requires an explicit deployment flag as well as Docker client access.
 
 Open [Docker in the panel](operations.md#read-docker-client-traffic) to check the actual network, client IPs, routes and proxy traffic.
-Find the address and subnet under [Proxy](operations.md#find-a-proxy-address). These counters work without Docker daemon access.
+Read **Subnet** on **Docker**. Find the HTTP address under [Proxy](operations.md#find-a-proxy-address). These counters work without Docker daemon access.
 The installer inventory includes idle members. Independently managed Linux sites can supply [a host snapshot](legacy-minipc.md#show-container-names-without-the-docker-socket) for observed clients.
 
 ```bash

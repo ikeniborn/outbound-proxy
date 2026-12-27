@@ -41,8 +41,6 @@ input[type="checkbox"] { accent-color: var(--accent); width: 1.1rem; height: 1.1
 .section-head { justify-content: space-between; }
 .panel-bar { position: sticky; top: 0; z-index: 2; background: #eef2f3; padding: .85rem 0; }
 .service-state { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; font-size: .92rem; margin-bottom: .75rem; }
-#proxy-listeners { color: var(--accent); background: white; border: 1px solid var(--border);
-  border-radius: .4rem; padding: .2rem .45rem; font-size: .8rem; font-weight: 600; }
 #refresh { margin-left: auto; padding: .35rem .75rem; }
 #navigation { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .25rem;
   padding: .3rem; border: 1px solid var(--border); background: white; border-radius: .85rem; }
@@ -71,8 +69,6 @@ input[type="checkbox"] { accent-color: var(--accent); width: 1.1rem; height: 1.1
 dt, small { color: var(--muted); font-size: .83rem; }
 dd { margin: .2rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
 .port-input input { width: 7rem; }
-.prefs { display: grid; gap: .35rem; margin-top: 1rem; }
-.prefs label { display: flex; align-items: center; gap: .45rem; }
 .table-scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; margin-top: 1rem; text-align: left; font-size: .93rem; }
 th, td { padding: .65rem .55rem; border-top: 1px solid #dce4e5; }
@@ -124,6 +120,11 @@ dialog h2 { margin-bottom: 1rem; }
 #routing, #routing-dialog { overflow-wrap: anywhere; }
 .routing-actions, .routing-mode { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 .routing-mode { margin: 1rem 0; gap: .75rem; }
+#geoip-status { background: #eef6f4; border-radius: .55rem; padding: .8rem 1rem; margin-bottom: 1rem; }
+#geoip-status.warning { background: #ffebd7; }
+#geoip-source { margin: 0; font-size: 1rem; }
+#geoip-status .summary { border: 0; padding: .6rem 0 0; margin: 0; gap: .65rem; }
+#geoip-notice { display: block; color: inherit; margin-top: .5rem; }
 #routing-summary { flex: 1 1 18rem; }
 #routing-enabled, .profile-toggle { display: inline-flex; gap: .55rem; align-items: center; }
 #routing-enabled::before, .profile-toggle::before { content: ""; width: 2rem; height: 1.15rem; border-radius: 1rem;
@@ -305,7 +306,6 @@ dialog h2 { margin-bottom: 1rem; }
   .mark { width: 1.8rem; height: 1.8rem; font-size: 1.2rem; }
   .panel-bar { padding-block: .45rem; }
   .service-state { gap: .4rem; margin-bottom: .4rem; font-size: .85rem; }
-  #proxy-listeners { order: 1; padding-inline: .35rem; font-size: .75rem; }
   #refresh { font-size: .82rem; padding-inline: .45rem; }
   #navigation button { font-size: .79rem; gap: .1rem; flex-direction: column; }
   #navigation svg { width: 1rem; height: 1rem; }
