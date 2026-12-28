@@ -2,7 +2,7 @@
 
 Applications keep one HTTP proxy address while the operator changes the route behind it. The Rust proxy owns the upstream catalog and chooses a route for each connection. The optional Linux WireGuard gateway sends permitted device traffic to the proxy for routing.
 
-Routing profiles extend the [v0.5.0 Docker edition](container-acceptance.md#upstream-management-in-v050) in the development build. For installation and the first request, start with the [user guide](../README.md#docker-quick-start).
+The [v0.20.0 release](container-acceptance.md#proxy-panel-and-automatic-failover-in-v0200) supports standalone forwarding and routing profiles. For installation and the first request, start with the [user guide](../README.md#docker-quick-start).
 
 ## Request paths
 
@@ -67,7 +67,7 @@ With rules disabled, published endpoints and Docker clients use the selected ups
 
 A profile can add `subnets` (up to 128 public IPv4 CIDRs) and `countries` (unique ISO 3166-1 alpha-2 codes). Empty fields are omitted for older catalogs. The validator rejects host bits, special ranges and overlapping manual networks. Numeric targets try manual networks, then the [local country database](operations.md#route-ipv4-addresses-without-a-hostname), then `*`. Sapics supplies the estimated server country. With MaxMind, location takes priority over network registration regardless of profile order. Paused matches reserve their targets. A name uses only domain rules, even if its resolved IP would select a different profile.
 
-The [proxy reader](../crates/proxy/src/geoip.rs) shares one verified, immutable memory snapshot across listeners. A [host timer](operations.md#automate-daily-updates) checks one source daily. It verifies the published SHA-256 for Sapics or uses GeoIP Update for MaxMind. The host validates staged bytes through the running proxy and publishes by atomic rename. The service checks for changes every 30 seconds. It verifies the replacement outside the reader lock and keeps the previous snapshot on failure. New requests use the latest verified snapshot. The authenticated routing response includes the active source, build epoch, accepted country codes, last host check and local reload status. Without a verified snapshot, required country lookups fail closed. A successful lookup without a matching country uses the normal fallback. The installer validates the catalog independently of the site database.
+The [proxy reader](../crates/proxy/src/geoip.rs) shares one verified, immutable memory snapshot across listeners. A [host timer](operations.md#automate-daily-updates) checks one source daily. It verifies the published SHA-256 for Sapics or uses GeoIP Update for MaxMind. The host validates staged bytes through the running proxy and publishes by atomic rename. The service checks for changes every 30 seconds. It verifies the replacement outside the reader lock and keeps the previous snapshot on failure. New requests use the latest verified snapshot. The authenticated routing response includes the active source, build epoch, verified snapshot size (`geoip_bytes`), accepted country codes, last host check and local reload status. Without a verified snapshot, required country lookups fail closed. A successful lookup without a matching country uses the normal fallback. The installer validates the catalog independently of the site database.
 
 The transport orders members by observed availability, then catalog priority. It splits the remaining setup time among remaining candidates. Connection errors and upstream CONNECT 5xx responses can try another member before client data flows. A refusal such as 403 or 429 ends the CONNECT attempt and appears in the routing log. Once an HTTP request starts, a failure can affect only later connections. Exhausting a profile fails the request. A bounded in-memory log retains the last 100 routing failures.
 
@@ -123,7 +123,7 @@ Older readers require a valid `selected` name while forwarding is enabled. First
 
 Authenticated `/api/state` and `/api/action` responses that return a catalog view carry its generation in `X-Catalog-Generation`. The JSON format stays unchanged. During pending recovery, the service omits the header. Each removal uses the displayed row's generation. If it is missing or differs from the routing snapshot, the panel asks for a refresh before confirmation.
 
-Running views also carry `X-Proxy-Listeners` from the live HTTP and HTTPS listener tasks. Both HTTPS authentication methods share one label.
+Running views also carry `X-Proxy-Listeners` from the live HTTP and HTTPS listener tasks. The panel uses this header for the HTTPS inactivity warning on **Proxy**. The page header shows service status without a protocol list.
 Authenticated GET `/api/proxy/connections` returns the configured password and device addresses and the Docker listener.
 A null address means the listener is absent. An empty string means the installer supplied no address for an installed listener.
 The panel obtains the host and LAN addresses from the existing deployment endpoints. It never uses request headers to infer a public hostname.

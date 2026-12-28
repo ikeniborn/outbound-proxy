@@ -123,11 +123,11 @@ services:
 ## Operate the WireGuard deployment
 
 The site uses the existing `minipc-outbound` project. Run ordinary Compose from the site directory as the deployment owner.
-During the approved upgrade, [mount the local country database directory](operations.md#connect-the-local-database) on the proxy service and [set up the daily host update](operations.md#automate-daily-updates).
+For initial setup, [mount the local country database directory](operations.md#connect-the-local-database) on the proxy service and [set up the daily host update](operations.md#automate-daily-updates).
 Use a proxy build with Sapics support and its matching host updater. The v0.18.0 reader accepts only MaxMind.
 Set the service override to the actual MiniPC proxy container name and `Environment=GEOIP_SOURCE=sapics`.
 Verify **Sapics server-country**, the active database date and the last check. Follow the [downgrade procedure](operations.md#automate-daily-updates) before reverting.
-After the upgrade, [configure RU and notru](operations.md#route-ipv4-addresses-without-a-hostname) only after confirming the actual profile assignments.
+For initial country routing, [configure RU and notru](operations.md#route-ipv4-addresses-without-a-hostname) only after confirming the actual profile assignments.
 Keep the wildcard active on notru. Verify regional and other numeric destinations separately from named traffic.
 Before reverting to a reader without subnet and country support, clear those fields with the new panel and verify both readers on a copy.
 
@@ -140,7 +140,7 @@ A downgrade that needs a DNS reset requires operator approval. Preserve current 
 Keep the original `compose.yaml` and `.env` as the proxy-only rollback base.
 The root-owned `compose.override.yaml` (0600) pins the same local ID for both services and the proxy's `OP_IMAGE`.
 An explicit base file alone omits the override. Never use it to update the running pair.
-Use the [v0.5.0 release record](container-acceptance.md#upstream-management-in-v050) to identify the tested build. Get recovery paths and site addresses from the private deployment record.
+Use the [v0.20.0 release record](container-acceptance.md#proxy-panel-and-automatic-failover-in-v0200) to identify the tested build. Get recovery paths and site addresses from the private deployment record.
 
 ```bash
 cd /opt/minipc-outbound-proxy
@@ -188,6 +188,8 @@ sudo -n -H /usr/bin/docker compose up -d --no-deps --pull never proxy gateway
 11. Withdraw the temporary hold. Repeat the host, permitted LAN and Docker probes, management denials and both VPN checks. Remove only the verified maintenance drop-in and reload systemd. Verify normal boot policy before clearing pending state.
 
 ### Recover the site pair
+
+For an authorized return from v0.20.0 to v0.19.0, keep the Sapics and Docker inventory timers, read-only mounts and country assignments. Both versions support them. Verify the last successful check and the next daily window. A systemd reload can change the scheduled minute within that window. Check the saved standalone failover preference because v0.19.0 honors it.
 
 Before returning to an HTTPS-only image, follow the [catalog compatibility procedure](container-install.md#recover-or-roll-back-offline). The original device volume must retain current keys and revocations.
 
