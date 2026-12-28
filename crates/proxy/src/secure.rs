@@ -419,6 +419,8 @@ mod tests {
             "[2001:b28:f23d::1]:443",
             "127.0.0.1:443",
             "8.8.8.8:53",
+            "8.8.8.8:5060",
+            "8.8.8.8:8080",
         ] {
             assert!(
                 parse(request(target).as_bytes(), &policy).is_err(),
@@ -448,6 +450,8 @@ mod tests {
             "127.0.0.1:443",
             "[::1]:443",
             "site.test:53",
+            "site.test:5060",
+            "site.test:8080",
             "localhost:443",
             "site.test.:443",
             "site.12-34:443",
