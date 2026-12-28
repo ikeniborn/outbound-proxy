@@ -252,10 +252,9 @@ impl Passwords {
             }
         }
         for row in rows {
-            row.label = row
-                .client
-                .and_then(|client| labels.get(&client).copied())
-                .cloned();
+            if let Some(client @ Client::Account(_)) = row.client {
+                row.label = labels.get(&client).copied().cloned();
+            }
         }
     }
 

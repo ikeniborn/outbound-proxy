@@ -29,8 +29,8 @@ pub fn network_name(value: &str) -> Option<&str> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
-    name: String,
-    ip: Ipv4Addr,
+    pub name: String,
+    pub ip: Ipv4Addr,
 }
 
 #[derive(Serialize, Deserialize)]
