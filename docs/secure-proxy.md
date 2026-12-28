@@ -256,6 +256,10 @@ A page on port 443 can open even when a separate test server uses another port.
 The password listener rejects a CONNECT to another port with 403 before authentication and destination accounting.
 The rejected request can be absent from both client analytics and setup counters.
 
+For Speedtest, check the text under **Server Fetch Failed**. A list retrieval failure differs from a failed latency check.
+In the latter case, check for WebSocket or HTTPS probes to destination ports 8080 and 5060 before investigating upload speed.
+These are outbound tunnel targets. Do not publish either port on the proxy or router.
+
 For a hostname, the proxy requests an A record even when IPv6 is disabled.
 If no candidate returns a permitted IPv4 address, the proxy cannot open the data tunnel.
 An empty A response can produce 502 and a setup error before any transfer.
