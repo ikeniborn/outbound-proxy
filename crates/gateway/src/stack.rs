@@ -144,7 +144,7 @@ impl Stack {
                     return;
                 };
                 let (tx, rx) = mpsc::channel(CAPACITY);
-                let Ok(flow) = Flow::new(key, dns, self.peers.clone(), rx) else {
+                let Ok(flow) = Flow::new(key, service, dns, self.peers.clone(), rx) else {
                     return;
                 };
                 let _ = tx.try_send(input);
@@ -154,7 +154,7 @@ impl Stack {
                     tokio::select! {
                         biased;
                         _ = revoked.changed() => (),
-                        _ = flow.run(service, &limit) => (),
+                        _ = flow.run(&limit) => (),
                     }
                     Some(key)
                 });
