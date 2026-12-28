@@ -249,6 +249,20 @@ A client can supply an IP address without revealing a domain. A domain-specific 
 
 A failed profile member can retry within that profile. For a hostname, each new member repeats encrypted resolution. Other services and existing clients retain their original DNS behavior. A provider with a hostname can still cause independent lookups during background health checks. Use only numeric providers throughout an isolated test deployment when measuring host-wide DNS.
 
+### Diagnose a failed connection test
+
+Check the target port in the client before interpreting the [quality counters](operations.md#compare-connection-quality).
+A page on port 443 can open even when a separate test server uses another port.
+The password listener rejects a CONNECT to another port with 403 before authentication and destination accounting.
+The rejected request can be absent from both client analytics and setup counters.
+
+For a hostname, the proxy requests an A record even when IPv6 is disabled.
+If no candidate returns a permitted IPv4 address, the proxy cannot open the data tunnel.
+An empty A response can produce 502 and a setup error before any transfer.
+A nonexistent name or a blocked address can produce the same result.
+Compare A and AAAA answers from the relevant resolver before attributing a failure to an IPv6-only name.
+Each member attempt can appear separately in analytics. Count the final setup outcome once in connection quality.
+
 ## Local test coverage
 
 The [integration test](../crates/proxy/tests/secure.rs) uses ephemeral certificates and a local HTTPS provider. It verifies encrypted hostname resolution and public IPv4 forwarding through subnet and wildcard rules, plus rejection for unavailable country profiles. The password test checks all bytes of an 8 MiB upload with a delayed reader. It covers revoked and missing client identities, invalid routes, a named provider, a private answer and a resolver outage.
