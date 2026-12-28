@@ -680,14 +680,13 @@ fn standalone_failover(id: &str, lab: &Origins, p: &mut Value, observer: &Observ
     cli(id, &["use", "second"], "")?;
     lab.unavailable.store(26444, SeqCst);
     require(
-        cli(id, &["tick"], "")?["selected"] == "second",
-        "Failover changed a route without consent",
+        cli(id, &["status"], "")?["failover"] == false,
+        "Expected the legacy preference to be off before automatic selection",
     )?;
     require(
         observer.counters()?["active_checks"] == 0,
         "Unexpected frontend connection before failover",
     )?;
-    cli(id, &["failover", "on"], "")?;
     require(
         cli(id, &["tick"], "")?["selected"] == "first",
         "Failed to select available alternate",
@@ -713,7 +712,6 @@ fn standalone_failover(id: &str, lab: &Origins, p: &mut Value, observer: &Observ
             .output()?,
         "Reset active checks",
     )?;
-    cli(id, &["failover", "off"], "")?;
     lab.unavailable.store(0, SeqCst);
     Ok(())
 }
@@ -752,12 +750,9 @@ fn routes(
     lab.unavailable.store(26444, SeqCst);
     denied(peer, fixture)?;
     blocked_dns(peer, fixture, p, "dns_outage_blocked")?;
-    cli(id, &["failover", "on"], "")?;
     let tick = cli(id, &["tick"], "")?;
     require(
-        tick["failover"] == true
-            && tick["selected"] == "second"
-            && observer.counters()?["active_checks"] == 0,
+        tick["selected"] == "second" && observer.counters()?["active_checks"] == 0,
         "A global failover check ran while profiles were active",
     )?;
     fixture_route(browser, Some("first"))?;
@@ -768,7 +763,6 @@ fn routes(
     )?;
     transfer(Some(peer), "https", "alternate", 26443)?;
     routed_dns(peer, fixture, 26443)?;
-    cli(id, &["failover", "off"], "")?;
     lab.unavailable.store(0, SeqCst);
     cli(id, &["remove", "invalid"], "")?;
     cli(id, &["disable"], "")?;

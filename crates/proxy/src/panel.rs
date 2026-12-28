@@ -584,6 +584,7 @@ impl Panel {
                     data["errors"] = json!(self.service.owner.routing_errors());
                     let geoip = self.service.owner.geoip_status();
                     data["geoip_source"] = json!(geoip.source);
+                    data["geoip_bytes"] = json!(geoip.bytes);
                     data["geoip_epoch"] = json!(geoip.epoch);
                     data["geoip_update"] = json!(geoip.update);
                     data["geoip_reload_failed"] = json!(geoip.failed);

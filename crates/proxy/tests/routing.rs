@@ -37,7 +37,7 @@ fn settings() -> HashMap<String, String> {
 }
 
 #[test]
-fn due_only_at_or_after_the_interval_on_opted_in_running_routes() {
+fn due_only_at_or_after_the_interval_on_standalone_running_routes() {
     assert!(!due(false, true, 61, 60));
     assert!(!due(true, false, 61, 60));
     assert!(!due(true, true, 59, 60));
@@ -611,6 +611,9 @@ async fn automatic_failover_waits_for_interval_and_retries_before_ordered_select
     quiet(&first).await;
     lab.owner.run(Action::Failover(false)).await.unwrap();
     advance(70).await;
+    lab.reply(within(lab.receive(&second)).await, 200).await;
+    lab.owner.run(Action::Disable).await.unwrap();
+    advance(70).await;
     quiet(&second).await;
     task.abort();
 }
@@ -677,8 +680,7 @@ async fn a_successful_retry_or_a_concurrent_manual_change_prevents_failover() {
         Error::InvalidGeneration
     );
     assert_eq!(
-        lab.owner
-            .run(Action::Tick)
+        lab.probe(Action::Tick, &active, 200)
             .await
             .unwrap()
             .selected
@@ -812,7 +814,7 @@ async fn verified_active_credential_edit_replaces_the_tunnel_only_after_success(
 }
 
 #[tokio::test]
-async fn opting_back_in_starts_a_full_saved_interval_after_idle_time() {
+async fn legacy_opt_out_still_checks_the_standalone_route_at_the_saved_interval() {
     let lab = Lab::new(false).await;
     let active = listener().await;
     lab.seed(vec![entry("active", &active)], "active", false);
@@ -826,10 +828,6 @@ async fn opting_back_in_starts_a_full_saved_interval_after_idle_time() {
     lab.owner.run(Action::Boot).await.unwrap();
     let owner = lab.owner.clone();
     let task = tokio::spawn(async move { owner.supervise().await });
-    tokio::task::yield_now().await;
-    advance(80).await;
-    quiet(&active).await;
-    lab.owner.run(Action::Failover(true)).await.unwrap();
     tokio::task::yield_now().await;
     advance(16).await;
     quiet(&active).await;

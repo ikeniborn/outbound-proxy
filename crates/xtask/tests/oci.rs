@@ -340,12 +340,19 @@ fn fixture(dir: &Path, bad: &str) -> String {
             "os":"linux","architecture":arch,
             "config":{"User":"10001:10001","Entrypoint":["/usr/local/bin/proxy"],
                 "Env":["PATH=/usr/local/bin:/usr/bin:/bin"],
-                "Labels":{"org.opencontainers.image.revision":REV,"org.opencontainers.image.source":format!("https://github.com/{REPO}")}},
+                "Labels":{
+                    "org.opencontainers.image.revision":REV,
+                    "io.github.ikeniborn.outbound-proxy.standalone-failover":"automatic",
+                    "org.opencontainers.image.source":format!("https://github.com/{REPO}")}},
             "rootfs":{"type":"layers","diff_ids":ids}
         });
         match bad {
             "revision" => {
                 cfg["config"]["Labels"]["org.opencontainers.image.revision"] = json!("0".repeat(40))
+            }
+            "failover" => {
+                cfg["config"]["Labels"]["io.github.ikeniborn.outbound-proxy.standalone-failover"] =
+                    json!("off")
             }
             "source" => {
                 cfg["config"]["Labels"]["org.opencontainers.image.source"] =
@@ -523,6 +530,7 @@ fn tampering_is_rejected_without_exposing_a_partial_layout() {
         "corrupt",
         "revision",
         "source",
+        "failover",
         "config",
         "root",
         "platform",

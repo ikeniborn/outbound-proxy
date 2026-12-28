@@ -1061,6 +1061,7 @@ fn begin(
             }
             state.docker = on;
         }
+        // Preserve the serialized preference for older readers and rollback only.
         Action::Failover(on) => {
             if state.failover == on {
                 return Ok(None);
@@ -1069,7 +1070,7 @@ fn begin(
             state.failover = on;
         }
         Action::Tick => {
-            if !state.enabled || !state.failover || state.routing.enabled {
+            if !state.enabled || state.routing.enabled {
                 return Ok(None);
             }
             if !routes.running() {
@@ -3104,7 +3105,7 @@ check_domain: "example.com".into(),
     }
 
     #[tokio::test]
-    async fn automatic_retry_after_catalog_open_failure_without_failover() {
+    async fn automatic_retry_after_catalog_open_failure_with_legacy_opt_out() {
         timeout(Duration::from_secs(20), retry_paused_listener(true))
             .await
             .unwrap();
