@@ -95,7 +95,7 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
 | Change the global selection | With routing rules off, choose another upstream in **Overview** and click **Select**. A route change can close existing connections. |
 | Remove an upstream | With rules on, choose **Remove** on any row. Check the [remaining members and VPN impact](docs/operations.md#open-the-browser-panel). With rules off, select a replacement before removing the selected entry. |
-| Switch the global selection after an outage | With rules off, enable **Automatic failover**. The first available compatible backup stays selected when the original route recovers. |
+| Switch the global selection after an outage | With rules off, failover runs automatically, including after an upgrade. The first available compatible backup stays selected when the original route recovers. |
 | Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
 
 For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. With routing rules off, you can switch back to `office` in **Overview** after it recovers.

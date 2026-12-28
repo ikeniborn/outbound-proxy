@@ -436,13 +436,13 @@ fn overview_selects_an_initial_upstream_or_changes_it_with_rules_off() -> Result
         qa.routing = {enabled:true,profiles:[{name:"All",domains:["*"],upstreams:["first","second"]}]};
         await refresh();
         if (shown("#upstream-choice") || shown("#selected") || $("#enable").disabled ||
-            !$("#failover").disabled || changes.length) return false;
+            $("#failover") || changes.length) return false;
         qa.routing.profiles[0].disabled = true;
         await refresh();
         if (!$("#enable").disabled) return false;
         qa.routing.enabled = false;
         await refresh();
-        if (!shown("#upstream-choice") || !$("#enable").disabled || $("#failover").disabled) return false;
+        if (!shown("#upstream-choice") || !$("#enable").disabled || $("#failover")) return false;
         const choose = async name => {
           choice.value = name;
           choice.dispatchEvent(new Event("change"));
@@ -1044,6 +1044,46 @@ fn upstream_rates_use_the_existing_health_poll() -> Result {
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
+fn routing_distinguishes_the_active_database_from_the_last_check() -> Result {
+    let browser = fixture("routing")?;
+    browser.cdp(
+        "Emulation.setDeviceMetricsOverride",
+        json!({"width":320,"height":777,"deviceScaleFactor":1,"mobile":false}),
+    )?;
+    check(
+        &browser,
+        "Show verified database details, optional checks and missing data in Russian",
+        r###"
+        if (shown("#geoip-status")) return false;
+        const old = window.fetch;
+        const database = {geoip_source:"sapics",geoip_epoch:1700000000,geoip_bytes:2097152};
+        window.fetch = async (path, opts) => {
+          const response = await old(path, opts);
+          if (path !== "/api/routing") return response;
+          return Response.json({...await response.json(),...database});
+        };
+        $("#language").value="ru";
+        $("#language").dispatchEvent(new Event("change"));
+        if (!await until(()=>shown("#geoip-size") && !$("#panel").disabled) ||
+            !$("#geoip-status").innerText.includes("Размер базы") ||
+            !$("#geoip-result").textContent.includes("Нет данных") ||
+            document.documentElement.scrollWidth>innerWidth) return false;
+        database.geoip_source="maxmind";
+        database.geoip_update={checked_at:1740000000,ok:true};
+        await refresh();
+        if (!$("#geoip-source").textContent.includes("MaxMind") || $("#geoip-result").textContent!=="Успешно") return false;
+        database.geoip_epoch=database.geoip_bytes=null;
+        database.geoip_reload_failed=true;
+        await refresh();
+        return $("#geoip-status").classList.contains("warning") && $("#geoip-size").textContent==="—" &&
+            $("#geoip-date").textContent==="—" && $("#geoip-age").textContent==="—" &&
+            $("#geoip-source").textContent==="База стран недоступна" && !posts.length;
+    "###,
+    )
+}
+
+#[test]
+#[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
 fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
     let browser = fixture("routing")?;
     check(
@@ -1052,7 +1092,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         r###"
         const original = window.fetch;
         let settings = {generation:1, routing:{enabled:false,profiles:[]}};
-        let update = {checked_at:1740000000,ok:true};
+        let update = {checked_at:1740000000,ok:true}, reloadFailed = false;
         let action;
         window.fetch = async (path, opts) => {
           if (path === "/api/action") {
@@ -1067,7 +1107,7 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
             settings = {generation:settings.generation+1, routing:edit.routing};
             return Response.json({saved:true});
           }
-          return Response.json({...settings, geoip_epoch:1700000000, geoip_source:"sapics", geoip_update:update, country_codes:["US","DE","RU"], upstreams:["ft5","ft1","ft6","ft7ru"],
+          return Response.json({...settings, geoip_epoch:1700000000, geoip_source:"sapics", geoip_bytes:2097152, geoip_reload_failed:reloadFailed, geoip_update:update, country_codes:["US","DE","RU"], upstreams:["ft5","ft1","ft6","ft7ru"],
             errors:[{time:1,source:"VPN",host:"failed.test",profile:null,reason:"connection refused"}]});
         };
         const idle = () => until(()=>!$("#panel").disabled && !$("#routing-dialog").open);
@@ -1084,10 +1124,19 @@ fn optional_routing_profiles_manage_domains_upstreams_and_errors() -> Result {
         if (!await idle() || !shown("#routing-add")) return false;
         const status = $("#geoip-status");
         if (!status.textContent.includes("Sapics server-country") || !status.textContent.includes("2025") || status.classList.contains("warning")) return false;
+        if (!shown("#geoip-status") || $("#geoip-size").textContent!=="2 MiB" ||
+            !$("#geoip-age").textContent.includes("day") || $("#geoip-result").textContent!=="Success") return false;
         update.ok = false;
         click("#routing-refresh");
         if (!await idle() || !status.textContent.includes("failed") || !status.classList.contains("warning")) return false;
+        reloadFailed = true;
         update.ok = true;
+        click("#routing-refresh");
+        if (!await idle() || !status.classList.contains("warning") || !status.textContent.includes("last verified") ||
+            $("#geoip-result").textContent!=="Success" || $("#geoip-size").textContent!=="2 MiB") return false;
+        reloadFailed = false;
+        click("#routing-refresh");
+        if (!await idle() || status.classList.contains("warning")) return false;
         click("#routing-add");
         $("#routing-name").value = "ru";
         domains.value = "*.ru";
@@ -1442,7 +1491,7 @@ fn docker_joins_live_peers_with_optional_inventory_and_resets_stale_rates() -> R
         const observed=()=>$("#docker-rows tr"), rows=()=>document.querySelectorAll("#members tr");
         if (!await until(observed) || rows().length || !shown("#member-table") ||
             $("#bridge-name").textContent!=="qa-bridge" || shown("#docker-endpoint") ||
-            shown("#docker-subnet") || $("#bridge").textContent.includes("18888")) return false;
+            !shown("#docker-subnet") || $("#docker-subnet").textContent!==traffic.listener.subnet || $("#bridge").textContent.includes("18888")) return false;
         const cells=row=>Array.from(row.cells,cell=>cell.textContent);
         if (cells(observed()).slice(0,6).join()!=="Unknown,172.29.241.5,CONNECT,office → backup,2,1 KiB—") return false;
         peer.name="peer-a";
@@ -1474,7 +1523,7 @@ fn docker_joins_live_peers_with_optional_inventory_and_resets_stale_rates() -> R
         }
         failure=true;
         await refreshProxyTraffic();
-        if (rows().length!==2 || rows()[1].textContent.includes("KiB") || !shown("#docker-message")) return false;
+        if ($("#docker-subnet").textContent!==qa.bridge.subnet || rows().length!==2 || rows()[1].textContent.includes("KiB") || !shown("#docker-message")) return false;
         failure=false;
         qa.bridge.members=[];
         await refresh();
@@ -1515,11 +1564,11 @@ fn docker_joins_live_peers_with_optional_inventory_and_resets_stale_rates() -> R
 
 #[test]
 #[ignore = "Requires OP_CHROMEDRIVER and an unprivileged user"]
-fn proxy_shows_live_listeners_and_aggregate_rates_without_polling_logins() -> Result {
+fn proxy_shows_addresses_and_aggregate_rates_without_polling_logins() -> Result {
     let browser = fixture("overview")?;
     check(
         &browser,
-        "Show only active listeners and reset traffic samples between visits",
+        "Show service state without protocol labels and reset traffic samples between visits",
         r###"
         const old = window.fetch;
         let now=1000, counts={rx_bytes:1024,tx_bytes:2048}, accesses=0, samples=0, hold, fail=false;
@@ -1535,13 +1584,13 @@ fn proxy_shows_live_listeners_and_aggregate_rates_without_polling_logins() -> Re
         };
         qa.forwarding=true;
         await refresh();
-        if ($("#proxy-listeners").textContent!=="Active protocols · HTTP" || samples) return false;
+        if ($("#proxy-listeners") || $("#running").textContent!=="Running" || samples) return false;
         qa.listeners="HTTP + HTTPS";
         qa.deployment={endpoints:["127.0.0.1:23456","192.0.2.3:23456"]};
         qa.connections={password:"proxy.example.test:443",device:"cert.example.test:8443",
           docker:{ip:"172.29.241.2",port:18888,subnet:"172.29.241.0/28"}};
         await refresh();
-        if ($("#proxy-listeners").textContent!=="Active protocols · HTTP and HTTPS" ||
+        if ($("#proxy-listeners") || $("#https-status").textContent ||
             $("#nav-access").textContent.trim()!=="Proxy" || shown("#connections") ||
             $('[data-screen="overview"]').textContent.includes("23456")) return false;
         click("#nav-access");
@@ -1549,7 +1598,7 @@ fn proxy_shows_live_listeners_and_aggregate_rates_without_polling_logins() -> Re
             !shown("#connections") || shown("#port-form") ||
             $("#local-endpoint").textContent!=="http://127.0.0.1:23456" ||
             $("#lan-endpoint").textContent!=="http://192.0.2.3:23456" ||
-            $("#docker-subnet").textContent!=="172.29.241.0/28" ||
+            shown("#docker-subnet") || $("#connections").textContent.includes("/28") ||
             $("#password-endpoint").textContent!=="https://proxy.example.test:443" ||
             $("#device-endpoint").textContent!=="https://cert.example.test:8443") return false;
         const total=()=>$("#proxy-total").textContent, rate=()=>$("#proxy-total-rate").textContent;
@@ -1581,11 +1630,11 @@ fn proxy_shows_live_listeners_and_aggregate_rates_without_polling_logins() -> Re
         click("#nav-access");
         if (!await until(()=>$("#password-endpoint").textContent==="Public address not supplied") ||
             shown("#device-endpoint") || $("#lan-endpoint").textContent!=="Not configured" ||
-            $("#docker-endpoint").textContent!=="Not configured" || shown("#docker-details") ||
+            $("#docker-endpoint").textContent!=="Not configured" || !$("#https-status").textContent ||
             $("#connections").textContent.includes("192.0.2.3") || $("#connections").textContent.includes("example.test")) return false;
         click("#nav-overview");
         await refresh();
-        return !shown("#proxy-listeners") && !$("#proxy-listeners").textContent && !posts.length;
+        return !$("#proxy-listeners") && $("#running").textContent==="Stopped" && !posts.length;
     "###,
     )
 }
@@ -1698,13 +1747,12 @@ fn navigation_keeps_one_responsive_screen_and_service_status() -> Result {
             $("#language").dispatchEvent(new Event("change"));
             if (!await until(()=>!$("#panel").disabled)) return false;
             if ($("#nav-access").textContent.trim()!==(lang==="ru" ? "Прокси" : "Proxy") ||
-                $("#nav-settings").textContent.trim()!=="Docker" || $("#proxy-listeners").textContent!==
-                (lang==="ru" ? "Активные протоколы · HTTP и HTTPS" : "Active protocols · HTTP and HTTPS")) return false;
+                $("#nav-settings").textContent.trim()!=="Docker" || $("#proxy-listeners")) return false;
             for (const section of ["analytics","vpn","routing","upstreams","access","settings","overview"]) {
               const button=$("#nav-"+section);
               button.focus();
               button.click();
-              if (shown("#failover")!==(section==="overview") || shown("#port-form")!==(section==="access") ||
+              if ($("#failover") || shown("#port-form")!==(section==="access") ||
                   shown("#docker")!==(section==="settings")) return false;
               if (section==="vpn" && !await until(()=>shown("#wg-absent"))) return false;
               if (section==="analytics" && !await until(()=>shown("#analytics-rows td"))) return false;

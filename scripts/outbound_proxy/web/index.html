@@ -34,7 +34,6 @@
       <div class="panel-bar">
         <div class="service-state">
           <span id="service-dot" aria-hidden="true"></span><strong id="running"></strong>
-          <span id="proxy-listeners" hidden dir="ltr"></span>
           <button id="refresh" type="button">Refresh status</button>
         </div>
         <nav id="navigation" aria-label="Panel sections">
@@ -77,10 +76,6 @@
           <button type="button" id="enable" class="primary">Enable forwarding</button>
           <button type="button" id="disable">Disable forwarding</button>
         </div>
-        <div class="prefs">
-          <label><input type="checkbox" id="failover"> Automatic failover</label>
-          <small id="failover-note" hidden>Automatic failover applies only with routing rules off. Profiles switch independently.</small>
-        </div>
       </section>
       </div>
       <section class="card" id="routing" data-screen="routing" hidden aria-labelledby="routing-heading">
@@ -97,7 +92,17 @@
             <button type="button" id="routing-enabled" role="switch" aria-label="Routing rules" aria-checked="false"></button>
             <small id="routing-summary"></small>
           </div>
-          <p id="geoip-status" hidden></p>
+          <section id="geoip-status" hidden aria-labelledby="geoip-source">
+            <h3 id="geoip-source"></h3>
+            <dl class="summary">
+              <div><dt>Database date</dt><dd id="geoip-date"></dd></div>
+              <div><dt>Database age</dt><dd id="geoip-age"></dd></div>
+              <div><dt>Database size</dt><dd id="geoip-size"></dd></div>
+              <div><dt>Last check</dt><dd id="geoip-checked"></dd></div>
+              <div><dt>Check result</dt><dd id="geoip-result"></dd></div>
+            </dl>
+            <small id="geoip-notice" hidden></small>
+          </section>
           <div id="routing-list"></div>
           <template id="routing-profile">
             <article>
@@ -186,7 +191,6 @@
           <div><dt>On the proxy host</dt><dd id="local-endpoint"></dd></div>
           <div><dt>Local network</dt><dd id="lan-endpoint"></dd></div>
           <div><dt>Docker containers</dt><dd id="docker-endpoint"></dd>
-            <small id="docker-details" hidden><span>Subnet</span> <span id="docker-subnet"></span></small>
             <small id="docker-off" hidden>Docker bridge access is off.</small>
           </div>
         </dl>
@@ -273,6 +277,7 @@
         <div id="bridge" hidden>
           <dl id="docker-network" class="summary">
             <div><dt>Docker bridge</dt><dd id="bridge-name"></dd></div>
+            <div id="docker-details" hidden><dt>Subnet</dt><dd id="docker-subnet" dir="ltr"></dd></div>
           </dl>
           <p id="bridge-status"></p>
           <dl id="bridge-details" class="summary" hidden>

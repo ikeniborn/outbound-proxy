@@ -339,26 +339,8 @@ impl Browser {
         )
     }
 
-    fn listener_settings(&self) -> Result {
-        // Older releases kept the listener controls on Settings.
-        if self.execute(
-            "return !!document.querySelector('[data-screen=overview] #failover')",
-            json!([]),
-        )? == true
-        {
-            self.screen("overview")?;
-        } else {
-            self.screen("settings")?;
-        }
-        self.until(
-            "visible failover control",
-            "document.querySelector('#failover').getClientRects().length > 0",
-        )
-    }
-
     fn visit(&self) -> Result<Value> {
         self.navigate()?;
-        self.listener_settings()?;
         self.until("local panel","!document.querySelector('#panel').hidden && document.querySelector('#enabled').textContent==='Disabled' && document.querySelector('#empty').hidden===false")?;
         if self.execute("return !!document.querySelector('#connections')", json!([]))? == true {
             self.screen("access")?;
@@ -369,6 +351,13 @@ impl Browser {
             )?;
             self.screen("overview")?;
         } else {
+            if self.execute(
+                "return !!document.querySelector('[data-screen=settings] #host-listeners')",
+                json!([]),
+            )? == true
+            {
+                self.screen("settings")?;
+            }
             self.until(
                 "published forwarding endpoint",
                 "document.querySelector('#port-form').hidden &&
@@ -397,10 +386,20 @@ impl Browser {
             "initial bridge preference",
             "!document.querySelector('#docker').checked",
         )?;
-        self.click("#failover")?;
+        // The serialized preference remains available for rollback to older readers.
+        self.api(
+            "/api/action",
+            Some(r#"{"action":"failover","value":true}"#),
+            true,
+            200,
+        )?;
         self.check_reload()?;
-        self.listener_settings()?;
-        self.click("#failover")?;
+        self.api(
+            "/api/action",
+            Some(r#"{"action":"failover","value":false}"#),
+            true,
+            200,
+        )?;
         for (header, route) in [
             ("Host: bad.invalid", "api/session"),
             ("Origin: https://bad.invalid", "api/session"),
@@ -512,10 +511,13 @@ impl Browser {
     fn check_reload(&self) -> Result {
         webdriver("POST", &format!("{}/refresh", self.session), json!({}))?;
         self.until(
-            "saved preference after reload",
+            "local session after reload",
             "!document.querySelector('#panel').hidden && document.querySelector('#login').hidden &&
-             document.querySelector('#running').textContent==='Stopped' &&
-             document.querySelector('#failover').checked",
+             document.querySelector('#running').textContent==='Stopped'",
+        )?;
+        require(
+            self.api("/api/state", None, true, 200)?["failover"] == true,
+            "Missing saved legacy preference",
         )
     }
 
@@ -729,28 +731,14 @@ pub(crate) fn compare(old: &str, new: &str) -> Result<Value> {
 pub(crate) fn smoke(id: &str, image: &str) -> Result {
     let browser = Browser::open()?;
     browser.visit()?;
-    browser.until("disabled local session", "document.querySelector('#login').hidden && document.querySelector('#running').textContent==='Stopped' && !document.querySelector('#failover').checked")?;
+    browser.until("disabled local session", "document.querySelector('#login').hidden && document.querySelector('#running').textContent==='Stopped' && !document.querySelector('#failover') && !document.querySelector('#proxy-listeners')")?;
     let payload = r#"{"action":"failover","value":true}"#;
     browser.api("/api/action", Some(payload), false, 403)?;
     require(
         cli(id, &["status"], "")?["failover"] == false,
         "Invalid CSRF changed state",
     )?;
-    browser.execute(r#"
-        const original=window.fetch;
-        window.fetch=async (url,options)=>{
-            const result=await original(url,options);
-            if (url==='/api/action') {
-                const state=await result.clone().json();
-                window.verifiedChange=Boolean(options.headers['X-CSRF-Token']) && result.status===200 && state.failover===true;
-            }
-            return result;
-        };"#,json!([]))?;
-    browser.click("#failover")?;
-    browser.until(
-        "authenticated failover change",
-        "window.verifiedChange && document.querySelector('#failover').checked",
-    )?;
+    browser.api("/api/action", Some(payload), true, 200)?;
     browser.check_reload()?;
     let state = cli(id, &["status"], "")?;
     require(

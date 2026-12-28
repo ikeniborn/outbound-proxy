@@ -337,6 +337,7 @@ impl Layout<'_> {
                 "Env":["PATH=/usr/local/bin:/usr/bin:/bin"],
                 "Labels":{
                     "org.opencontainers.image.revision":revision,
+                    "io.github.ikeniborn.outbound-proxy.standalone-failover":"automatic",
                     "org.opencontainers.image.source":"https://github.com/ikeniborn/outbound-proxy"
                 }
             },

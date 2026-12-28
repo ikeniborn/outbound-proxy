@@ -37,6 +37,7 @@ pub(crate) fn local_volume(volume: &Value, name: &str, owner: Option<&str>) -> R
 pub struct Identity {
     pub id: String,
     pub descriptor: Option<String>,
+    pub(crate) automatic_failover: bool,
 }
 impl Identity {
     pub fn matches(&self, id: &str) -> bool {
@@ -65,6 +66,9 @@ impl Host<'_> {
         let image = self.inspect(&["docker", "image", "inspect", id])?;
         let identity = Identity {
             id: string(&image["Id"])?.into(),
+            automatic_failover: image["Config"]["Labels"]
+                ["io.github.ikeniborn.outbound-proxy.standalone-failover"]
+                == "automatic",
             descriptor: image["Descriptor"]["digest"]
                 .as_str()
                 .filter(|s| options::local_id(s))

@@ -263,6 +263,7 @@ impl Host<'_> {
         id: &str,
         config: &Config,
         prior: &Evidence,
+        attempted_image: &str,
         live: &Evidence,
         migrate_vpn: bool,
     ) -> Result<()> {
@@ -278,8 +279,21 @@ impl Host<'_> {
             return Err(CHANGED);
         }
         if before.selected != after.selected {
-            if !before.enabled || !before.failover || prior.generation == live.generation {
+            if !before.enabled
+                || prior.profile_members.is_some()
+                || live.profile_members.is_some()
+                || prior.generation == live.generation
+            {
                 return Err(CHANGED);
+            }
+            // Recovery may start a legacy image after the replacement committed a switch.
+            if !before.failover {
+                let automatic = self.image(&config.image, false)?.automatic_failover
+                    || (attempted_image != config.image
+                        && self.image(attempted_image, false)?.automatic_failover);
+                if !automatic {
+                    return Err(CHANGED);
+                }
             }
             let check =
                 |name: &str| self.run(&["docker", "exec", id, "outbound-proxy", "check", name]);
@@ -351,7 +365,7 @@ impl Host<'_> {
         &self,
         config: &Config,
         id: &str,
-        expected: Option<(&Evidence, bool)>,
+        expected: Option<(&Evidence, &str, bool)>,
         restore: Option<&ClientRestore>,
     ) -> Result<Evidence> {
         let mut live = self.read_catalog(config, id)?;
@@ -374,8 +388,8 @@ impl Host<'_> {
                 }
             }
         }
-        if let Some((before, migrate_vpn)) = expected {
-            self.compare(id, config, before, &live, migrate_vpn)?;
+        if let Some((before, attempted_image, migrate_vpn)) = expected {
+            self.compare(id, config, before, attempted_image, &live, migrate_vpn)?;
         }
         if live.view.enabled {
             self.route(config.port, id, &live)?;
@@ -391,7 +405,7 @@ impl Host<'_> {
     fn start(
         &self,
         config: &Config,
-        expected: Option<&Evidence>,
+        expected: Option<(&Evidence, &str)>,
         restore: Option<&ClientRestore>,
         gateway: Option<&GatewayEvidence>,
     ) -> Result<()> {
@@ -408,15 +422,16 @@ impl Host<'_> {
         let cookie = self.session()?;
         // Let the proxy finish restoring a legacy gateway before probing a
         // generation that the migration would retire during the HTTPS check.
-        let legacy = expected
-            .filter(|prior| prior.default_profile.is_some() && gateway.is_some_and(|g| g.enabled));
-        if let Some(prior) = legacy {
+        let legacy = expected.filter(|(prior, _)| {
+            prior.default_profile.is_some() && gateway.is_some_and(|g| g.enabled)
+        });
+        if let Some((prior, _)) = legacy {
             self.verify_gateway_ready(config, &cookie, gateway, prior.view.enabled)?;
         }
         let catalog = self.verify_catalog(
             config,
             &proxy,
-            expected.map(|e| (e, legacy.is_some())),
+            expected.map(|(e, image)| (e, image, legacy.is_some())),
             restore,
         )?;
         if config.gateway.is_some() {
@@ -502,7 +517,12 @@ impl Host<'_> {
                 None
             };
             let result = self
-                .start(&active, expected, restore.as_ref(), gateway.as_ref())
+                .start(
+                    &active,
+                    expected.map(|e| (e, pending.image.as_str())),
+                    restore.as_ref(),
+                    gateway.as_ref(),
+                )
                 .and_then(|_| journal.write(&restored));
             journal.finish(result, |error| {
                 if error == ROUTE {
@@ -823,7 +843,12 @@ pub fn execute(
                 gateway.as_ref().is_some_and(|g| g.enabled),
             )?;
         }
-        host.start(&candidate, expected.as_ref(), None, gateway.as_ref())?;
+        host.start(
+            &candidate,
+            expected.as_ref().map(|e| (e, candidate.image.as_str())),
+            None,
+            gateway.as_ref(),
+        )?;
         let mut committed = record.clone();
         committed.pending = None;
         let mut next = candidate.clone();
