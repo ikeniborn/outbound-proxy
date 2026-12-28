@@ -1401,7 +1401,8 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
       items.push({...route, source:"Published", client:{published:alias}}, {...route,source:"Published"},
         {...route, source:"Secure", client:{account:alias}, label:"Phone <img>"},
         {...route, source:"Secure", client:{device:alias}},
-        {...route, source:"Docker", client:{docker:alias}});
+        {...route, source:"Docker", client:{docker:"0123456789abcdef"}, label:"Bridge gateway"},
+        {...route, source:"Docker", client:{docker:alias}, label:"telegram-bot"});
       let status = 200, count = 0, releaseRead;
       window.fetch = async (path,opts) => {
         if (path !== "/api/analytics/clients") return original(path,opts);
@@ -1414,16 +1415,22 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
       const picker = $("#analytics-client");
       const select = key => { picker.value = key; picker.dispatchEvent(new Event("change")); };
       click("#nav-analytics");
-      if (!await until(()=>rows.rows.length===8) || rows.querySelector("img") || !rows.innerText.includes("Tablet · VPN #3")
+      if (!await until(()=>rows.rows.length===9) || !rows.innerText.includes("Docker · Bridge gateway · 0123456789abcdef") || rows.querySelector("img") || !rows.innerText.includes("Tablet · VPN #3")
           || !rows.innerText.includes("VPN #4 · unavailable") || !rows.innerText.includes("Unknown client")) return false;
-      for (const [prefix, label] of [["", "Published"], ["account-", "Phone <img> · HTTPS"],
-          ["device-", "HTTPS (certificate)"], ["docker-", "Docker"]]) {
+      for (const [prefix, label] of [["", "Published"], ["account-", "HTTPS · Phone <img>"],
+          ["device-", "HTTPS (certificate)"], ["docker-", "Docker · telegram-bot (current)"]]) {
         select(prefix + alias);
         const expected = label + " · " + alias;
         if (rows.rows.length!==1 || rows.rows[0].cells[1].textContent!==expected ||
             picker.selectedOptions[0].textContent!==expected) return false;
       }
       select("");
+      $("#analytics-filter").value=alias;
+      $("#analytics-filter").dispatchEvent(new Event("input"));
+      if (rows.rows.length!==4) return false;
+      $("#analytics-filter").value="telegram-bot";
+      $("#analytics-filter").dispatchEvent(new Event("input"));
+      if (rows.rows.length!==1 || !rows.innerText.includes("Docker · telegram-bot (current)")) return false;
       $("#analytics-filter").value="phone";
       $("#analytics-filter").dispatchEvent(new Event("input"));
       if (rows.rows.length!==1 || !rows.innerText.includes("Phone <img>")) return false;
@@ -1439,10 +1446,18 @@ fn client_routes_survive_navigation_without_reusing_device_names_or_late_reads()
       await domainAnalytics.load();
       if (count!==2 || rows.rows.length || picker.options.length || shown("#analytics")) return false;
       block=false;
+      delete items.at(-1).label;
+      delete items.find(row=>row.client?.account).label;
       qa.status.devices[2].id=4;
       click("#nav-analytics");
       if (!await until(()=>rows.rows.length===1) || picker.value!=="vpn-3" || $("#analytics-filter").value!=="work.test"
           || !rows.innerText.includes("VPN #3 · unavailable") || rows.innerText.includes("Tablet")) return false;
+      for (const [prefix, type] of [["docker-", "Docker"], ["account-", "HTTPS"]]) {
+        select(prefix + alias);
+        const expected = type + " · " + alias;
+        if (rows.rows.length!==1 || rows.rows[0].cells[1].textContent!==expected ||
+            picker.selectedOptions[0].textContent!==expected) return false;
+      }
       select("vpn-4");
       if (!rows.innerText.includes("Tablet · VPN #4")) return false;
       failGet=503;

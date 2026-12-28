@@ -1,5 +1,8 @@
 //! Volatile counters for admitted Docker peers. Keep raw IPs out of route history.
-use crate::analytics::{Attempt, ProxyTraffic};
+use crate::{
+    analytics::{Analytics, Attempt, Client, ProxyTraffic, Row},
+    network::Inventory,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -134,7 +137,10 @@ fn snapshot(path: &Path, network: &str, listener: &Value) -> Option<Snapshot> {
     if raw.len() > inventory::RESPONSE_LIMIT {
         return None;
     }
-    let mut data: Snapshot = crate::strict_json(&raw)?;
+    checked(crate::strict_json(&raw)?, network, listener)
+}
+
+fn checked(mut data: Snapshot, network: &str, listener: &Value) -> Option<Snapshot> {
     let own = listener["ip"].as_str()?.parse::<Ipv4Addr>().ok()?;
     let subnet = data.subnet.parse::<ipnet::Ipv4Net>().ok()?;
     data.members.remove(&own)?;
@@ -151,12 +157,8 @@ fn snapshot(path: &Path, network: &str, listener: &Value) -> Option<Snapshot> {
     Some(data)
 }
 
-pub(crate) async fn label_clients(traffic: &mut Value, network: String) {
-    let listener = traffic["listener"].clone();
-    if listener.is_null() || traffic["clients"].as_array().is_none_or(Vec::is_empty) {
-        return;
-    }
-    let Ok(Some(data)) = tokio::task::spawn_blocking(move || {
+async fn host_snapshot(network: String, listener: Value) -> Option<Snapshot> {
+    tokio::task::spawn_blocking(move || {
         snapshot(
             Path::new("/run/op-inventory/clients.json"),
             &network,
@@ -164,7 +166,81 @@ pub(crate) async fn label_clients(traffic: &mut Value, network: String) {
         )
     })
     .await
+    .ok()?
+}
+
+async fn membership(
+    inventory: Option<&Inventory>,
+    network: &str,
+    listener: &Value,
+) -> Option<Snapshot> {
+    // When configured, the live helper is authoritative even if it cannot answer.
+    let Some(inventory) = inventory else {
+        return host_snapshot(network.to_owned(), listener.clone()).await;
+    };
+    let inventory::Bridge::Present {
+        name,
+        subnet,
+        gateway,
+        members,
+        ..
+    } = inventory.status(network).await?
     else {
+        return None;
+    };
+    let mut data = Snapshot {
+        network: name,
+        subnet,
+        gateway,
+        members: HashMap::new(),
+    };
+    for member in members {
+        if data.members.insert(member.ip, member.name).is_some() {
+            return None;
+        }
+    }
+    checked(data, network, listener)
+}
+
+pub(crate) async fn label_routes(
+    stats: &Analytics,
+    rows: &mut [Row],
+    inventory: Option<&Inventory>,
+    network: &str,
+    listener: &Value,
+) {
+    if listener.is_null()
+        || !rows
+            .iter()
+            .any(|row| matches!(row.client, Some(Client::Docker(_))))
+    {
+        return;
+    }
+    let Some(data) = membership(inventory, network, listener).await else {
+        return;
+    };
+    // Spaces are not valid in member names, so this gateway label is unambiguous.
+    let mut labels = HashMap::new();
+    labels.insert(stats.docker(data.gateway.into()), Some("Bridge gateway"));
+    for (ip, name) in &data.members {
+        labels
+            .entry(stats.docker((*ip).into()))
+            .and_modify(|label| *label = None)
+            .or_insert(Some(name));
+    }
+    for row in rows {
+        if let Some(client @ Client::Docker(_)) = row.client {
+            row.label = labels.get(&client).copied().flatten().map(str::to_owned);
+        }
+    }
+}
+
+pub(crate) async fn label_clients(traffic: &mut Value, network: String) {
+    let listener = traffic["listener"].clone();
+    if listener.is_null() || traffic["clients"].as_array().is_none_or(Vec::is_empty) {
+        return;
+    }
+    let Some(data) = host_snapshot(network, listener).await else {
         return;
     };
     for peer in traffic["clients"].as_array_mut().unwrap() {
@@ -182,6 +258,60 @@ pub(crate) async fn label_clients(traffic: &mut Value, network: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn analytics_uses_only_current_unambiguous_members_without_retaining_names() {
+        use tokio::{io::AsyncWriteExt, net::UnixStream};
+        let stats = Analytics::default();
+        for ip in ["172.29.241.8", "172.29.241.1", "172.29.241.9"] {
+            stats.record(
+                &Attempt {
+                    source: "Docker",
+                    host: "example.org",
+                    profile: None,
+                    upstream: None,
+                    client: Some(stats.docker(ip.parse().unwrap())),
+                },
+                true,
+            );
+        }
+        let listener = json!({"subnet":"172.29.241.0/28","ip":"172.29.241.2"});
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let inventory = Inventory::new(client);
+        for name in ["first", "replacement", "conflict"] {
+            let mut members = vec![
+                json!({"ip":"172.29.241.2","name":"proxy"}),
+                json!({"ip":"172.29.241.8","name":name}),
+            ];
+            if name == "conflict" {
+                members.push(json!({"ip":"172.29.241.8","name":"duplicate"}));
+            }
+            let bridge = json!({"status":"present","name":"site","interface":"site","link":"Unknown",
+                "subnet":"172.29.241.0/28","gateway":"172.29.241.1","members":members});
+            let mut rows = stats.clients();
+            server
+                .write_all(format!("{bridge}\n").as_bytes())
+                .await
+                .unwrap();
+            label_routes(&stats, &mut rows, Some(&inventory), "site", &listener).await;
+            let label = |ip: &str| {
+                rows.iter()
+                    .find(|r| r.client == Some(stats.docker(ip.parse().unwrap())))
+                    .unwrap()
+                    .label
+                    .as_deref()
+            };
+            assert_eq!(label("172.29.241.8"), (name != "conflict").then_some(name));
+            assert_eq!(
+                label("172.29.241.1"),
+                (name != "conflict").then_some("Bridge gateway")
+            );
+            assert_eq!(label("172.29.241.9"), None);
+            assert!(!json!(rows).to_string().contains("172.29."));
+            assert!(stats.clients().iter().all(|row| row.label.is_none()));
+            assert!(stats.rows().iter().all(|row| row.label.is_none()));
+        }
+    }
 
     #[test]
     fn host_snapshot_requires_a_fresh_matching_bridge_and_unambiguous_ips() {

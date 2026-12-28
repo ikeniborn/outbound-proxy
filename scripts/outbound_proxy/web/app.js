@@ -1804,9 +1804,12 @@ const domainAnalytics = (() => {
   function clientLabel(row) {
     const id = row.client?.vpn;
     if (id != null) return devices.has(id) ? devices.get(id) + " · VPN #" + id : t("VPN #{0} · unavailable", id);
-    if (row.client?.account) return (row.label ? row.label + " · " : "") + "HTTPS · " + row.client.account;
+    if (row.client?.account) return "HTTPS · " + (row.label ? row.label + " · " : "") + row.client.account;
     if (row.client?.device) return t("HTTPS (certificate)") + " · " + row.client.device;
-    if (row.client?.docker) return "Docker · " + row.client.docker;
+    if (row.client?.docker) {
+      const name = row.label === "Bridge gateway" ? t("Bridge gateway") : row.label && t("{0} (current)", row.label);
+      return "Docker · " + (name ? name + " · " : "") + row.client.docker;
+    }
     return row.client?.published ? "Published · " + row.client.published : t("Unknown client");
   }
 

@@ -183,7 +183,11 @@ VPN uses the admitted device ID. The panel joins names by ID from the authentica
 Published and Docker use separate 64-bit aliases for the TCP peer address. Ports and forwarding headers do not affect them.
 For Secure, each attempt carries the alias of the authenticated password grant or the verified device leaf. The edge IP cannot identify these clients.
 The client object uses `published`, `docker`, `account` or `device` for these temporary hexadecimal strings. The process randomizes aliases on startup.
-The panel joins the optional row field `label` to active managed grants only when reading the report. An edit holding the account lock can temporarily hide labels.
+Only the authenticated client report populates the optional row field `label` on response copies.
+For Docker rows, it checks the selected bridge through the live inventory helper when configured. Otherwise it reads the optional [host snapshot](legacy-minipc.md#show-container-names-without-the-docker-socket) up to 30 seconds old.
+The proxy computes aliases for current members and the gateway using the same process seed. Missing or ambiguous matches leave the label absent.
+The reserved label `Bridge gateway` identifies the host path. Member names describe current membership, which can differ from historical ownership.
+For HTTPS, the panel joins labels to active managed grants after the Docker lookup. An edit holding the account lock can temporarily hide labels.
 The history retains no account name, label or certificate. A replaced grant has a new identity even when its login is reused.
 Shared addresses and possible hash collisions make the alias unsuitable for authentication or access control.
 The panel polls the selected analytics report only while visible. It persists no analytics data.

@@ -77,7 +77,12 @@ async fn client_labels_follow_the_current_grant_without_retaining_login_or_label
     stats.record(&attempt, true);
     let read = || {
         let mut rows = stats.clients();
+        let mut peer = rows[0].clone();
+        peer.client = Some(stats.docker("172.29.241.8".parse().unwrap()));
+        peer.label = Some("telegram-bot".into());
+        rows.push(peer);
         users.label_clients(&stats, &mut rows);
+        assert_eq!(rows.pop().unwrap().label.as_deref(), Some("telegram-bot"));
         assert_eq!(rows.len(), 1);
         assert!(rows[0].client == Some(client));
         rows.pop().unwrap().label

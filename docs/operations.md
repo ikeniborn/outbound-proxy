@@ -323,10 +323,15 @@ For example, a remote 504 appears as **504 Gateway Timeout**. The phase alone ca
 VPN labels show the current device name and its numeric ID. If the device was removed or the gateway is unavailable, use the number.
 Replacing a key on the same device preserves its ID. Recreating a device with the same name assigns a new ID.
 Published and Docker group connections by source address within each input. A shared or reassigned address can represent multiple devices or containers.
-For current bridge addresses and available container names, open **Docker**.
+In the table and client picker, look for **Docker · telegram-bot (current) · ID** or **Docker · Bridge gateway · ID**.
+The name identifies the container at that address now. Another container may have made earlier requests.
+A gateway can represent several clients. If membership is missing, stale or ambiguous, the report shows **Docker · ID**.
+Open **Docker** to check current bridge addresses and [inventory](container-install.md#docker-clients-and-inventory).
 
 HTTPS groups connections by authenticated account or allowed device certificate. Two accounts behind the same gateway have separate IDs.
-For an active managed account, the panel shows its current label beside the ID. Use a descriptive label without sensitive information.
+For an active managed account, the table and client picker show **HTTPS · iPhone · ID** when the label is **iPhone**.
+To set a name, open **Proxy → HTTPS password access → Edit**. Enter a non-sensitive **Label** different from the login.
+Save the change and refresh **Analytics**. Devices using one account share its label. Certificate connections retain their certificate indicator and ID.
 An empty label, a label matching the login or an unavailable account list leaves only the temporary ID.
 Renaming a label updates existing rows on refresh. Replacing or withdrawing a grant removes its label from those rows.
 Resetting a password, disconnecting the account or recreating a login starts a separate group on the next successful connection.

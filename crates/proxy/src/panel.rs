@@ -471,10 +471,13 @@ impl Panel {
                 if Instant::now() >= expiry {
                     return Reply::error(403, "Request rejected.");
                 }
-                let analytics = self.service.owner.analytics();
-                let mut rows = analytics.clients();
-                if let Some(users) = self.service.owner.passwords() {
-                    users.label_clients(analytics, &mut rows);
+                let rows = self
+                    .service
+                    .owner
+                    .client_report(self.service.inventory.as_ref())
+                    .await;
+                if Instant::now() >= expiry {
+                    return Reply::error(403, "Request rejected.");
                 }
                 Reply::json(200, rows)
             }
