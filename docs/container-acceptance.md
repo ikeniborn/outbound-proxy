@@ -14,6 +14,24 @@ Earlier MiniPC results include private builds made before publication. Use the p
 | MiniPC | Independent integration review, custom site rehearsal and [authorized site verification](legacy-minipc.md). A successful rehearsal alone leaves delivery pending. |
 | GitHub and GHCR | Live branch rules, workflow events, artifact retrieval, publication, pull and promotion require separate authorization and verification. |
 
+## Proxy panel and automatic failover in v0.20.0
+
+[Release v0.20.0](https://github.com/ikeniborn/outbound-proxy/releases/tag/v0.20.0) pairs the [source archive](https://github.com/ikeniborn/outbound-proxy/archive/refs/tags/v0.20.0.zip) with the following image. Use the [quick start](../README.md#docker-quick-start) for a new installation.
+
+| Evidence | Verified identity |
+|---|---|
+| [Promotion PR #73](https://github.com/ikeniborn/outbound-proxy/pull/73) | `32e25d2a2444370abb8dc0ee346f2f6fea88d6d3` |
+| [Master build](https://github.com/ikeniborn/outbound-proxy/actions/runs/52246007929) | Artifact `18031098146`. All five installer checksums matched. |
+| [Published index](https://github.com/ikeniborn/outbound-proxy/actions/runs/52250293760) | `ghcr.io/ikeniborn/outbound-proxy@sha256:c1a401a2ff7df3039eb05f9c2b162c19d74077527ec2347c9fbbdfa147b73d84` |
+| Linux AMD64 manifest | `sha256:cc01beaefa48a2b056f504df98dcaf148f170e23d2f3ad87a4c991eb59eabaef` |
+| Linux ARM64 manifest | `sha256:c6ce26ea3ddfe379eda86adf707a31a0197c94422bf577bb0dfd3354e5aa55d8` |
+
+Both Linux runtime layers matched the accepted test build. ARM64 verification was static. Windows and macOS checks covered installer policy and wrappers.
+
+In isolation, standalone forwarding switched to a backup with the legacy preference disabled. The release rehearsal verified the proxy and gateway upgrade and return to v0.19.0 with a suspended account and existing routing rules.
+
+On 2026-12-28 the MiniPC ran both services on v0.20.0. English and Russian browser checks confirmed the simplified header, Docker subnet, proxy addresses and Sapics statistics. Active profiles kept their own server choices. A temporary WireGuard client reconnected and passed DNS and HTTPS checks. No permanent VPN client was active at the start. The 612-second observation completed without restarts or rollback.
+
 ## Upstream management in v0.5.0
 
 The [v0.5.0 release](https://github.com/ikeniborn/outbound-proxy/releases/tag/v0.5.0) includes priority changes, rename without a new URI, VLESS over TCP and per-upstream traffic graphs. See the [architecture](architecture.md) for the routing and recovery rules.
