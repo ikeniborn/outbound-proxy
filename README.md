@@ -16,16 +16,16 @@ For a new installation, use a local Docker Engine 28+ or Docker Desktop with Lin
 Reserve TCP ports 18888 and 18890 and Docker subnet `172.29.240.0/28`. Check the [host tools and permissions](docs/container-install.md).
 For the existing managed MiniPC, use the [site runbook](docs/legacy-minipc.md) instead.
 
-1. Download and extract the [v0.5.0 source archive](https://github.com/ikeniborn/outbound-proxy/archive/refs/tags/v0.5.0.zip). Open a terminal in the folder containing `compose.yaml`.
-2. Run the commands for your platform below. They use the [verified v0.5.0 image](https://github.com/ikeniborn/outbound-proxy/actions/runs/50321626662). The wrapper checks the installer against the source archive. No Rust toolchain is required.
+1. Download and extract the [v0.20.0 source archive](https://github.com/ikeniborn/outbound-proxy/archive/refs/tags/v0.20.0.zip). Open a terminal in the folder containing `compose.yaml`.
+2. Run the commands for your platform below. They use the [verified v0.20.0 image](https://github.com/ikeniborn/outbound-proxy/actions/runs/52250293760). The wrapper checks the installer against the source archive. No Rust toolchain is required.
 3. Keep the matching source folder and image for updates and [offline recovery](docs/container-install.md#recover-or-roll-back-offline).
 
-The `stable` tag can point to an older release. For a different version, use its matching [source revision and image digest](docs/image-channels.md).
+These commands pin the [v0.20.0 release](docs/container-acceptance.md#proxy-panel-and-automatic-failover-in-v0200). The `stable` tag can move. For a different version, use its matching [source revision and image digest](docs/image-channels.md).
 
 ### Linux Engine
 
 ```bash
-IMAGE='ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0dc32486cd189e1ccd7d20e89606b03fd87'
+IMAGE='ghcr.io/ikeniborn/outbound-proxy@sha256:c1a401a2ff7df3039eb05f9c2b162c19d74077527ec2347c9fbbdfa147b73d84'
 sudo sh scripts/docker-proxy.sh install --image "$IMAGE"
 sudo sh scripts/docker-proxy.sh status
 ```
@@ -35,7 +35,7 @@ sudo sh scripts/docker-proxy.sh status
 Run as the signed-in Docker Desktop user.
 
 ```bash
-IMAGE='ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0dc32486cd189e1ccd7d20e89606b03fd87'
+IMAGE='ghcr.io/ikeniborn/outbound-proxy@sha256:c1a401a2ff7df3039eb05f9c2b162c19d74077527ec2347c9fbbdfa147b73d84'
 sh scripts/docker-proxy.sh install --image "$IMAGE"
 sh scripts/docker-proxy.sh status
 ```
@@ -45,7 +45,7 @@ sh scripts/docker-proxy.sh status
 Use Windows PowerShell 5.1 or later under the Docker Desktop account. Local-only installation uses a regular session.
 
 ```powershell
-$Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0dc32486cd189e1ccd7d20e89606b03fd87'
+$Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:c1a401a2ff7df3039eb05f9c2b162c19d74077527ec2347c9fbbdfa147b73d84'
 .\scripts\docker-proxy.ps1 install -Image $Image
 .\scripts\docker-proxy.ps1 status
 ```
@@ -57,7 +57,7 @@ $Image = 'ghcr.io/ikeniborn/outbound-proxy@sha256:eb6e8da7861c6bdfdb7d7562112de0
    - **HTTPS** uses a link like `https://user:password@proxy.example:443`. Replace the example with your provider's actual URI.
    - **VLESS** supports TCP with TLS, REALITY or REALITY with Vision. Check the [required link parameters](docs/operations.md#use-vless-over-tcp).
 3. Click **Check** in the new row. Wait for **Available**.
-4. Open **Overview**. With routing rules off, choose `office` and click **Select**. On v0.5.0, use **Select** in the upstream row. With [active profiles](docs/operations.md#configure-routing-profiles), skip manual selection. Click **Enable forwarding**.
+4. Open **Overview**. With routing rules off, choose `office` and click **Select**. With [active profiles](docs/operations.md#configure-routing-profiles), skip manual selection. Click **Enable forwarding**.
 5. Set the application's HTTP proxy to `http://127.0.0.1:18888`. Use the same address for HTTPS traffic. Keep your existing bypass settings.
 
 Treat provider links as passwords. Keep them out of terminal arguments, logs and screenshots.
@@ -80,6 +80,17 @@ Expect `200 200`. The first status confirms the CONNECT tunnel. The second confi
 If the test fails, check **Forwarding**, the published port and the matching profile's first choice. With rules off, check **Selected upstream**. [Availability](docs/operations.md#read-upstream-availability) and forwarding are separate checks.
 **Disable forwarding** stops forwarding and leaves the panel available.
 
+## Find addresses and check status
+
+**Running** shows the service state. Test the connection from the intended client to confirm reachability.
+
+| Panel tab | What to check |
+| --- | --- |
+| [Proxy](docs/operations.md#find-a-proxy-address) | Copy the address for the host, LAN, Docker containers or external HTTPS clients. Check for an inactive HTTPS listener before connecting. |
+| [Docker](docs/operations.md#read-docker-client-traffic) | Check **Subnet**, enable bridge access and see which containers use the proxy. The HTTP address is on **Proxy**. |
+| [Routing](docs/operations.md#automate-daily-updates) | For a configured country database such as **Sapics server-country**, compare the build date, age and size with **Last check** and **Check result**. A successful check can leave the edition unchanged. |
+| [Overview](docs/operations.md#automatic-failover) | With routing rules off, failover runs automatically, even if you disabled it before upgrading. With rules on, each profile chooses its own server. |
+
 ## Manage upstreams
 
 Choose **English** or **Русский** in the top bar. The browser remembers the choice on this site.
@@ -88,14 +99,13 @@ Choose **English** or **Русский** in the top bar. The browser remembers t
 | --- | --- |
 | Rename a link | Choose **Edit** and change only the name. The masked URI, priority and VPN DNS policy stay in place. |
 | Inspect a saved link | Choose **Edit** and **Show**. The complete link includes credentials. **Hide** clears the preview. |
-| Save one routing profile | Use **Routing profiles → Add profile** or **Edit**. Enter domains separated by commas or new lines, select upstreams and choose **Save profile**. |
-| Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. VPN DNS follows the same profile order. Compare DNS or enter a provider for each upstream in **Routing profiles → Edit → Profile DNS**. |
-| Trace a domain | Open [**Domain analytics**](docs/operations.md#read-domain-analytics). Filter by domain to see attempts through each upstream or DIRECT in the last 24 hours. |
+| Save one routing profile | Use **Routing → Add profile** or **Edit**. Enter domains separated by commas or new lines, select upstreams and choose **Save profile**. |
+| Check each profile | When rules are active, see **First choice for new connections** under **Forwarding**. VPN DNS follows the same profile order. Compare DNS or enter a provider for each upstream in **Routing → Edit → Profile DNS**. |
+| Trace a domain | Open [**Analytics**](docs/operations.md#read-domain-analytics). Choose **By client** to filter by client or **Domain attempts** for totals across clients. Search for the domain to see the actual exit. |
 | Investigate interruptions | Open [**Connection quality**](docs/operations.md#compare-connection-quality) in **Domain analytics**. Compare setup failures, retries and transfer outcomes by input and exit. |
 | Set the backup order | Use the **Priority** arrows. Position 1 comes first. Reordering keeps the global selection. Active domain routes can reconnect. |
 | Change the global selection | With routing rules off, choose another upstream in **Overview** and click **Select**. A route change can close existing connections. |
 | Remove an upstream | With rules on, choose **Remove** on any row. Check the [remaining members and VPN impact](docs/operations.md#open-the-browser-panel). With rules off, select a replacement before removing the selected entry. |
-| Switch the global selection after an outage | With rules off, failover runs automatically, including after an upgrade. The first available compatible backup stays selected when the original route recovers. |
 | Read actual speed | Keep the panel visible for two readings, normally 15 seconds apart. **Traffic** shows five minutes of RX and TX history. A dash means insufficient samples. Zero means no transfer. |
 
 For example, arrange `office`, `backup` and `travel` in that order. If `office` fails twice and `backup` is unavailable, the service tries `travel`. With routing rules off, you can switch back to `office` in **Overview** after it recovers.
@@ -105,7 +115,7 @@ With WireGuard installed, [automatic failover](docs/operations.md#automatic-fail
 
 - **Linux applications without VPN privileges** can use the optional [HTTPS proxy](docs/secure-proxy.md) with a password or a device certificate. Each entrance requires an active routing profile and a numeric provider. The [Linux installer guide](docs/https-proxy-deployment.md) covers standalone ports and shared TCP 443 through Traefik on builds that support these modes.
   Enable [private panel access management](docs/secure-proxy.md#manage-passwords-in-the-panel) to issue, suspend or revoke individual logins without restarting the proxy. The read-only account file remains the default.
-- **Docker containers** use the [dedicated client bridge](docs/container-install.md#docker-clients-and-inventory). The standard address is `http://172.29.241.2:18888`. Inside a client container, `127.0.0.1` points to that container.
+- **Docker containers** use the [dedicated client bridge](docs/container-install.md#docker-clients-and-inventory). Use **Proxy → Docker containers** for the actual address. The standard address is `http://172.29.241.2:18888`. Inside a client container, `127.0.0.1` points to that container.
 - **Other computers** can use a permitted LAN address after you configure forwarding on [Linux](docs/container-install.md#lan-forwarding-on-linux-engine), [Windows](docs/windows-lan.md) or [macOS](docs/container-install.md#lan-forwarding-on-macos-desktop).
 - **Remote devices** can use the optional [WireGuard gateway](docs/container-install.md#install-the-optional-wireguard-gateway) on Linux Engine. Enable routing rules with at least one profile containing an upstream and a domain, subnet, country or `*`. [Enroll each device](docs/operations.md#connect-one-wireguard-device) with a QR code or profile. Forward only the gateway's UDP port at the router. Keep TCP 18888 and 18890 private.
 

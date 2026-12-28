@@ -156,7 +156,7 @@ VPN DNS questions still follow domain rules.
 For a site-managed Compose deployment, use the following procedure. The standard installer does not provision this optional mount.
 Manual networks and domain rules work without a database.
 
-The v0.18.0 reader supports only MaxMind. For Sapics, use a newer build with Sapics support and the matching host updater.
+The v0.18.0 reader supports only MaxMind. Sapics requires v0.19.0 or later and the matching host updater.
 The updater uses one source per check. It never switches sources on failure.
 
 1. Prepare the selected source on the Docker host.
@@ -205,10 +205,20 @@ sudo systemctl list-timers outbound-proxy-geoip.timer
 
 The host stages the download privately. For Sapics it compares the file with the publisher’s SHA-256. This checks integrity but provides no independent signature. The running proxy verifies the selected source and candidate as UID 10001 through the read-only mount. The host compares the digest and atomically publishes changed bytes only. A failed download or validation leaves the live file intact. The status file contains only the check time and result.
 
-The service checks the local directory every 30 seconds. It verifies the file type, edition, structure and size (64 MiB maximum) before adopting a replacement. Existing connections keep their routes. In **Routing**, the database card shows the active source, build date in UTC, age in full days and verified size. The browser computes age from its own clock. A failed local reload retains the last verified edition and size. The last check time uses browser local time and can advance even when the edition stays unchanged.
+The service checks the local directory every 30 seconds. It verifies the file type, edition, structure and size (64 MiB maximum) before adopting a replacement. Existing connections keep their routes.
+
+In **Routing**, choose **Refresh profiles**. The database card appears when a database is loaded, a host check is recorded, a reload failed or active rules require country data.
+
+| Field | What it tells you |
+|---|---|
+| **Database date**, **Database age**, **Database size** | The active edition's UTC build date, age in full days according to the browser clock and verified size. A failed local reload leaves the last verified edition in use. |
+| **Last check**, **Check result** | The host updater's last attempt in browser local time and its result. A successful check can find the same edition. **No automatic check recorded** means the panel has no check result. |
+
 If a check fails or the time stops advancing, inspect the timer and service journal on the host. Check the mount, container name, source and network access. For MaxMind, check the account configuration. Retry the service after correction. Follow the site agreement for updates and removal of old copies.
 
-Before downgrading to an older reader, disable the timer and wait for any active update to finish. This leaves the current database in place.
+When returning from v0.20.0 to v0.19.0, keep the same source, mount and timer. Both versions support Sapics.
+
+Before downgrading to v0.18.0 or earlier, disable the timer and wait for any active update to finish. This leaves the current database in place.
 
 ```bash
 sudo systemctl disable --now outbound-proxy-geoip.timer

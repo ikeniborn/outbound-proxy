@@ -15,7 +15,7 @@ Reserve host loopback port 18890 for management and 18888 for forwarding, or sel
 
 ## Install a pinned revision
 
-For a first installation, the [quick start](../README.md#docker-quick-start) pairs the v0.5.0 source archive with its verified image. The [architecture guide](architecture.md#listeners-and-management) lists the default listeners and optional networks.
+For a first installation, the [quick start](../README.md#docker-quick-start) pairs the v0.20.0 source archive with its [verified image](container-acceptance.md#proxy-panel-and-automatic-failover-in-v0200). The [architecture guide](architecture.md#listeners-and-management) lists the default listeners and optional networks.
 
 Copy the complete image reference from the passing PR or release check, including the registry name and index digest. Private images require Docker registry read access. Run the following commands from the reviewed checkout. An explicit channel tag is also accepted. The installer pulls that tag and records its immutable digest before replacing the current container.
 
@@ -106,6 +106,8 @@ sudo sh scripts/docker-proxy.sh rollback
 .\scripts\docker-proxy.ps1 status
 .\scripts\docker-proxy.ps1 rollback
 ```
+
+Before upgrading to v0.20.0, review the upstream priority order. With routing rules off, [automatic failover](operations.md#automatic-failover) runs even if the previous installation disabled it. Use the installer from the matching release so it can verify a change of upstream during upgrade or recovery.
 
 Explicit registry digests are pulled and verified too. An explicit image can be fetched before an occupied port is discovered.
 The installer checks image availability, settings, ports, resource ownership and Compose configuration before replacing the service.
