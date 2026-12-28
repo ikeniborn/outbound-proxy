@@ -166,7 +166,7 @@ impl Command {
 #[derive(Clone)]
 pub struct Service {
     pub(crate) owner: Owner,
-    inventory: Option<Inventory>,
+    pub(crate) inventory: Option<Inventory>,
 }
 
 impl Service {

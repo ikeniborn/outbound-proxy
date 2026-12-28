@@ -352,6 +352,26 @@ impl Owner {
         &self.0.connections
     }
 
+    pub(crate) async fn client_report(
+        &self,
+        inventory: Option<&crate::network::Inventory>,
+    ) -> Vec<crate::analytics::Row> {
+        let analytics = self.analytics();
+        let mut rows = analytics.clients();
+        crate::docker::label_routes(
+            analytics,
+            &mut rows,
+            inventory,
+            &self.0.inventory_network,
+            &self.0.connections["docker"],
+        )
+        .await;
+        if let Some(users) = self.passwords() {
+            users.label_clients(analytics, &mut rows);
+        }
+        rows
+    }
+
     pub(crate) async fn docker_report(&self) -> serde_json::Value {
         let mut traffic = self.docker_traffic();
         crate::docker::label_clients(&mut traffic, self.0.inventory_network.clone()).await;
