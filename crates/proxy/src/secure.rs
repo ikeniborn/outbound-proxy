@@ -4,7 +4,7 @@ use crate::{
     catalog::parse_uri,
     forward,
     password::Passwords,
-    quality::{End, Observation},
+    quality::{End, Observation, SetupFailure},
     runtime::ProfileRoutes,
     store::private_input,
     transport::{bounded, Transport, SETUP},
@@ -213,6 +213,7 @@ impl Gateway {
             .profile_candidates(&self.routes.entries, &profile.upstreams);
         let deadline = Instant::now() + SETUP;
         let count = candidates.len();
+        let mut last_failure = SetupFailure::NoCandidate;
         for (i, (_, entry, channel)) in candidates.into_iter().enumerate() {
             // Reject provider names before either the DNS or the data tunnel can dial.
             if parse_uri(&entry.uri)?.host.parse::<Ipv4Addr>().is_err() {
@@ -228,12 +229,16 @@ impl Gateway {
             let result = bounded(budget, async {
                 let address = match pinned {
                     Some(ip) => SocketAddrV4::new(ip, 443),
-                    None => {
-                        self.transport
-                            .resolve_https(&member, host, &self.policy, budget)
-                            .await?
-                    }
+                    None => self
+                        .transport
+                        .resolve_https(&member, host, &self.policy, budget)
+                        .await
+                        .map_err(|(error, cause)| {
+                            last_failure = cause;
+                            error
+                        })?,
                 };
+                last_failure = SetupFailure::TunnelFailed;
                 open_checked(&self.transport, &member, address).await
             })
             .await;
@@ -253,9 +258,11 @@ impl Gateway {
                     return Ok(stream);
                 }
                 Err(Error::Refused) => return Err(Error::Refused),
+                Err(Error::Timeout) => last_failure = SetupFailure::Timeout,
                 Err(_) => continue,
             }
         }
+        observation.setup_failed(last_failure);
         Err(Error::Upstream)
     }
 
@@ -419,6 +426,8 @@ mod tests {
             "[2001:b28:f23d::1]:443",
             "127.0.0.1:443",
             "8.8.8.8:53",
+            "8.8.8.8:5060",
+            "8.8.8.8:8080",
         ] {
             assert!(
                 parse(request(target).as_bytes(), &policy).is_err(),
@@ -448,6 +457,8 @@ mod tests {
             "127.0.0.1:443",
             "[::1]:443",
             "site.test:53",
+            "site.test:5060",
+            "site.test:8080",
             "localhost:443",
             "site.test.:443",
             "site.12-34:443",

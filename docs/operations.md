@@ -369,6 +369,23 @@ Switch back to **Domain attempts** to inspect individual destinations. Both doma
 | Transfer errors | The numerator includes client I/O errors, exit I/O errors and interrupted transfers with an unknown side. The denominator includes all ended transfers. |
 | Mean duration | The elapsed time from setup success to termination, averaged over ended transfers. It includes idle time. |
 
+For HTTPS, read the **Last attempt** counts in parentheses beside **Setup error**.
+Each count is already included in the total. If three exits fail, the first two contribute retries.
+Only the final exit contributes a setup error. A successful retry contributes no setup error.
+
+| Last attempt | What to check |
+|---|---|
+| No IPv4 address | The DNS reply supplied no matching A record. This alone cannot establish that the name is IPv6-only. |
+| Domain not found | The resolver returned NXDOMAIN for this name. |
+| DNS failure | Check the encrypted resolver path and the reply. A failed query or unusable response can produce this result. |
+| Address blocked by policy | The reply contained IPv4 addresses but none passed the destination rules. |
+| Tunnel setup failed | Check the exit connection and the tunnel to the selected IPv4 address. |
+| Timeout | The last member ran out of time during setup. |
+| No eligible exit | Check the profile and whether its members have eligible numeric endpoints. |
+
+These counts describe the failed step. They do not identify which party caused the failure.
+Compare client byte counts or digests to check completion. A tunnel can carry an encrypted HTTP error that the proxy cannot see.
+
 Read the breakdown beside **Exit I/O**. Each detail is part of the total.
 Read and write identify the failed operation on the exit stream. Write includes flushing buffered bytes.
 **Unexpected TLS end** means the service saw an unexpected end while reading the outer TLS stream.
@@ -381,6 +398,17 @@ A timeout on the first member followed by a working backup contributes one retry
 Idle expiry, observed VPN client closure and cancellation during route changes are separate from transfer errors.
 The observed side identifies where the proxy saw a failure. The network, the destination or another peer can be responsible.
 A normal stream end cannot prove that the application received the complete document.
+
+For a [failed HTTPS connection test](secure-proxy.md#diagnose-a-failed-connection-test), record the time, input, target port and client error.
+For a transfer that started, compare the expected and received bytes or verify the upload at the receiver.
+An encrypted response can end early even when CONNECT and the response status both indicate success.
+Save setup errors, HTTP errors and transfer results separately before a restart.
+
+For slow uploads, compare the same payload and destination with and without the proxy.
+Keep the client, delay and number of connections constant. Record setup time separately.
+If the sender spends time waiting for the receive window, check the first TCP peer.
+With TLS passthrough via Traefik, that peer is Traefik. For a direct connection to the published port, it is the proxy.
+Check retransmissions and downstream backpressure before changing buffer sizes.
 
 The proxy holds up to 500 recently updated input and exit pairs since restart or **Clear analytics**.
 The counters use upstream names. Renaming a link can split rows. Reusing a name can combine observations.

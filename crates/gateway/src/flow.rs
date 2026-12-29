@@ -31,6 +31,9 @@ pub(crate) struct Key {
 }
 
 const BUFFER: usize = 32 * 1024;
+// A 32 KiB receive window limits a single upload to about 8.7 Mbps at 30 ms RTT.
+// Reserve at most 24 MiB extra across the 256 admitted flows.
+const TCP_RECEIVE_BUFFER: usize = 128 * 1024;
 const SETUP: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(600);
 
@@ -85,6 +88,7 @@ fn now() -> Instant {
 // Each tuple owns its listener and timers. A stalled proxy cannot block another socket.
 pub(crate) struct Flow {
     key: Key,
+    service: Service,
     device: IpDevice,
     packets: mpsc::Receiver<Queued>,
     interface: Interface,
@@ -95,6 +99,7 @@ pub(crate) struct Flow {
 impl Flow {
     pub(crate) fn new(
         key: Key,
+        service: Service,
         local: Ipv4Addr,
         peers: Peers,
         packets: mpsc::Receiver<Queued>,
@@ -113,8 +118,14 @@ impl Flow {
             .add_default_ipv4_route(local)
             .unwrap();
         interface.set_any_ip(true);
-        let buffer = || SocketBuffer::new(vec![0; BUFFER]);
-        let mut socket = Socket::new(buffer(), buffer());
+        let receive = match service {
+            Service::Tcp => TCP_RECEIVE_BUFFER,
+            Service::Dns => BUFFER,
+        };
+        let mut socket = Socket::new(
+            SocketBuffer::new(vec![0; receive]),
+            SocketBuffer::new(vec![0; BUFFER]),
+        );
         socket.set_timeout(Some(IDLE.into()));
         socket
             .listen(key.dst)
@@ -123,6 +134,7 @@ impl Flow {
         let handle = sockets.add(socket);
         Ok(Self {
             key,
+            service,
             device,
             packets,
             interface,
@@ -154,10 +166,10 @@ impl Flow {
         Ok(())
     }
 
-    pub(crate) async fn run(mut self, service: Service, limit: &Semaphore) {
+    pub(crate) async fn run(mut self, limit: &Semaphore) {
         let result = async {
             self.handshake().await?;
-            match service {
+            match self.service {
                 Service::Tcp => self.bridge(connect(Role::Data)).await,
                 Service::Dns => self.dns(limit, dns::exchange).await,
             }
@@ -456,10 +468,32 @@ mod tests {
             packets,
             replies,
         };
-        let mut flow = Flow::new(key, DNS, peers, rx).unwrap();
+        let service = if key.dst == SocketAddrV4::new(DNS, 53) {
+            Service::Dns
+        } else {
+            Service::Tcp
+        };
+        let mut flow = Flow::new(key, service, DNS, peers, rx).unwrap();
         let (result, ()) = tokio::join!(flow.handshake(), client.handshake());
         result.unwrap();
         (flow, client)
+    }
+
+    #[tokio::test]
+    async fn hold_an_upload_burst_while_the_proxy_is_not_reading() {
+        let (mut flow, client) = connected("1.1.1.1:443").await;
+        // A 48 KiB burst fits even without TCP window scaling.
+        for i in 0..48 {
+            client.send(11 + i * 1024, 0, &[1; 1024]).await;
+            flow.step().await.unwrap();
+        }
+        assert_eq!(flow.socket().recv_queue(), 48 * 1024);
+        assert_eq!(flow.socket().recv_capacity(), 128 * 1024);
+        assert_eq!(flow.socket().send_capacity(), 32 * 1024);
+
+        let (mut dns, _) = connected("10.83.0.1:53").await;
+        assert_eq!(dns.socket().recv_capacity(), 32 * 1024);
+        assert_eq!(dns.socket().send_capacity(), 32 * 1024);
     }
 
     #[tokio::test]

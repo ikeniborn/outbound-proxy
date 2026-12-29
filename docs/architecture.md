@@ -203,6 +203,10 @@ The proxy stores no client identity, destination, credentials, payload or raw er
 The summary never changes candidate order, deadlines or retry eligibility.
 
 Authenticated GET `/api/quality/details` returns the same snapshot with additional counters when available.
+For HTTPS, the optional `setup_error_details` map subdivides `setup_errors.setup_error` by the last attempted member.
+Its keys are `dns_no_ipv4`, `dns_nxdomain`, `dns_failure`, `address_blocked`, `tunnel_failed`, `timeout` and `no_candidate`.
+A timeout inside an exhausted member loop retains its existing `setup_error` total. A top-level `setup_errors.timeout` stays separate.
+Earlier attempts keep their retry counts. Consumers must count only `setup_errors` for totals and rollback checks.
 The optional `exit_io_details` map breaks down `relay.exit_io` by `read`, `write`, `shutdown`, `tls_eof` and `tls_shutdown`.
 Only the first terminal outcome counts. A client-side error recorded first suppresses exit details.
 GET `/api/quality` preserves the original fields and totals. The panel accepts rows without details.
@@ -224,6 +228,11 @@ The proxy serializes WireGuard activation with edits that could remove the final
 On startup, an enabled gateway without a usable profile needs a catalog upgrade. With upstreams available, the proxy archives inactive profiles privately and commits a single `Default` profile for `*` through the usual activation journal. Existing usable profiles take precedence. An unavailable gateway delays migration. An empty catalog cannot authorize device data.
 
 The gateway accepts permitted public IPv4 TCP traffic and DNS over TCP or UDP at `10.83.0.1:53`. It blocks IPv6, ICMP and other UDP, including QUIC. The destination policy excludes peers, host and local networks. The proxy selects [encrypted DNS](operations.md#configure-vpn-dns) by profile. Ordinary HTTP proxy applications retain their own DNS behavior.
+
+The [gateway TCP stack](../crates/gateway/src/stack.rs) admits up to 32 flows per device and 256 in total.
+Each [forwarded TCP flow](../crates/gateway/src/flow.rs) reserves 128 KiB for uploads and 32 KiB for downloads.
+DNS over TCP keeps 32 KiB in each direction. At full admission, socket buffers account for at most 40 MiB, excluding queues and other runtime memory.
+The larger receive window lets clients send more data before waiting for acknowledgments. Device rate limits still apply.
 
 The browser generates each device key pair locally. The gateway stores the device public key and its own private server state. Keep the downloaded profile private. The server cannot recreate a lost device private key.
 

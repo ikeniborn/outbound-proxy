@@ -157,6 +157,47 @@ Do not forward TCP 18888 or 18890. Router changes require separate authorization
 Follow [device enrollment](operations.md#connect-one-wireguard-device) and use the unchanged profile on a separate internet connection to test WAN access.
 A LAN test may change only the endpoint in a disposable copy to the MiniPC LAN address on UDP 51821.
 
+### Rehearse a larger TCP receive buffer
+
+Use this experiment only for [slow uploads](operations.md#compare-connection-quality) with evidence of a receive-window limit on the client connection.
+It does not change CONNECT permissions, DNS or the WireGuard TCP window.
+
+Check the listening network namespace and its current `net.ipv4.tcp_rmem` values first.
+For the published port, test the proxy service. For HTTPS through Traefik, test the Traefik service in its own project.
+This setting affects every TCP listener in that namespace. Check the other users of a shared edge before any change.
+
+The following fragments assume the original values are `4096 131072 6291456`.
+They raise the initial receive buffer size to 512 KiB and preserve both ends of the automatic tuning range.
+If the original values or service names differ, adapt and requalify the experiment on an isolated replica.
+Keep each fragment separate from the installed files.
+
+Proxy project only
+
+```yaml
+services:
+  proxy:
+    sysctls:
+      net.ipv4.tcp_rmem: "4096 524288 6291456"
+```
+
+Edge project only
+
+```yaml
+services:
+  traefik:
+    sysctls:
+      net.ipv4.tcp_rmem: "4096 524288 6291456"
+```
+
+1. Record the original service definitions, image IDs, network settings, memory limits and TCP values.
+2. Compare the rendered configurations. Require the receive setting to be the only difference.
+3. Recreate the test listeners. Check the effective setting and repeat the same transfers with one, four and sixteen connections.
+4. Verify received bytes, throughput, memory peaks, restart counts, unrelated edge routes and access controls.
+5. Remove the fragments, recreate the original listeners and verify the original values and connectivity.
+
+Keep the site configuration unchanged until a separate maintenance window and recovery procedure cover both owners.
+Do not install these fragments as automatic overrides or apply them to the host or gateway.
+
 ### Upgrade both services
 
 1. Rehearse the exact pair and rollback in an isolated site. Obtain approval for the maintenance window and temporary firewall controls.
