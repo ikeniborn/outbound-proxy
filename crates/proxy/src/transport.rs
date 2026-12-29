@@ -3,6 +3,7 @@
 use crate::{
     catalog::{parse_uri, Endpoint, Entry},
     forward::tunnel_ready,
+    quality::SetupFailure,
     upstream::{Channels, Stream},
     Error,
 };
@@ -352,23 +353,34 @@ impl Transport {
         domain: &str,
         policy: &gateway_api::Policy,
         budget: Duration,
-    ) -> Result<std::net::SocketAddrV4, Error> {
+    ) -> Result<std::net::SocketAddrV4, (Error, SetupFailure)> {
         let mut wire = b"\0\0\x01\0\0\x01\0\0\0\0\0\0".to_vec();
         for label in domain.split('.') {
             wire.push(label.len() as u8);
             wire.extend_from_slice(label.as_bytes());
         }
         wire.extend_from_slice(b"\0\0\x01\0\x01");
-        let mut resolver =
-            crate::doh::Resolver::new(self.clone(), Arc::new(entry.clone()), policy)?;
+        let mut resolver = crate::doh::Resolver::new(self.clone(), Arc::new(entry.clone()), policy)
+            .map_err(|error| (error, SetupFailure::DnsFailure))?;
         // Share the deadline across the configured DNS addresses.
-        let answer = Box::pin(resolver.query_with_pool(&wire, None, budget)).await?;
+        let answer = Box::pin(resolver.query_with_pool(&wire, None, budget))
+            .await
+            .map_err(|error| (error, SetupFailure::DnsFailure))?;
         drop(resolver);
-        gateway_api::ipv4_answers(&answer)
-            .into_iter()
+        let ips = gateway_api::ipv4_response(&answer).map_err(|error| {
+            let cause = match error {
+                gateway_api::Ipv4AnswerError::NxDomain => SetupFailure::DnsNxdomain,
+                gateway_api::Ipv4AnswerError::InvalidResponse => SetupFailure::DnsFailure,
+            };
+            (Error::Upstream, cause)
+        })?;
+        if ips.is_empty() {
+            return Err((Error::Upstream, SetupFailure::DnsNoIpv4));
+        }
+        ips.into_iter()
             .map(|ip| std::net::SocketAddrV4::new(ip, 443))
             .find(|addr| policy.allows_tcp(*addr))
-            .ok_or(Error::Upstream)
+            .ok_or((Error::Upstream, SetupFailure::AddressBlocked))
     }
 
     pub(crate) async fn probe_domain(
@@ -391,7 +403,8 @@ impl Transport {
             };
             let target = self
                 .resolve_https(entry, domain, policy, budget)
-                .await?
+                .await
+                .map_err(|(error, _)| error)?
                 .to_string();
             if let Some(stream) = frontend {
                 self.check_tunnel(stream, None, Some((&target, domain)))

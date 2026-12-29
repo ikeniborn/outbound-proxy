@@ -181,6 +181,7 @@ struct Addresses {
 }
 
 enum Ipv4Check<'a> {
+    NxDomain,
     Exact(Ipv4Addr),
     Collect(&'a mut std::collections::HashMap<Vec<u8>, Addresses>),
 }
@@ -188,23 +189,38 @@ enum Ipv4Check<'a> {
 /// Extract IN A answers for a matched question, following up to 16 CNAMEs
 /// within this response. The caller must authorize each address before use.
 pub fn ipv4_answers(reply: &[u8]) -> Vec<Ipv4Addr> {
+    ipv4_response(reply).unwrap_or_default()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ipv4AnswerError {
+    NxDomain,
+    InvalidResponse,
+}
+
+/// Preserve negative replies for diagnostics without accepting their addresses.
+pub fn ipv4_response(reply: &[u8]) -> Result<Vec<Ipv4Addr>, Ipv4AnswerError> {
+    use Ipv4AnswerError::{InvalidResponse, NxDomain};
+    if reply.get(3).is_some_and(|byte| byte & 15 == 3) {
+        question(reply, true, Some(Ipv4Check::NxDomain)).ok_or(InvalidResponse)?;
+        return Err(NxDomain);
+    }
     let mut records = std::collections::HashMap::new();
-    let Some(query) = question(reply, true, Some(Ipv4Check::Collect(&mut records))) else {
-        return Vec::new();
-    };
-    let mut owner = query[..query.len() - 4].to_ascii_lowercase();
-    // Removing the owner also terminates cycles. Answers can arrive in any order.
+    let query =
+        question(reply, true, Some(Ipv4Check::Collect(&mut records))).ok_or(InvalidResponse)?;
+    let name = query[..query.len() - 4].to_ascii_lowercase();
+    let mut owner = &name;
     for _ in 0..=16 {
-        let Some(record) = records.remove(&owner) else {
-            break;
+        let Some(record) = records.get(owner) else {
+            return Ok(Vec::new());
         };
-        match record.alias {
+        match &record.alias {
             Some(next) if record.ips.is_empty() => owner = next,
-            Some(_) => break,
-            None => return record.ips,
+            Some(_) => return Err(InvalidResponse),
+            None => return Ok(record.ips.clone()),
         }
     }
-    Vec::new()
+    Err(InvalidResponse)
 }
 
 fn question<'a>(wire: &'a [u8], reply: bool, mut check: Option<Ipv4Check<'_>>) -> Option<&'a [u8]> {
@@ -232,7 +248,12 @@ fn question<'a>(wire: &'a [u8], reply: bool, mut check: Option<Ipv4Check<'_>>) -
     }
     let mut at = fields + 4;
     let question = wire.get(12..at)?;
-    if check.is_some() && (flags & 0x020f != 0 || &wire[fields..at] != b"\0\x01\0\x01") {
+    let rcode = if matches!(check, Some(Ipv4Check::NxDomain)) {
+        3
+    } else {
+        0
+    };
+    if check.is_some() && (flags & 0x020f != rcode || &wire[fields..at] != b"\0\x01\0\x01") {
         return None;
     }
     let mut found = !matches!(check, Some(Ipv4Check::Exact(_)));
@@ -280,6 +301,7 @@ fn question<'a>(wire: &'a [u8], reply: bool, mut check: Option<Ipv4Check<'_>>) -
             index < answer_count && matches!(kind, 1 | 5) && word(wire, header + 2) == Some(1)
         }) {
             match check {
+                Ipv4Check::NxDomain => {}
                 Ipv4Check::Exact(ip) => {
                     found |=
                         kind == 1 && data == ip.octets() && names.matches(at, &wire[12..fields]);
@@ -441,8 +463,24 @@ mod ipv4_answers_tests {
             response(&[(A, 5, B), (A, 1, &[1; 4])]),
             response(&[(A, 1, &[1; 4]), (B, 5, b"\xc0\x01")]),
         ] {
+            assert_eq!(ipv4_response(&reply), Err(Ipv4AnswerError::InvalidResponse));
             assert!(ipv4_answers(&reply).is_empty());
         }
+    }
+
+    #[test]
+    fn distinguish_empty_negative_and_unusable_replies() {
+        use Ipv4AnswerError::{InvalidResponse, NxDomain};
+        let mut reply = response(&[]);
+        assert_eq!(ipv4_response(&reply), Ok(Vec::new()));
+        reply[3] = 0x83;
+        assert_eq!(ipv4_response(&reply), Err(NxDomain));
+        reply[2] |= 2;
+        assert_eq!(ipv4_response(&reply), Err(InvalidResponse));
+        reply[2] &= !2;
+        reply[11] = 1;
+        reply.extend_from_slice(b"\0\0\x29\x04\xd0\x01\0\0\0\0\0");
+        assert_eq!(ipv4_response(&reply), Err(InvalidResponse));
     }
 
     #[test]

@@ -1704,14 +1704,18 @@ const domainAnalytics = (() => {
     tls_eof: "Unexpected TLS end", tls_shutdown: "TLS shutdown",
     complete: "Normal end", client_io: "Client I/O", exit_io: "Exit I/O", interrupted: "Unknown side",
     client_closed: "Client closed", idle: "Idle expiry", cancelled: "Cancelled", admission: "Admission denied",
-    invalid_request: "Invalid request", timeout: "Timeout", refused: "Refused", setup_error: "Setup error"
+    invalid_request: "Invalid request", timeout: "Timeout", refused: "Refused", setup_error: "Setup error",
+    dns_no_ipv4: "No IPv4 address", dns_nxdomain: "Domain not found", dns_failure: "DNS failure",
+    address_blocked: "Address blocked by policy", tunnel_failed: "Tunnel setup failed", no_candidate: "No eligible exit"
   };
   function renderQuality(body) {
     const headers = [...el("quality-columns").cells].map(cell => cell.textContent);
     const total = counts => Object.values(counts).reduce((sum, n) => sum + n, 0);
     const breakdown = (counts, details) => Object.entries(counts).map(([key, n]) => {
       const label = (reasons[key] ? t(reasons[key]) : key) + " × " + n;
-      if (key !== "exit_io" || !details) return label;
+      if (!details) return label;
+      if (key === "setup_error") return label + " (" + t("Last attempt") + " · " + breakdown(details).join(", ") + ")";
+      if (key !== "exit_io") return label;
       return label + " (" + breakdown(details).join(", ") + ")";
     });
     const percent = new Intl.NumberFormat(document.documentElement.lang, {style:"percent", maximumFractionDigits:2});
@@ -1726,7 +1730,7 @@ const domainAnalytics = (() => {
       const exit = row.upstream ? t("Via {0}", row.upstream) : row.direct ? "DIRECT" : t("No upstream");
       const results = breakdown(relay, row.exit_io_details);
       if (row.http_errors) results.push(t("Including HTTP errors") + " × " + row.http_errors);
-      const values = [t(row.source), exit, breakdown(row.setup_errors).join(" · ") || "—",
+      const values = [t(row.source), exit, breakdown(row.setup_errors, row.setup_error_details).join(" · ") || "—",
         t("Retried elsewhere {0} · Opened on retry {1}", row.retry_failures, row.recovered),
         results.join(" · ") || "—", count ? lost + " / " + count + " (" + percent.format(lost / count) + ")" : "—",
         count ? t("{0} ms", Math.round(row.relay_ms / count)) : "—"];

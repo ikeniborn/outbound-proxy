@@ -113,6 +113,7 @@ dialog h2 { margin-bottom: 1rem; }
 #analytics-table { max-height: clamp(19rem, 100vh - 30rem, 48rem); }
 #analytics-table table { margin-top: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 #analytics-table thead th { position: sticky; top: 0; }
+#quality-columns th:first-child { min-width: 5rem; }
 #analytics-rows .exit { font-weight: 600; color: var(--accent); }
 #analytics-rows .failed { color: #a33324; font-weight: 600; }
 #analytics-rows time { display: block; font-size: .83rem; }

@@ -70,6 +70,10 @@ async fn upstream(ca: &Ca, server: &TcpListener, address: &str) -> TlsStream<Tcp
 }
 
 async fn dns(ca: &Ca, server: &TcpListener, ip: Option<[u8; 4]>) {
+    dns_reply(ca, server, "site", ip, 0).await;
+}
+
+async fn dns_reply(ca: &Ca, server: &TcpListener, label: &str, ip: Option<[u8; 4]>, rcode: u8) {
     let tunnel = upstream(ca, server, "1.1.1.1").await;
     let mut tls = ca
         .server("cloudflare-dns.com")
@@ -77,11 +81,15 @@ async fn dns(ca: &Ca, server: &TcpListener, ip: Option<[u8; 4]>) {
         .await
         .unwrap();
     assert!(head(&mut tls).await.starts_with("POST /dns-query "));
-    let mut wire = b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x04site\x04test\0\0\x01\0\x01".to_vec();
+    let mut wire = b"\0\0\x01\0\0\x01\0\0\0\0\0\0".to_vec();
+    wire.push(label.len() as u8);
+    wire.extend_from_slice(label.as_bytes());
+    wire.extend_from_slice(b"\x04test\0\0\x01\0\x01");
     let mut query = vec![0; wire.len()];
     tls.read_exact(&mut query).await.unwrap();
     assert_eq!(query, wire);
     wire[2] = 0x81;
+    wire[3] = rcode;
     if let Some(ip) = ip {
         wire[7] = 1;
         wire.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04");
@@ -228,6 +236,12 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
         });
         let reply = reply.unwrap();
         assert!(reply.starts_with("HTTP/1.1 200") && reply.ends_with("pinned"));
+        let quality = panel_request(&owner, &ca, "quality/details", None).await;
+        assert_eq!(
+            quality[0]["setup_error_details"],
+            json!({"address_blocked":1, "dns_failure":1})
+        );
+        assert_eq!(quality[1]["setup_error_details"], json!({"no_candidate":4}));
         let rows = panel_request(&owner, &ca, "analytics/clients", None).await;
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["client"]["device"].as_str().unwrap().len(), 16);
@@ -279,6 +293,22 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
     .unwrap();
     network.enable_secure(root).unwrap();
     let owner = Owner::new(root.join("catalog"), network.clone(), ca.transport());
+    let reserve = listener().await;
+    state.upstreams.push(Entry {
+        name: "reserve".into(),
+        uri: format!(
+            "https://fixture:fixture-pass@{}",
+            reserve.local_addr().unwrap()
+        ),
+        dns: Default::default(),
+    });
+    state
+        .routing
+        .profiles
+        .last_mut()
+        .unwrap()
+        .upstreams
+        .push("reserve".into());
     state.routing.profiles.last_mut().unwrap().domains = vec!["other.test".into()];
     state.routing.profiles.last_mut().unwrap().subnets = vec!["9.9.9.0/24".parse().unwrap()];
     let store = Store::open(root.join("catalog")).unwrap();
@@ -292,11 +322,31 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
             .is_empty());
         let allowed = client(&ca, Some(replacement));
         let (reply, ()) = tokio::join!(request(&allowed, "9.9.9.9"), async {
-            let mut up = upstream(&ca, &server, "9.9.9.9").await;
+            drop(server.accept().await.unwrap());
+            let mut up = upstream(&ca, &reserve, "9.9.9.9").await;
             up.write_all(b"subnet").await.unwrap();
             up.shutdown().await.unwrap();
         });
         assert!(reply.unwrap().ends_with("subnet"));
+        // A recovered attempt must not leave a setup error on either member.
+        let rows = panel_request(&owner, &ca, "quality/details", None).await;
+        assert_eq!(rows[0]["recovered"], 1);
+        assert!(rows.as_array().unwrap().iter().all(
+            |row| row["setup_errors"] == json!({}) && row.get("setup_error_details").is_none()
+        ));
+        // A blocked answer on the first member and NXDOMAIN on the reserve count once.
+        let (reply, ()) = tokio::join!(request(&allowed, "other.test"), async {
+            dns_reply(&ca, &server, "other", Some([127, 0, 0, 1]), 0).await;
+            dns_reply(&ca, &reserve, "other", None, 3).await;
+        });
+        assert!(reply.unwrap().starts_with("HTTP/1.1 502"));
+        let rows = panel_request(&owner, &ca, "quality/details", None).await;
+        assert_eq!(rows[0]["upstream"], "reserve");
+        assert_eq!(rows[0]["setup_errors"], json!({"setup_error":1}));
+        assert_eq!(rows[0]["setup_error_details"], json!({"dns_nxdomain":1}));
+        assert_eq!(rows[1]["retry_failures"], 2);
+        assert_eq!(rows[1]["setup_errors"], json!({}));
+        assert!(rows[1].get("setup_error_details").is_none());
         for host in ["site.test", "8.8.8.8", "149.154.167.51"] {
             let reply = request(&allowed, host).await.unwrap();
             assert!(reply.starts_with("HTTP/1.1 403"));
@@ -694,8 +744,48 @@ async fn password_challenge_and_targeted_revocation() {
     let quality = panel_request(&owner, &ca, "quality/details", None).await;
     assert_eq!(quality[0]["source"], "Secure");
     assert_eq!(quality[0]["setup_errors"], json!({"setup_error": 1}));
+    assert_eq!(quality[0]["setup_error_details"], json!({"dns_no_ipv4": 1}));
     assert_eq!(quality[0]["http_errors"], 0);
     assert_eq!(quality[0]["relay"], json!({}));
+
+    for rcode in [3, 2] {
+        let ((reply, _), ()) = within(async {
+            tokio::join!(
+                password_request(&ca, &auth),
+                dns_reply(&ca, &server, "site", None, rcode)
+            )
+        })
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 502"));
+    }
+    let ((reply, _), ()) = within(async {
+        tokio::join!(password_request(&ca, &auth), async {
+            dns(&ca, &server, Some([8, 8, 4, 4])).await;
+            drop(server.accept().await.unwrap());
+        })
+    })
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 502"));
+    // Stall the DNS tunnel past the member deadline without waiting in real time.
+    let ((reply, _), _stalled) = tokio::join!(password_request(&ca, &auth), async {
+        let socket = server.accept().await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(16)).await;
+        tokio::time::resume();
+        socket
+    });
+    assert!(reply.starts_with("HTTP/1.1 502"));
+    let detailed = panel_request(&owner, &ca, "quality/details", None).await;
+    assert_eq!(
+        detailed[0]["setup_error_details"],
+        json!({
+            "dns_no_ipv4":1, "dns_nxdomain":1, "dns_failure":1, "tunnel_failed":1, "timeout":1
+        })
+    );
+    let summary = panel_request(&owner, &ca, "quality", None).await;
+    assert_eq!(summary[0]["setup_errors"], json!({"setup_error":5}));
+    assert_eq!(summary[0]["setup_errors"], detailed[0]["setup_errors"]);
+    assert!(summary[0].get("setup_error_details").is_none());
 
     let (mut first, mut first_up) = within(open(auth.clone())).await;
     let (mut second, mut second_up) = within(open(basic("bob", "second"))).await;
