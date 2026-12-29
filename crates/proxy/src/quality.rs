@@ -24,6 +24,19 @@ pub(crate) enum End {
     SetupError,
 }
 
+// Only the final Secure attempt can contribute to setup_error_details.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SetupFailure {
+    DnsNoIpv4,
+    DnsNxdomain,
+    DnsFailure,
+    AddressBlocked,
+    TunnelFailed,
+    Timeout,
+    NoCandidate,
+}
+
 // Subdivide the exit_io total without adding a second terminal outcome.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +57,8 @@ pub(crate) struct Row {
     recovered: u64,
     http_errors: u64,
     setup_errors: BTreeMap<End, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    setup_error_details: BTreeMap<SetupFailure, u64>,
     relay: BTreeMap<End, u64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     exit_io_details: BTreeMap<ExitIo, u64>,
@@ -62,6 +77,7 @@ impl Quality {
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = self.detailed_rows();
         for row in &mut rows {
+            row.setup_error_details.clear();
             row.exit_io_details.clear();
         }
         rows
@@ -100,6 +116,7 @@ struct State {
     http_error: bool,
     end: Option<End>,
     exit_io: Option<ExitIo>,
+    setup_failure: Option<SetupFailure>,
 }
 
 // The HTTP service and its enclosing timer share this state. No lock spans an await.
@@ -157,6 +174,14 @@ impl Observation {
         result
     }
 
+    pub fn setup_failed(&self, failure: SetupFailure) {
+        let mut state = self.state.lock().unwrap();
+        if state.end.is_none() {
+            state.end = Some(End::SetupError);
+            state.setup_failure = Some(failure);
+        }
+    }
+
     pub fn exit_io(&self, operation: Option<ExitIo>) {
         let mut state = self.state.lock().unwrap();
         if state.end.is_none() {
@@ -193,6 +218,9 @@ impl Drop for Observation {
                     end
                 };
                 *row.setup_errors.entry(end).or_default() += 1;
+                if let Some(detail) = state.setup_failure {
+                    *row.setup_error_details.entry(detail).or_default() += 1;
+                }
             }
         });
     }

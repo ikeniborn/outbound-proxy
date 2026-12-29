@@ -369,6 +369,23 @@ Switch back to **Domain attempts** to inspect individual destinations. Both doma
 | Transfer errors | The numerator includes client I/O errors, exit I/O errors and interrupted transfers with an unknown side. The denominator includes all ended transfers. |
 | Mean duration | The elapsed time from setup success to termination, averaged over ended transfers. It includes idle time. |
 
+For HTTPS, read the **Last attempt** counts in parentheses beside **Setup error**.
+Each count is already included in the total. If three exits fail, the first two contribute retries.
+Only the final exit contributes a setup error. A successful retry contributes no setup error.
+
+| Last attempt | What to check |
+|---|---|
+| No IPv4 address | The DNS reply supplied no matching A record. This alone cannot establish that the name is IPv6-only. |
+| Domain not found | The resolver returned NXDOMAIN for this name. |
+| DNS failure | Check the encrypted resolver path and the reply. A failed query or unusable response can produce this result. |
+| Address blocked by policy | The reply contained IPv4 addresses but none passed the destination rules. |
+| Tunnel setup failed | Check the exit connection and the tunnel to the selected IPv4 address. |
+| Timeout | The last member ran out of time during setup. |
+| No eligible exit | Check the profile and whether its members have eligible numeric endpoints. |
+
+These counts describe the failed step. They do not identify which party caused the failure.
+Compare client byte counts or digests to check completion. A tunnel can carry an encrypted HTTP error that the proxy cannot see.
+
 Read the breakdown beside **Exit I/O**. Each detail is part of the total.
 Read and write identify the failed operation on the exit stream. Write includes flushing buffered bytes.
 **Unexpected TLS end** means the service saw an unexpected end while reading the outer TLS stream.

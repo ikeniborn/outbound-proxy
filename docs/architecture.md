@@ -203,6 +203,10 @@ The proxy stores no client identity, destination, credentials, payload or raw er
 The summary never changes candidate order, deadlines or retry eligibility.
 
 Authenticated GET `/api/quality/details` returns the same snapshot with additional counters when available.
+For HTTPS, the optional `setup_error_details` map subdivides `setup_errors.setup_error` by the last attempted member.
+Its keys are `dns_no_ipv4`, `dns_nxdomain`, `dns_failure`, `address_blocked`, `tunnel_failed`, `timeout` and `no_candidate`.
+A timeout inside an exhausted member loop retains its existing `setup_error` total. A top-level `setup_errors.timeout` stays separate.
+Earlier attempts keep their retry counts. Consumers must count only `setup_errors` for totals and rollback checks.
 The optional `exit_io_details` map breaks down `relay.exit_io` by `read`, `write`, `shutdown`, `tls_eof` and `tls_shutdown`.
 Only the first terminal outcome counts. A client-side error recorded first suppresses exit details.
 GET `/api/quality` preserves the original fields and totals. The panel accepts rows without details.

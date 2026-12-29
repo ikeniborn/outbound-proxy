@@ -4,7 +4,7 @@ use crate::{
     catalog::parse_uri,
     forward,
     password::Passwords,
-    quality::{End, Observation},
+    quality::{End, Observation, SetupFailure},
     runtime::ProfileRoutes,
     store::private_input,
     transport::{bounded, Transport, SETUP},
@@ -213,6 +213,7 @@ impl Gateway {
             .profile_candidates(&self.routes.entries, &profile.upstreams);
         let deadline = Instant::now() + SETUP;
         let count = candidates.len();
+        let mut last_failure = SetupFailure::NoCandidate;
         for (i, (_, entry, channel)) in candidates.into_iter().enumerate() {
             // Reject provider names before either the DNS or the data tunnel can dial.
             if parse_uri(&entry.uri)?.host.parse::<Ipv4Addr>().is_err() {
@@ -228,12 +229,16 @@ impl Gateway {
             let result = bounded(budget, async {
                 let address = match pinned {
                     Some(ip) => SocketAddrV4::new(ip, 443),
-                    None => {
-                        self.transport
-                            .resolve_https(&member, host, &self.policy, budget)
-                            .await?
-                    }
+                    None => self
+                        .transport
+                        .resolve_https(&member, host, &self.policy, budget)
+                        .await
+                        .map_err(|(error, cause)| {
+                            last_failure = cause;
+                            error
+                        })?,
                 };
+                last_failure = SetupFailure::TunnelFailed;
                 open_checked(&self.transport, &member, address).await
             })
             .await;
@@ -253,9 +258,11 @@ impl Gateway {
                     return Ok(stream);
                 }
                 Err(Error::Refused) => return Err(Error::Refused),
+                Err(Error::Timeout) => last_failure = SetupFailure::Timeout,
                 Err(_) => continue,
             }
         }
+        observation.setup_failed(last_failure);
         Err(Error::Upstream)
     }
 
