@@ -69,7 +69,7 @@ async fn upstream(ca: &Ca, server: &TcpListener, address: &str) -> TlsStream<Tcp
     tls
 }
 
-async fn dns(ca: &Ca, server: &TcpListener, ip: [u8; 4]) {
+async fn dns(ca: &Ca, server: &TcpListener, ip: Option<[u8; 4]>) {
     let tunnel = upstream(ca, server, "1.1.1.1").await;
     let mut tls = ca
         .server("cloudflare-dns.com")
@@ -82,9 +82,11 @@ async fn dns(ca: &Ca, server: &TcpListener, ip: [u8; 4]) {
     tls.read_exact(&mut query).await.unwrap();
     assert_eq!(query, wire);
     wire[2] = 0x81;
-    wire[7] = 1;
-    wire.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04");
-    wire.extend_from_slice(&ip);
+    if let Some(ip) = ip {
+        wire[7] = 1;
+        wire.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04");
+        wire.extend_from_slice(&ip);
+    }
     tls.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",wire.len()).as_bytes()).await.unwrap();
     tls.write_all(&wire).await.unwrap();
     tls.flush().await.unwrap();
@@ -211,7 +213,7 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
         }
         let (reply, ()) = tokio::join!(
             request(&allowed, "site.test"),
-            dns(&ca, &server, [127, 0, 0, 1])
+            dns(&ca, &server, Some([127, 0, 0, 1]))
         );
         assert!(reply.unwrap().starts_with("HTTP/1.1 502"));
         let (reply, ()) = tokio::join!(request(&allowed, "site.test"), async {
@@ -219,7 +221,7 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
         });
         assert!(reply.unwrap().starts_with("HTTP/1.1 502"));
         let (reply, ()) = tokio::join!(request(&allowed, "site.test"), async {
-            dns(&ca, &server, [8, 8, 4, 4]).await;
+            dns(&ca, &server, Some([8, 8, 4, 4])).await;
             let mut tunnel = upstream(&ca, &server, "8.8.4.4").await;
             tunnel.write_all(b"pinned").await.unwrap();
             tunnel.shutdown().await.unwrap();
@@ -236,7 +238,7 @@ async fn authenticated_profile_only_with_pinned_encrypted_dns() {
         let second = client(&ca, Some(another));
         let (reply, ()) = tokio::join!(
             request(&second, "site.test"),
-            dns(&ca, &server, [127, 0, 0, 1])
+            dns(&ca, &server, Some([127, 0, 0, 1]))
         );
         assert!(reply.unwrap().starts_with("HTTP/1.1 502"));
         let both = panel_request(&owner, &ca, "analytics/clients", None).await;
@@ -549,7 +551,7 @@ async fn password_challenge_and_targeted_revocation() {
         let (ca, server) = (&ca, &server);
         async move {
             let ((reply, client), up) = tokio::join!(password_request(ca, &headers), async {
-                dns(ca, server, [8, 8, 4, 4]).await;
+                dns(ca, server, Some([8, 8, 4, 4])).await;
                 upstream(ca, server, "8.8.4.4").await
             });
             assert!(reply.starts_with("HTTP/1.1 200"));
@@ -685,6 +687,16 @@ async fn password_challenge_and_targeted_revocation() {
     live.enable_managed_password(root, managed.path()).unwrap();
     let owner = Owner::new(root.join("catalog"), live, ca.transport());
     assert!(owner.run(Action::Boot).await.unwrap().running);
+    // An IPv6-only name returns NOERROR with no answer to the A query.
+    let ((reply, _), ()) =
+        within(async { tokio::join!(password_request(&ca, &auth), dns(&ca, &server, None)) }).await;
+    assert!(reply.starts_with("HTTP/1.1 502"));
+    let quality = panel_request(&owner, &ca, "quality/details", None).await;
+    assert_eq!(quality[0]["source"], "Secure");
+    assert_eq!(quality[0]["setup_errors"], json!({"setup_error": 1}));
+    assert_eq!(quality[0]["http_errors"], 0);
+    assert_eq!(quality[0]["relay"], json!({}));
+
     let (mut first, mut first_up) = within(open(auth.clone())).await;
     let (mut second, mut second_up) = within(open(basic("bob", "second"))).await;
     let rows = panel_request(&owner, &ca, "analytics/clients", None).await;

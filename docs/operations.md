@@ -382,6 +382,17 @@ Idle expiry, observed VPN client closure and cancellation during route changes a
 The observed side identifies where the proxy saw a failure. The network, the destination or another peer can be responsible.
 A normal stream end cannot prove that the application received the complete document.
 
+For a [failed HTTPS connection test](secure-proxy.md#diagnose-a-failed-connection-test), record the time, input, target port and client error.
+For a transfer that started, compare the expected and received bytes or verify the upload at the receiver.
+An encrypted response can end early even when CONNECT and the response status both indicate success.
+Save setup errors, HTTP errors and transfer results separately before a restart.
+
+For slow uploads, compare the same payload and destination with and without the proxy.
+Keep the client, delay and number of connections constant. Record setup time separately.
+If the sender spends time waiting for the receive window, check the first TCP peer.
+With TLS passthrough via Traefik, that peer is Traefik. For a direct connection to the published port, it is the proxy.
+Check retransmissions and downstream backpressure before changing buffer sizes.
+
 The proxy holds up to 500 recently updated input and exit pairs since restart or **Clear analytics**.
 The counters use upstream names. Renaming a link can split rows. Reusing a name can combine observations.
 **No upstream** includes connections that ended before exit selection. **DIRECT** requires an actual direct attempt.
